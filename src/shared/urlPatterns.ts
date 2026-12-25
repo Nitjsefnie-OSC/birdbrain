@@ -18,8 +18,18 @@
 
 import type { AutoCaptureExclusionMode } from '@shared/types'
 
-/** How a regex-literal pattern is evaluated. See `matchIgnoredUrl`. */
-export type RegexTest = (source: string, flags: string, text: string) => boolean
+/** What an evaluator that runs under a budget can answer for one regex-literal pattern. */
+export type RegexOutcome = 'match' | 'no-match' | 'timeout'
+
+/**
+ * How a regex-literal pattern is evaluated. See `matchIgnoredUrl`. A boolean is read as match or
+ * no match, so only an evaluator that answers a `RegexOutcome` can report a timeout.
+ */
+export type RegexTest = (source: string, flags: string, text: string) => boolean | RegexOutcome
+
+/** `matchIgnoredUrlOutcome`'s answer, naming the pattern that matched or timed out. */
+export type IgnoredUrlOutcome =
+  { kind: 'match'; pattern: string } | { kind: 'timeout'; pattern: string } | { kind: 'no-match' }
 
 const testWithRegExp: RegexTest = (source, flags, text) => new RegExp(source, flags).test(text)
 
@@ -75,23 +85,45 @@ export function matchIgnoredUrl(
   patterns: readonly string[],
   regexTest: RegexTest = testWithRegExp
 ): string | null {
+  const outcome = matchIgnoredUrlOutcome(url, patterns, regexTest)
+  return outcome.kind === 'match' ? outcome.pattern : null
+}
+
+/**
+ * `matchIgnoredUrl` with a timeout reported apart from no match (#2383), for a caller that
+ * treats the two differently. The search goes on past a pattern that times out: a later pattern
+ * that matches is the answer, and 'timeout' names the first pattern that timed out only when
+ * none matched.
+ */
+export function matchIgnoredUrlOutcome(
+  url: string,
+  patterns: readonly string[],
+  regexTest: RegexTest = testWithRegExp
+): IgnoredUrlOutcome {
+  let timedOut: string | null = null
   for (const pattern of patterns) {
+    // An empty pattern is a substring of every URL. Returned as the match, '' refused every
+    // capture in the extension, which tests the answer against null, and read as no match on
+    // the server, which tests it for truth, after ending the search before any later pattern.
+    if (pattern === '') continue
     try {
       if (pattern.startsWith('/') && pattern.lastIndexOf('/') > 0) {
         const lastSlash = pattern.lastIndexOf('/')
         const source = pattern.slice(1, lastSlash)
         const flags = pattern.slice(lastSlash + 1)
-        if (regexTest(source, flags, url)) return pattern
+        const answer = regexTest(source, flags, url)
+        if (answer === true || answer === 'match') return { kind: 'match', pattern }
+        if (answer === 'timeout') timedOut ??= pattern
       } else if (pattern.includes('*') || pattern.includes('?')) {
-        if (globToRegex(pattern).test(url)) return pattern
+        if (globToRegex(pattern).test(url)) return { kind: 'match', pattern }
       } else {
-        if (url.includes(pattern)) return pattern
+        if (url.includes(pattern)) return { kind: 'match', pattern }
       }
     } catch {
       // Invalid pattern, skip
     }
   }
-  return null
+  return timedOut === null ? { kind: 'no-match' } : { kind: 'timeout', pattern: timedOut }
 }
 
 /**
@@ -125,6 +157,22 @@ export function validateIgnorePattern(
     }
   }
   return { ok: true }
+}
+
+/**
+ * `validateIgnorePattern` for a list that is matched as stored. The per-case list is trimmed
+ * before it is stored, so trimming in its check is harmless. The global list is not, and
+ * `matchIgnoredUrl` does not trim, so there a pattern with a space at either end is one more
+ * kind that can never match (#724).
+ */
+export function validateIgnorePatternAsStored(
+  pattern: string
+): ReturnType<typeof validateIgnorePattern> {
+  const result = validateIgnorePattern(pattern)
+  if (result.ok && pattern !== pattern.trim()) {
+    return { ok: false, reason: 'Pattern has leading or trailing whitespace' }
+  }
+  return result
 }
 
 /**

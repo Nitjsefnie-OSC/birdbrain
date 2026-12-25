@@ -18,6 +18,7 @@
  * remote-`file:` case and no host-denial case at all: a loop over the list finds a
  * new partition, and a table it has no row in fails rather than skips it.
  */
+import { pathToFileURL } from 'url'
 import { describe, it, expect } from 'vitest'
 import {
   allowWebviewPermission,
@@ -61,15 +62,17 @@ const REMOTE_FILE_URLS: readonly string[] = [
 
 /**
  * The one `file:` authority `isRemoteFileUrl` does not refuse: `URL` normalises
- * `localhost` away to the empty host, so the string reaches the prefix test still
+ * `localhost`, upper-cased or percent-encoded too, away to the empty host, so the string reaches the prefix test still
  * carrying the name while parsing as local. `file://` matches it and `file:///` does
- * not, which makes it the only shape the legacy partition's third slash decides on
- * its own — and therefore the case that fails if that narrowing is reverted (#939).
- * `pathToFileURL` never emits this form, so nothing in the app reaches either answer.
+ * not, which makes it the only shape the evidence partitions' third slash decides on
+ * its own — and therefore the case that fails if that narrowing is reverted on either
+ * partition (#939, #1205). `pathToFileURL` never emits this form, so refusing it costs
+ * the app no load.
  */
 const LOCALHOST_FILE_URLS: readonly string[] = [
   'file://localhost/tmp/cap.html',
   'file://LOCALHOST/tmp/cap.html',
+  'file://%6Cocalhost/tmp/cap.html',
   'file://localhost/C:/case/cap.html'
 ]
 
@@ -117,15 +120,6 @@ interface PartitionExpectation {
    * of these has broken the viewer rather than hardened it.
    */
   ownArtefacts: readonly string[]
-  /**
-   * The answer for `LOCALHOST_FILE_URLS`. The two evidence partitions disagree, and
-   * that is deliberate rather than a drift the table papers over: `mhtml-sandbox`
-   * lists `file://` and relies on `isRemoteFileUrl` (#926 asserts the allow), while
-   * `legacy-html-sandbox` lists `file:///` because its content is the one class an
-   * investigated site chooses the bytes of (#939). The row records the divergence in
-   * one place so a partition added later has to choose, not inherit.
-   */
-  localhostFileForm: 'allow' | 'block'
 }
 
 /**
@@ -138,24 +132,21 @@ const PARTITION_EXPECTATIONS: ReadonlyMap<string, PartitionExpectation> = new Ma
     MHTML_PARTITION,
     {
       allowedRequestHosts: [],
-      ownArtefacts: ['file:///c/a.mhtml', 'file:///local/path/artifact.mhtml'],
-      localhostFileForm: 'allow'
+      ownArtefacts: ['file:///c/a.mhtml', 'file:///local/path/artifact.mhtml']
     }
   ],
   [
     LEGACY_HTML_PARTITION,
     {
       allowedRequestHosts: [],
-      ownArtefacts: ['file:///c/case/cap.html'],
-      localhostFileForm: 'block'
+      ownArtefacts: ['file:///c/case/cap.html']
     }
   ],
   [
     WAYBACK_PARTITION,
     {
       allowedRequestHosts: ['web.archive.org'],
-      ownArtefacts: [REPLAY_URL],
-      localhostFileForm: 'block'
+      ownArtefacts: [REPLAY_URL]
     }
   ]
 ])
@@ -225,7 +216,7 @@ describe.each(WEBVIEW_PARTITIONS)('per-partition answers on %s', (partition) => 
         policy: webviewPolicyFor(partition)
       })
       expect(decideWebviewNavigation({ partition, url, initialLoadDone: false })).toBe('allow')
-      expect(decideWebviewRequest({ partition, url })).toBe('allow')
+      expect(decideWebviewRequest({ partition, url, attachedUrl: url })).toBe('allow')
     }
   })
 
@@ -241,15 +232,22 @@ describe.each(WEBVIEW_PARTITIONS)('per-partition answers on %s', (partition) => 
     })
     expect(decideWebviewNavigation({ partition, url, initialLoadDone: false })).toBe('block')
     expect(decideWebviewRequest({ partition, url })).toBe('block')
+    for (const attachedUrl of expectationFor(partition).ownArtefacts) {
+      expect(decideWebviewRequest({ partition, url, attachedUrl })).toBe('block')
+    }
   })
 
-  it.each(LOCALHOST_FILE_URLS)('answers %s as its row says, on every decision surface', (url) => {
-    const { localhostFileForm } = expectationFor(partition)
-    expect(decideWebviewAttach({ partition, src: url }).allowed).toBe(localhostFileForm === 'allow')
-    expect(decideWebviewNavigation({ partition, url, initialLoadDone: false })).toBe(
-      localhostFileForm
-    )
-    expect(decideWebviewRequest({ partition, url })).toBe(localhostFileForm)
+  it.each(LOCALHOST_FILE_URLS)('refuses %s on attach, first navigation and request', (url) => {
+    expectationFor(partition)
+    expect(decideWebviewAttach({ partition, src: url })).toEqual({
+      allowed: false,
+      reason: 'src-not-allowed'
+    })
+    expect(decideWebviewNavigation({ partition, url, initialLoadDone: false })).toBe('block')
+    expect(decideWebviewRequest({ partition, url })).toBe('block')
+    for (const attachedUrl of expectationFor(partition).ownArtefacts) {
+      expect(decideWebviewRequest({ partition, url, attachedUrl })).toBe('block')
+    }
   })
 
   it.each(LIVE_SUBRESOURCES)('blocks %s (%s)', (url) => {
@@ -312,6 +310,18 @@ describe('decideWebviewAttach', () => {
       allowed: false,
       reason: 'unknown-partition'
     })
+  })
+
+  // A Persona's session carries its cookies, so no guest may ever attach to it (#1499).
+  it("refuses a guest on a Persona's partition, and lists no such partition", () => {
+    const partition = 'persist:persona-0b0e7a52-3c1d-4f6a-9d2e-5a1c8e7f4b21'
+    for (const src of [REPLAY_URL, 'file:///a.mhtml', 'https://example.com/']) {
+      expect(decideWebviewAttach({ partition, src })).toEqual({
+        allowed: false,
+        reason: 'unknown-partition'
+      })
+    }
+    expect(WEBVIEW_PARTITIONS.filter((name) => name.includes('persona'))).toEqual([])
   })
 })
 
@@ -641,28 +651,188 @@ describe('permissions and downloads', () => {
   })
 })
 
-// The legacy partition lists `file:///`, not `file://`, and this is what that third
-// slash buys: `file://host/share/x` is a network fetch wearing a local scheme, on the
-// one content class an investigated site chooses the bytes of.
+// Both evidence partitions list `file:///`, not `file://`: the legacy one since #939,
+// the MHTML one since #1205, which ruled one rule for both viewers over a documented
+// divergence. On the legacy partition this is what that third slash buys:
+// `file://host/share/x` is a network fetch wearing a local scheme, on the one content
+// class an investigated site chooses the bytes of.
 //
-// It is not free. `captures:getHtmlUrl` builds the guest's src with `pathToFileURL`,
-// which emits the empty-authority form for a local storage root and an authority
-// form for a Windows UNC one — so an operator whose `storagePath` is `\\nas\share`
-// gets an artefact URL this prefix denies. That is the ruled-correct answer today
-// (#923: no way to tell the operator's file server from a host written into a
-// captured page, so both are refused), recorded in #953, with #929 covering the
-// operator-facing message. The `file://nas/…` answer is stable across #926 and #953
-// asks for it to be pinned there.
+// The prefix denies the authority form `pathToFileURL` gives an artefact under a
+// Windows UNC storage root; attach admits that one through the storage root instead,
+// pinned in 'an artefact under a network-share storage root' below (#953).
 //
 // Every remote-authority string in REMOTE_FILE_URLS is refused by `isRemoteFileUrl`
 // before the prefix list is read, so the per-partition cases above stay green with
 // `allowedPrefixes: ['file://']`. The falsifier for the narrowing itself is the
-// `localhostFileForm: 'block'` row, asserted above on LOCALHOST_FILE_URLS. #939's
-// round-four pass measured Chromium handing that form to the decision points
-// unchanged, unlike `file:////…`, which it collapses first.
-describe('the legacy HTML partition’s local-file narrowing', () => {
-  it('lists the three-slash prefix, so the row above is deciding what it says it is', () => {
+// LOCALHOST_FILE_URLS case above, asserted on every partition. #939's round-four pass
+// measured Chromium handing that form to the decision points unchanged, unlike
+// `file:////…`, which it collapses first.
+describe('the evidence partitions’ local-file narrowing', () => {
+  it('lists the three-slash prefix, so the localhost case above decides what it says', () => {
     expect(webviewPolicyFor(LEGACY_HTML_PARTITION)?.allowedPrefixes).toEqual(['file:///'])
-    expect(webviewPolicyFor(MHTML_PARTITION)?.allowedPrefixes).toEqual(['file://'])
+    expect(webviewPolicyFor(MHTML_PARTITION)?.allowedPrefixes).toEqual(['file:///'])
+  })
+})
+
+// Ruled on #896 (2026-11-27): a stored page may load only the one file its viewer was
+// opened on, on both evidence viewers. Every `file:` case below that is not the
+// attached URL was allowed by the `file:///` prefix this module used to consult for
+// requests, so each one fails if the narrowing is removed.
+const ONE_FILE_PARTITIONS = [MHTML_PARTITION, LEGACY_HTML_PARTITION] as const
+
+describe.each(ONE_FILE_PARTITIONS)('the %s guest reads only the file it was attached with', (p) => {
+  const attachedUrl = 'file:///home/op/birdbrain/case-1/cap-1.html'
+
+  it('allows the attached URL itself', () => {
+    expect(decideWebviewRequest({ partition: p, url: attachedUrl, attachedUrl })).toBe('allow')
+  })
+
+  it.each([
+    ['file:///etc/hosts', 'a file elsewhere on the machine'],
+    ['file:///home/op/birdbrain/case-1/sibling.png', 'a file beside it in the case folder'],
+    ['file:///home/op/birdbrain/case-2/cap-2.html', "another case's artefact"],
+    ['file:///home/op/birdbrain/case-1/cap-1.png', "the same capture's screenshot"],
+    ['file:///home/op/birdbrain/case-1/../case-2/cap-2.html', 'a `..` segment out of the case'],
+    ['file:///home/op/birdbrain/case-1/%2e%2e/case-2/cap-2.html', 'an encoded `..` segment'],
+    ['file:///home/op/birdbrain/case-1/%2E%2E%2Fcase-2%2Fcap-2.html', 'encoded separators'],
+    ['file:///home/op/birdbrain/case-1/./cap-1.html', 'its own path spelled another way'],
+    ['file:///home/op/birdbrain/case-1/cap-1.html?x=1', 'its own path with a query'],
+    ['file:///home/op/birdbrain/case-1/CAP-1.html', 'its own name in upper case'],
+    ['file://localhost/home/op/birdbrain/case-1/cap-1.html', 'its own path under localhost']
+  ])('blocks %s (%s)', (url) => {
+    expect(decideWebviewRequest({ partition: p, url, attachedUrl })).toBe('block')
+  })
+
+  // A guest the registry did not bind has no attached URL, and reads no file at all.
+  it.each([null, undefined, ''])('blocks every file when the attached URL is %j', (missing) => {
+    for (const url of [attachedUrl, 'file:///etc/hosts']) {
+      expect(decideWebviewRequest({ partition: p, url, attachedUrl: missing })).toBe('block')
+    }
+  })
+
+  it('still allows the schemes that never leave the machine, and no network host', () => {
+    expect(
+      decideWebviewRequest({ partition: p, url: 'data:image/png;base64,AA', attachedUrl })
+    ).toBe('allow')
+    expect(
+      decideWebviewRequest({ partition: p, url: 'https://example.com/x.png', attachedUrl })
+    ).toBe('block')
+  })
+})
+
+describe('the replay pane with an attached URL', () => {
+  it('reads no file whatever it was attached with', () => {
+    for (const url of ['file:///etc/hosts', 'file:///c/case/cap.html']) {
+      expect(
+        decideWebviewRequest({ partition: WAYBACK_PARTITION, url, attachedUrl: REPLAY_URL })
+      ).toBe('block')
+    }
+    expect(
+      decideWebviewRequest({
+        partition: WAYBACK_PARTITION,
+        url: REPLAY_URL,
+        attachedUrl: REPLAY_URL
+      })
+    ).toBe('allow')
+  })
+})
+
+// #953 and the #896 ruling: an artefact under a Windows UNC storage root carries the
+// share's host in its URL, and that one file still opens. Every other `file:` URL with a
+// host stays refused, the same share's other files included.
+describe('an artefact under a network-share storage root', () => {
+  const storageRootUrl = pathToFileURL('\\\\nas\\share\\birdbrain', { windows: true }).href
+  const artefact = pathToFileURL('\\\\nas\\share\\birdbrain\\case-1\\cap-1.html', {
+    windows: true
+  }).href
+
+  it('is the authority form pathToFileURL emits for a UNC path', () => {
+    expect(storageRootUrl).toBe('file://nas/share/birdbrain')
+    expect(artefact).toBe('file://nas/share/birdbrain/case-1/cap-1.html')
+  })
+
+  it.each(ONE_FILE_PARTITIONS)('attaches and loads on %s', (partition) => {
+    expect(decideWebviewAttach({ partition, src: artefact, storageRootUrl })).toEqual({
+      allowed: true,
+      policy: webviewPolicyFor(partition)
+    })
+    expect(decideWebviewRequest({ partition, url: artefact, attachedUrl: artefact })).toBe('allow')
+  })
+
+  it.each(ONE_FILE_PARTITIONS)(
+    'is admitted under a root given with a trailing slash on %s',
+    (p) => {
+      const root = pathToFileURL('\\\\nas\\share\\birdbrain\\', { windows: true }).href
+      expect(root).toBe('file://nas/share/birdbrain/')
+      expect(
+        decideWebviewAttach({ partition: p, src: artefact, storageRootUrl: root }).allowed
+      ).toBe(true)
+    }
+  )
+
+  it.each(ONE_FILE_PARTITIONS)('is refused on %s with no storage root to place it in', (p) => {
+    for (const root of [null, undefined, '', 'file:', 'not a url', 'https://nas/share/birdbrain']) {
+      expect(decideWebviewAttach({ partition: p, src: artefact, storageRootUrl: root })).toEqual({
+        allowed: false,
+        reason: 'src-not-allowed'
+      })
+    }
+  })
+
+  it('is refused on the replay partition, which loads no file', () => {
+    expect(
+      decideWebviewAttach({ partition: WAYBACK_PARTITION, src: artefact, storageRootUrl })
+    ).toEqual({ allowed: false, reason: 'src-not-allowed' })
+  })
+
+  it.each([
+    ['file://nas/share/other/x.html', 'another folder on the same share'],
+    ['file://nas/share/birdbrain-old/case-1/cap-1.html', 'a folder whose name extends the root'],
+    ['file://nas/share/birdbrain', 'the root itself'],
+    ['file://nas/share/birdbrain/../other/x.html', 'a `..` segment out of the root'],
+    ['file://nas/share/birdbrain/%2e%2e/other/x.html', 'an encoded `..` segment'],
+    ['file://NAS/share/birdbrain/case-1/cap-1.html', 'the host in a case the parser rewrites'],
+    ['file://evil.test/share/birdbrain/case-1/cap-1.html', 'the same path on another host'],
+    ['file:////nas/share/birdbrain/case-1/cap-1.html', 'the four-slash form'],
+    ['file://user@nas/share/birdbrain/case-1/cap-1.html', 'a credential in the authority']
+  ])('refuses to attach %s (%s)', (src) => {
+    for (const partition of ONE_FILE_PARTITIONS) {
+      expect(decideWebviewAttach({ partition, src, storageRootUrl })).toEqual({
+        allowed: false,
+        reason: 'src-not-allowed'
+      })
+    }
+  })
+
+  it.each([
+    'file://nas/share/birdbrain/case-1/sibling.png',
+    'file://nas/share/birdbrain/case-2/cap-2.html',
+    'file://nas/share/other/x.png',
+    'file:////nas/share/birdbrain/case-1/cap-1.html',
+    ...REMOTE_FILE_URLS
+  ])('blocks the request %s from a guest attached on the share', (url) => {
+    for (const partition of ONE_FILE_PARTITIONS) {
+      expect(decideWebviewRequest({ partition, url, attachedUrl: artefact })).toBe('block')
+    }
+  })
+
+  it('leaves a local src to the three-slash prefix, inside the root or not', () => {
+    const localRoot = 'file:///home/op/birdbrain'
+    for (const partition of ONE_FILE_PARTITIONS) {
+      for (const src of ['file:///home/op/birdbrain/case-1/cap-1.html', 'file:///tmp/cap.html']) {
+        expect(decideWebviewAttach({ partition, src, storageRootUrl: localRoot }).allowed).toBe(
+          true
+        )
+      }
+      expect(
+        decideWebviewAttach({ partition, src: artefact, storageRootUrl: localRoot }).allowed
+      ).toBe(false)
+    }
+  })
+
+  it('lists the storage-root admission on the evidence partitions only', () => {
+    expect(webviewPolicyFor(MHTML_PARTITION)?.admitsStorageRootSrc).toBe(true)
+    expect(webviewPolicyFor(LEGACY_HTML_PARTITION)?.admitsStorageRootSrc).toBe(true)
+    expect(webviewPolicyFor(WAYBACK_PARTITION)?.admitsStorageRootSrc).toBe(false)
   })
 })

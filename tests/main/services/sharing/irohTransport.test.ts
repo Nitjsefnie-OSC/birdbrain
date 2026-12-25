@@ -7,6 +7,7 @@ import { closeDatabase } from '@main/services/db/core'
 import { resetInstallationId } from '@main/services/installationId'
 import { getSettings, initSettings, updateSettings } from '@main/services/settings'
 import { resetSigningKey } from '@main/services/signingKey'
+import { logger } from '@main/services/logger'
 import { SharingError } from '@main/services/sharing/errors'
 import {
   IrohTransport,
@@ -18,10 +19,15 @@ import {
   isSharingAvailable,
   setRelayUrl,
   startIrohTransport,
+  transportFailure,
   type IrohBinding
 } from '@main/services/sharing/irohTransport'
 import { resetSyncStateMemory } from '@main/services/sharing/syncState'
-import { PeerUnreachableError, type ByteStream } from '@main/services/sharing/transport'
+import {
+  PeerUnreachableError,
+  TransportError,
+  type ByteStream
+} from '@main/services/sharing/transport'
 import { FakeIrohNetwork } from '../../../helpers/fakeIroh'
 import {
   activate,
@@ -110,6 +116,10 @@ describe('the Iroh transport over a stand-in binding (#1809)', () => {
   beforeEach(() => {
     net = new FakeIrohNetwork()
     binding = net.binding()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
   })
 
   const start = (fill: number): Promise<IrohTransport> =>
@@ -201,6 +211,65 @@ describe('the Iroh transport over a stand-in binding (#1809)', () => {
     for (const t of [...dialers, listener]) await t.close()
   })
 
+  // The messages are the ones @number0/iroh 1.2.0 rejected an incoming
+  // connection with, and one it has not been seen to use.
+  it.each([
+    ['timed out', 'TIMED_OUT'],
+    [
+      'aborted by peer: the application or application protocol caused the connection to be ' +
+        'closed during the handshake',
+      'CONNECTION_CLOSED'
+    ],
+    [
+      'TransportError(Error { code: Code::crypto(78), frame: None, reason: "peer doesn\'t ' +
+        'support any known protocol", crypto: Some(NoApplicationProtocol) })',
+      'CONNECTION_LOST'
+    ],
+    ['something new', 'TRANSPORT_FAILED']
+  ])('logs a handshake that fails with "%s" at info, so it raises no toast', async (text, code) => {
+    const info = vi.spyOn(logger, 'info')
+    const warn = vi.spyOn(logger, 'warn')
+    const listener = await start(1)
+    const dialer = await start(2)
+    const onStream = vi.fn()
+    await listener.listen(onStream)
+    net.handshakeFailsWith = text
+    await dialer.dial(listener.ticket)
+    await expect.poll(() => info.mock.calls.length + warn.mock.calls.length).toBe(1)
+    expect(info).toHaveBeenCalledWith(
+      'sharing',
+      'sharing.connection_failed',
+      undefined,
+      expect.any(TransportError)
+    )
+    expect(info.mock.calls[0][3]).toMatchObject({ code, message: text })
+    // The listener goes on accepting.
+    net.handshakeFailsWith = null
+    const stream = await dialer.openStream(await dialer.dial(listener.ticket))
+    await stream.write(Buffer.from('x'))
+    await expect.poll(() => onStream.mock.calls.length).toBe(1)
+    await dialer.close()
+    await listener.close()
+  })
+
+  it("warns when this app's own code fails on an incoming stream", async () => {
+    const info = vi.spyOn(logger, 'info')
+    const warn = vi.spyOn(logger, 'warn')
+    const listener = await start(1)
+    const dialer = await start(2)
+    const bug = new TypeError('x is undefined')
+    await listener.listen(() => {
+      throw bug
+    })
+    const stream = await dialer.openStream(await dialer.dial(listener.ticket))
+    await stream.write(Buffer.from('x'))
+    await expect.poll(() => warn.mock.calls.length).toBe(1)
+    expect(warn).toHaveBeenCalledWith('sharing', 'sharing.connection_failed', undefined, bug)
+    expect(info).not.toHaveBeenCalled()
+    await dialer.close()
+    await listener.close()
+  })
+
   it('closes an incoming connection that opens no stream in time', async () => {
     const listener = await IrohTransport.start({
       binding,
@@ -253,6 +322,40 @@ describe('the Iroh transport over a stand-in binding (#1809)', () => {
     // A read after the end stays at the end.
     expect(await stream.read()).toBeNull()
     stream.close()
+    await dialer.close()
+    await listener.close()
+  })
+
+  it('rejects a write the peer stopped with a TransportError that keeps the message', async () => {
+    const listener = await start(1)
+    const dialer = await start(2)
+    await listener.listen((stream) => stream.close())
+    const stream = await dialer.openStream(await dialer.dial(listener.ticket))
+    await stream.write(Buffer.from('x'))
+    await new Promise((resolve) => setImmediate(resolve))
+    const failure = await stream.write(Buffer.from('y')).catch((err: unknown) => err)
+    expect(failure).toBeInstanceOf(TransportError)
+    expect(failure).toMatchObject({ code: 'TRANSPORT_FAILED', message: 'sending stopped by peer' })
+    await dialer.close()
+    await listener.close()
+  })
+
+  it('rejects a read on a lost connection with a TransportError that names why', async () => {
+    const listener = await start(1)
+    const dialer = await start(2)
+    const served: ByteStream[] = []
+    await listener.listen((stream) => {
+      served.push(stream)
+    })
+    const stream = await dialer.openStream(await dialer.dial(listener.ticket))
+    await stream.write(Buffer.from('x'))
+    await expect.poll(() => served.length).toBe(1)
+    const message =
+      'ConnectionLost(ApplicationClosed(ApplicationClose { error_code: 0, reason: b"" }))'
+    net.connections[0].lose(message)
+    const failure = await served[0].read().catch((err: unknown) => err)
+    expect(failure).toBeInstanceOf(TransportError)
+    expect(failure).toMatchObject({ code: 'PEER_CLOSED', message })
     await dialer.close()
     await listener.close()
   })
@@ -315,6 +418,31 @@ describe('the Iroh transport over a stand-in binding (#1809)', () => {
     // Closing a stream whose connection is gone is not an error.
     stream.close()
     await dialer.close()
+  })
+})
+
+// The strings are what the 1.2.0 binding printed in a probe against n0's
+// relays on 2026-10-30; the first is a peer closing its connection normally.
+describe('naming why the Iroh binding ended a stream', () => {
+  it.each([
+    [
+      'ConnectionLost(ApplicationClosed(ApplicationClose { error_code: 0, reason: b"" }))',
+      'PEER_CLOSED'
+    ],
+    [
+      'ConnectionLost(ApplicationClosed(ApplicationClose { error_code: 7, reason: b"" }))',
+      'PEER_CLOSED_WITH_ERROR'
+    ],
+    ['ConnectionLost(TimedOut)', 'TIMED_OUT'],
+    ['ConnectionLost(LocallyClosed)', 'LOCALLY_CLOSED'],
+    ['ConnectionLost(Reset)', 'CONNECTION_RESET'],
+    ['ConnectionLost(VersionMismatch)', 'CONNECTION_LOST'],
+    ['Stopped(0)', 'STREAM_STOPPED'],
+    ['Reset(0)', 'STREAM_RESET'],
+    ['ClosedStream', 'STREAM_CLOSED'],
+    ['something new', 'TRANSPORT_FAILED']
+  ])('reads %s as %s', (message, code) => {
+    expect(transportFailure(message)).toBe(code)
   })
 })
 

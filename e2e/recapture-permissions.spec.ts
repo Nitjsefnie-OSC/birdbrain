@@ -49,7 +49,7 @@ test.describe('Recapture permission checks', () => {
     test.setTimeout(120000)
 
     await page.evaluate(() => {
-      window.location.hash = '/cases/new'
+      window.location.hash = '/cases/new?blank=true'
     })
     await page.waitForSelector('[data-testid="case-name-input"]', { timeout: 10000 })
     await page.fill('[data-testid="case-name-input"]', 'Permission Check E2E')
@@ -61,7 +61,6 @@ test.describe('Recapture permission checks', () => {
       window.location.hash = `/cases/${id}/captures`
     }, caseId)
     await page.click('[data-testid="capture-menu-btn"]')
-    await page.click('[data-testid="capture-menu-paste-urls"]')
     await page.waitForSelector('[data-testid="add-urls-input"]', { timeout: 10000 })
     await page.fill('[data-testid="add-urls-input"]', `${baseUrl}/page`)
     await page.click('[data-testid="add-urls-submit"]')

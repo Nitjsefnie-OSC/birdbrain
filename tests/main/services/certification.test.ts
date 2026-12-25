@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, expectTypeOf, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
@@ -16,8 +16,13 @@ import {
   type CaptureLifecycle
 } from '@main/services/captureLifecycle'
 import { createSelectorLifecycle } from '@main/services/selectorLifecycle'
-import { generateReport } from '@main/services/export'
-import { buildCertification, type SigningKeyRange } from '@main/services/certification'
+import { generateReport, pairCapturesWithTrustedTime } from '@main/services/export'
+import {
+  buildCertification,
+  buildCertificationFields,
+  type CertificationInput,
+  type SigningKeyRange
+} from '@main/services/certification'
 import { resolveToolVersion } from '@main/services/toolVersion'
 import type { EntrySignatureStatus } from '@main/services/reportHtml'
 import { insertCapture, setCaptureTrustedTime } from '@main/services/db/captureRepo'
@@ -26,7 +31,7 @@ import { canonicalStringify } from '@shared/verify'
 import { initSettings, updateSettings } from '@main/services/settings'
 import { initInstallationId, resetInstallationId } from '@main/services/installationId'
 import { buildSyntheticToken } from '../../helpers/timestampFixtures'
-import type { ExportOptions } from '@shared/types'
+import type { Capture, ExportOptions } from '@shared/types'
 import type { TrustedTimeResult } from '@shared/verify'
 
 function readStoredZipEntries(path: string): Map<string, Buffer> {
@@ -63,7 +68,7 @@ async function ingest(caseId: string, payload: string, url: string, title: strin
     httpStatus: 200,
     extensionVersion: '',
     operatorId: 'op',
-    operatorName: '',
+    operatorName: 'Test Operator',
     toolVersion: '0.1.0'
   })
 }
@@ -170,7 +175,8 @@ const DIRECT_INPUT_EXTRAS = {
   isDemo: false,
   manifestHead: null,
   signingKeyFingerprint: 'f'.repeat(64),
-  contents: { captureCount: 1, screenshotCount: 0, noteCount: 0 }
+  contents: { captureCount: 1, screenshotCount: 0, noteCount: 0 },
+  exhibitCitationByCaptureId: new Map<string, string>()
 }
 
 const ZIP_OPTIONS: ExportOptions = {
@@ -507,10 +513,12 @@ describe('certification', () => {
         operatorRole: 'Researcher',
         operatorOrganization: 'Independent Research Group',
         tsaUrl: 'https://tsa.example/timestamp',
-        captures: [{ ...capture, trustedTimeStatus: 'rfc3161' }],
-        trustedTimeByCaptureId: new Map<string, TrustedTimeResult>([
-          [capture.id, { trustedTime: 'none' }]
-        ]),
+        captures: [
+          {
+            capture: { ...capture, trustedTimeStatus: 'rfc3161' },
+            trustedTime: { trustedTime: 'none' }
+          }
+        ],
         entrySignatureByCaptureId: new Map<string, EntrySignatureStatus>([[capture.id, 'signed']])
       },
       resolveToolVersion()
@@ -548,18 +556,17 @@ describe('certification', () => {
         operatorRole: 'Researcher',
         operatorOrganization: 'Independent Research Group',
         tsaUrl: 'https://tsa.example/timestamp',
-        captures: [stamped, pending],
-        trustedTimeByCaptureId: new Map<string, TrustedTimeResult>([
-          [
-            stamped.id,
-            {
+        captures: [
+          {
+            capture: stamped,
+            trustedTime: {
               trustedTime: 'rfc3161',
               tsaName: 'tsa.example.com',
               stampedAt: '2026-04-05T12:01:00.000Z'
             }
-          ],
-          [pending.id, { trustedTime: 'pending' }]
-        ]),
+          },
+          { capture: pending, trustedTime: { trustedTime: 'pending' } }
+        ],
         entrySignatureByCaptureId: new Map<string, EntrySignatureStatus>([
           [stamped.id, 'signed'],
           [pending.id, 'signed']
@@ -812,7 +819,6 @@ describe('certification', () => {
           operatorOrganization: 'Metro PD',
           tsaUrl: 'https://tsa.example/timestamp',
           captures: [],
-          trustedTimeByCaptureId: new Map<string, TrustedTimeResult>(),
           entrySignatureByCaptureId: new Map<string, EntrySignatureStatus>()
         },
         resolveToolVersion()
@@ -824,8 +830,9 @@ describe('certification', () => {
       expect(html).not.toMatch(/manifest\s+chain\s+linkage/)
     })
 
-    // AC5. resolveEntrySignatures backfills 'no-entry' for every capture, so a
-    // missing key is a broken invariant, not a legacy capture. Defaulting one
+    // AC5. resolveEntrySignatures backfills a capture with no entry of its own
+    // from the entry under its chain name, else with 'no-entry', so a missing
+    // key is a broken invariant, not a legacy capture. Defaulting one
     // would understate the unsigned share silently — the #1110 failure on the
     // trusted-time axis. Refusing is loud.
     it('refuses to certify a capture the signature resolution never saw', async () => {
@@ -847,8 +854,7 @@ describe('certification', () => {
             operatorRole: 'Detective',
             operatorOrganization: 'Metro PD',
             tsaUrl: 'https://tsa.example/timestamp',
-            captures: [capture],
-            trustedTimeByCaptureId: new Map<string, TrustedTimeResult>(),
+            captures: [{ capture, trustedTime: { trustedTime: 'none' } }],
             entrySignatureByCaptureId: new Map<string, EntrySignatureStatus>()
           },
           resolveToolVersion()
@@ -940,6 +946,43 @@ describe('certification', () => {
       expect(cert).not.toMatch(/investigator/i)
     })
 
+    // #1015, through the export: the contents count and the row's citation come
+    // from the Case's own records, not from the literal input the KAT supplies.
+    it('counts a Duplicate apart and cites the Exhibit it copies', async () => {
+      const { capture: source } = await ingest(
+        caseId,
+        '<html><body>One</body></html>',
+        'https://example.com/1',
+        'One'
+      )
+      const result = await captureLifecycle.duplicate(source.id)
+      if (result.status !== 'duplicated') throw new Error('expected a duplicate')
+
+      const cert = await exportCert()
+
+      expect(cert).toContain('1 capture, 1 duplicate, 0 screenshots, 0 operator notes')
+      // The source is the Case's first Exhibit.
+      expect(cert).toContain('<td>Duplicate of Exhibit 1</td>')
+      expect(cert).toContain('observed nothing themselves')
+    })
+
+    it('cites the source of a Duplicate that a selection export leaves out', async () => {
+      const { capture: source } = await ingest(
+        caseId,
+        '<html><body>One</body></html>',
+        'https://example.com/1',
+        'One'
+      )
+      const result = await captureLifecycle.duplicate(source.id)
+      if (result.status !== 'duplicated') throw new Error('expected a duplicate')
+
+      const cert = await exportCert({ captureIds: [result.capture.id] })
+
+      expect(cert).toContain('0 captures, 1 duplicate, 0 screenshots')
+      expect(cert).toContain('<td>Duplicate of Exhibit 1</td>')
+      expect(cert).toContain('Every exhibit in this export is a Duplicate')
+    })
+
     it('counts excluded notes as zero in the contents summary', async () => {
       await ingest(caseId, '<html><body>One</body></html>', 'https://example.com/1', 'One')
       createNote({ caseId, title: 'N', body: 'excluded from this export' })
@@ -968,7 +1011,6 @@ describe('certification', () => {
           operatorOrganization: 'Metro PD',
           tsaUrl: 'https://tsa.example/timestamp',
           captures: [],
-          trustedTimeByCaptureId: new Map<string, TrustedTimeResult>(),
           entrySignatureByCaptureId: new Map<string, EntrySignatureStatus>()
         },
         '1.0.0'
@@ -1015,3 +1057,476 @@ describe('certification', () => {
     })
   })
 })
+
+describe('certification from a literal input', () => {
+  const capture = (id: string, title: string, url: string): Capture => ({
+    id,
+    caseId: 'case-kat',
+    url,
+    title,
+    hash: id.slice(-1).repeat(64),
+    timestamp: '2026-04-05T12:00:00.000Z',
+    createdAt: '2026-04-05T12:00:00.000Z',
+    format: 'mhtml',
+    method: 'extension'
+  })
+  const stamped = capture('cap-kat-a', 'Stamped <Page> & "co"', 'https://example.com/a?x=1&y=2')
+  const anonymous = capture('cap-kat-b', 'Stamped, no authority name', 'https://example.com/b')
+  const pending = capture('cap-kat-c', 'Pending Page', 'https://example.com/c')
+  const unstamped = capture('cap-kat-d', 'Unstamped Page', 'https://example.com/d')
+  // The resolution the export's map form carries, which the frozen input below
+  // passed beside the captures before #1110.
+  const trustedTimeByCaptureId = new Map<string, TrustedTimeResult>([
+    [
+      stamped.id,
+      { trustedTime: 'rfc3161', tsaName: 'tsa.example.com', stampedAt: '2026-04-05T12:01:00.000Z' }
+    ],
+    [anonymous.id, { trustedTime: 'rfc3161' }],
+    [pending.id, { trustedTime: 'pending' }],
+    [unstamped.id, { trustedTime: 'none' }]
+  ])
+
+  // #1110: a capture absent from a separate trusted-time map rendered as 'none'.
+  // Paired, the absent resolution is a compile error, so typecheck runs this test.
+  it('cannot carry a capture without its trusted-time resolution', () => {
+    expectTypeOf<CertificationInput>().not.toHaveProperty('trustedTimeByCaptureId')
+    const unresolved: CertificationInput['captures'] = [
+      // @ts-expect-error -- the resolution is required beside the capture
+      { capture: stamped }
+    ]
+    expect(unresolved).toHaveLength(1)
+  })
+
+  it('pairs each capture with its resolution, in capture order', () => {
+    expect(pairCapturesWithTrustedTime([pending, stamped], trustedTimeByCaptureId)).toEqual([
+      { capture: pending, trustedTime: { trustedTime: 'pending' } },
+      { capture: stamped, trustedTime: trustedTimeByCaptureId.get(stamped.id) }
+    ])
+  })
+
+  // The export resolves every capture it packages, so an absent entry is a
+  // broken invariant. Pairing it with 'none' would be the #1110 under-claim
+  // moved one call up.
+  it('refuses to pair a capture the trusted-time resolution never saw', () => {
+    const partial = new Map([...trustedTimeByCaptureId].filter(([id]) => id !== pending.id))
+    expect(() => pairCapturesWithTrustedTime([stamped, pending], partial)).toThrow(
+      `certification: no trusted time resolved for capture ${pending.id}`
+    )
+  })
+
+  // The hex is frozen from the input shape before #1110 paired each capture
+  // with its trusted-time resolution, over the same captures and map: the same
+  // facts must render the same bytes, so a reshape that changes a byte of the
+  // document fails here.
+  it('renders the frozen document for a mixed trusted-time and signature package', () => {
+    const html = buildCertification(
+      {
+        caseName: 'KAT <Case>',
+        caseNumber: 'CPS 2026/114',
+        isDemo: false,
+        purposeOrAuthority: 'Disclosure & review',
+        manifestHead: { index: 7, entryHash: 'e'.repeat(64) },
+        signingKeyFingerprint: 'f'.repeat(64),
+        contents: {
+          captureCount: 4,
+          screenshotCount: 1,
+          noteCount: 2,
+          exhibitCountsByKind: { attachment: 1 }
+        },
+        exportTimestamp: '2026-04-05T13:00:00.000Z',
+        installationId: 'install-kat',
+        operatorName: 'Det. Smith',
+        operatorRole: 'Detective',
+        operatorOrganization: 'Metro PD',
+        tsaUrl: 'https://tsa.example/timestamp',
+        tsaEnabled: true,
+        captures: pairCapturesWithTrustedTime(
+          [stamped, anonymous, pending, unstamped],
+          trustedTimeByCaptureId
+        ),
+        entrySignatureByCaptureId: new Map<string, EntrySignatureStatus>([
+          [stamped.id, 'signed'],
+          [anonymous.id, 'signed'],
+          [pending.id, 'unsigned-legacy'],
+          [unstamped.id, 'no-entry']
+        ]),
+        exhibitCitationByCaptureId: new Map<string, string>(),
+        exhibits: [
+          {
+            id: 'exh-kat-1',
+            kind: 'attachment',
+            name: 'statement.pdf',
+            exhibitNumber: 5,
+            trustedTime: { trustedTime: 'none' },
+            entrySignature: 'signed'
+          }
+        ]
+      },
+      '1.0.0'
+    )
+
+    expect(createHash('sha256').update(html, 'utf-8').digest('hex')).toBe(
+      'c71621c86bfbd505a8e67f6a4175c607980c923d3910c4c7e9d694875e4e6c60'
+    )
+    expect(html).not.toContain(DUPLICATE_SENTENCE)
+    expect(html).not.toContain('Duplicate')
+  })
+
+  // #1015: a Duplicate observed nothing, so the statement names it as one, cites
+  // the Exhibit it copies, and keeps it out of the counts of captured pages.
+  describe('a package holding a Duplicate', () => {
+    const source = capture('cap-kat-s', 'Observed Page', 'https://example.com/s')
+    const duplicate: Capture = {
+      ...capture('cap-kat-t', 'Observed Page', 'https://example.com/s'),
+      hash: source.hash,
+      method: 'duplicate',
+      duplicateOfCaptureId: source.id
+    }
+    const token: TrustedTimeResult = {
+      trustedTime: 'rfc3161',
+      tsaName: 'tsa.example.com',
+      stampedAt: '2026-04-05T12:01:00.000Z'
+    }
+    const input = (
+      captures: Capture[],
+      citations: Array<[string, string]>,
+      trustedTime: TrustedTimeResult = token
+    ): CertificationInput => ({
+      caseName: 'KAT Case',
+      isDemo: false,
+      manifestHead: { index: 1, entryHash: 'e'.repeat(64) },
+      signingKeyFingerprint: 'f'.repeat(64),
+      contents: {
+        captureCount: captures.filter(({ method }) => method !== 'duplicate').length,
+        duplicateCount: captures.filter(({ method }) => method === 'duplicate').length,
+        screenshotCount: 0,
+        noteCount: 0
+      },
+      exportTimestamp: '2026-04-05T13:00:00.000Z',
+      installationId: 'install-kat',
+      operatorName: 'Det. Smith',
+      operatorRole: 'Detective',
+      operatorOrganization: 'Metro PD',
+      tsaUrl: 'https://tsa.example/timestamp',
+      tsaEnabled: true,
+      captures: captures.map((c) => ({ capture: c, trustedTime })),
+      entrySignatureByCaptureId: new Map<string, EntrySignatureStatus>(
+        captures.map(({ id }) => [id, 'signed'])
+      ),
+      exhibitCitationByCaptureId: new Map(citations)
+    })
+    const certify = (
+      captures: Capture[],
+      citations: Array<[string, string]>,
+      trustedTime?: TrustedTimeResult
+    ): string => buildCertification(input(captures, citations, trustedTime), '1.0.0')
+    const section = (html: string, from: string, to: string): string => {
+      const start = html.indexOf(from)
+      const end = html.indexOf(to, start)
+      expect(start).toBeGreaterThan(-1)
+      expect(end).toBeGreaterThan(start)
+      return html.slice(start, end)
+    }
+
+    it('renders the known-answer text for one Duplicate and one ordinary capture', () => {
+      const html = certify(
+        [source, duplicate],
+        [
+          [source.id, '3'],
+          [duplicate.id, '4']
+        ]
+      )
+
+      expect(html).toContain(
+        '<div class="field-value">1 capture, 1 duplicate, 0 screenshots, 0 operator notes</div>'
+      )
+      expect(section(html, 'Process</h2>', 'Trusted time</h2>')).toContain(
+        'returned timestamp token was retained alongside the capture. ' +
+          DUPLICATE_SENTENCE +
+          '</p>'
+      )
+      // The shared token is counted once, for the observation that earned it.
+      const trustedTime = section(html, 'Trusted time</h2>', 'Entry signatures</h2>')
+      expect(trustedTime).toMatch(
+        /<p>All 1 exhibit in this export that is not a Duplicate carry an RFC 3161/
+      )
+      const timestamped = section(trustedTime, 'Timestamped exhibits', '</table>')
+      expect(timestamped.match(/<tr>/g)).toHaveLength(2)
+      expect(timestamped).not.toContain('Duplicate')
+      expect(section(trustedTime, '<p class="micro-heading">Duplicates</p>', '</table>')).toBe(
+        '<p class="micro-heading">Duplicates</p>\n' +
+          '  <table class="index"><thead><tr><th>Title and URL</th>\n' +
+          '  <th>Source</th></tr></thead><tbody><tr>\n' +
+          '        <td><span class="ex-title">Observed Page</span>\n' +
+          '        <span class="ex-url mono">https://example.com/s</span></td>\n' +
+          '        <td>Duplicate of Exhibit 3</td>\n' +
+          '      </tr></tbody>'
+      )
+      // The Duplicate's manifest entry is its own and carries its own signature.
+      expect(section(html, 'Entry signatures</h2>', 'Operator</h2>')).toContain('(2 of 2)')
+      expect(createHash('sha256').update(html, 'utf-8').digest('hex')).toBe(
+        '2cd452b9c18b96da8c858b0c0b1a62596a1c268b0f2c4ce9f83dc4d55d205fa6'
+      )
+    })
+
+    it('carries the method and the source on the row, and counts no trusted time for it', () => {
+      const fields = buildCertificationFields(
+        input(
+          [source, duplicate],
+          [
+            [source.id, '3'],
+            [duplicate.id, '4']
+          ]
+        ),
+        '1.0.0'
+      )
+
+      expect(fields.exhibits.map(({ method }) => method)).toEqual(['extension', 'duplicate'])
+      expect(fields.exhibits[1]).toMatchObject({
+        duplicateOfCaptureId: source.id,
+        duplicateOfCitation: '3'
+      })
+      expect(fields.exhibits[0]).not.toHaveProperty('duplicateOfCaptureId')
+      expect(fields.trustedTime).toMatchObject({ stampedCount: 1, allStamped: true })
+      // Nothing observed, so nothing is all-stamped, though the copied token is present.
+      expect(buildCertificationFields(input([duplicate], []), '1.0.0').trustedTime).toMatchObject({
+        stampedCount: 0,
+        allStamped: false
+      })
+    })
+
+    it('counts neither a Duplicate nor its unstamped row among the observations', () => {
+      const html = certify(
+        [source, duplicate],
+        [
+          [source.id, '3'],
+          [duplicate.id, '4']
+        ],
+        { trustedTime: 'none' }
+      )
+
+      const trustedTime = section(html, 'Trusted time</h2>', 'Entry signatures</h2>')
+      expect(trustedTime).toContain(
+        'for any of the 1 exhibit in this export that is not a Duplicate ' +
+          '(0 eligible for timestamping, 1 not).'
+      )
+      const unstamped = section(trustedTime, 'Exhibits without trusted time', '</table>')
+      expect(unstamped.match(/<tr>/g)).toHaveLength(2)
+      expect(unstamped).not.toContain('Duplicate')
+      expect(trustedTime).toContain('<td>Duplicate of Exhibit 3</td>')
+    })
+
+    // The Duplicate shares its source's content hash and so its token, so the scope
+    // comes before "only": after it, "only" would still deny the Duplicate that token.
+    it('scopes "only" to the observations when stamped and unstamped pages sit beside a Duplicate', () => {
+      const other = capture('cap-kat-u', 'Other Page', 'https://example.com/u')
+      const mixed = input(
+        [source, other, duplicate],
+        [
+          [source.id, '3'],
+          [other.id, '5'],
+          [duplicate.id, '4']
+        ]
+      )
+      mixed.captures = [
+        { capture: source, trustedTime: token },
+        { capture: other, trustedTime: { trustedTime: 'none' } },
+        { capture: duplicate, trustedTime: token }
+      ]
+      const html = buildCertification(mixed, '1.0.0')
+
+      const trustedTime = section(html, 'Trusted time</h2>', 'Entry signatures</h2>')
+      expect(trustedTime).toContain(
+        '<p>Of the exhibits that are not Duplicates, RFC 3161 trusted time is asserted ' +
+          '<strong>only</strong> for the 1 listed as timestamped below. For the 1 remaining ' +
+          'exhibit that is not a Duplicate'
+      )
+    })
+
+    it('says so when the copied Exhibit has no recorded number', () => {
+      const html = certify([duplicate], [])
+
+      expect(html).toContain('<td>Duplicate of Exhibit (number not recorded)</td>')
+      expect(html).toContain(DUPLICATE_SENTENCE)
+      // Only Duplicates, so there is no observation to count, stamped or not.
+      const trustedTime = section(html, 'Trusted time</h2>', 'Entry signatures</h2>')
+      expect(trustedTime).toContain(
+        '<p>Every exhibit in this export is a Duplicate, listed below, so none is counted\n' +
+          '      here.</p>'
+      )
+      expect(trustedTime).not.toMatch(/\d+ exhibit/)
+      expect(trustedTime).not.toContain('Timestamped exhibits')
+      expect(trustedTime).not.toContain('Exhibits without trusted time')
+    })
+
+    it('omits the sentence and the list for a package with no Duplicate', () => {
+      const html = certify([source], [[source.id, '3']])
+
+      expect(html).not.toContain(DUPLICATE_SENTENCE)
+      expect(html).not.toContain('Duplicate')
+      expect(html).toContain('1 capture, 0 screenshots, 0 operator notes')
+    })
+
+    // A Recapture goes back to the page and observes it again, so its row is an
+    // ordinary captured page.
+    it('renders a background Recapture exactly as any other capture', () => {
+      const recapture: Capture = { ...source, method: 'background' }
+
+      expect(certify([recapture], [[source.id, '3']])).toBe(certify([source], [[source.id, '3']]))
+    })
+  })
+
+  // Ruling 47 of #1833: one sentence in the process paragraph, printed only for a package
+  // holding a `launched` Capture with a Persona, as the Duplicate sentence is for a Duplicate.
+  describe('a package holding a launched Capture with a Persona', () => {
+    const withoutPersona: Capture = {
+      ...capture('cap-kat-l', 'Ferry schedule', 'https://ferrylog.example/schedule'),
+      method: 'launched'
+    }
+    const launched: Capture = {
+      ...withoutPersona,
+      personaId: 'p-harbor',
+      personaLabel: 'Harbor Desk'
+    }
+    const token: TrustedTimeResult = { trustedTime: 'none' }
+    const certify = (captures: Capture[]): string =>
+      buildCertification(
+        {
+          caseName: 'KAT Case',
+          isDemo: false,
+          manifestHead: { index: 1, entryHash: 'e'.repeat(64) },
+          signingKeyFingerprint: 'f'.repeat(64),
+          contents: {
+            captureCount: captures.filter(({ method }) => method !== 'duplicate').length,
+            duplicateCount: captures.filter(({ method }) => method === 'duplicate').length,
+            screenshotCount: 0,
+            noteCount: 0
+          },
+          exportTimestamp: '2026-04-05T13:00:00.000Z',
+          installationId: 'install-kat',
+          operatorName: 'Det. Smith',
+          operatorRole: 'Detective',
+          operatorOrganization: 'Metro PD',
+          tsaUrl: 'https://tsa.example/timestamp',
+          tsaEnabled: true,
+          captures: captures.map((c) => ({ capture: c, trustedTime: token })),
+          entrySignatureByCaptureId: new Map<string, EntrySignatureStatus>(
+            captures.map(({ id }) => [id, 'signed'])
+          ),
+          exhibitCitationByCaptureId: new Map()
+        },
+        '1.0.0'
+      )
+    const TSA_SENTENCE_END = 'returned timestamp token was retained alongside the capture.'
+
+    it('renders the known-answer text with the sentence after the timestamp sentence', () => {
+      const html = certify([launched])
+
+      expect(html).toContain(`${TSA_SENTENCE_END} ${LAUNCHED_PERSONA_SENTENCE}</p>`)
+      expect(html.split(LAUNCHED_PERSONA_SENTENCE)).toHaveLength(2)
+      // The sentence quotes no label.
+      expect(html).not.toContain('Harbor Desk')
+      expect(createHash('sha256').update(html, 'utf-8').digest('hex')).toBe(
+        '66cb28d615de36b2926bbf3ea29bd18eee0ef9f0834afbe6b3f306e3e88f508c'
+      )
+    })
+
+    it('puts the Duplicate sentence after it, so a package with both reads in that order', () => {
+      const duplicate: Capture = {
+        ...capture('cap-kat-m', 'Ferry schedule', 'https://ferrylog.example/schedule'),
+        method: 'duplicate',
+        duplicateOfCaptureId: launched.id,
+        personaId: 'p-harbor',
+        personaLabel: 'Harbor Desk'
+      }
+
+      expect(certify([launched, duplicate])).toContain(
+        `${TSA_SENTENCE_END} ${LAUNCHED_PERSONA_SENTENCE} ${DUPLICATE_SENTENCE}</p>`
+      )
+    })
+
+    it('omits the sentence for a launched Capture with no Persona', () => {
+      expect(certify([withoutPersona])).not.toContain(LAUNCHED_PERSONA_SENTENCE)
+    })
+
+    // Only the launched methods have a sentence here: a Duplicate copies its source's Persona
+    // fields.
+    it('renders any other method carrying a Persona as it renders it without one', () => {
+      for (const method of ['background', 'duplicate', 'extension', 'companion'] as const) {
+        const other = { ...launched, method }
+        const html = certify([other])
+        expect(html, method).not.toContain(LAUNCHED_PERSONA_SENTENCE)
+        expect(html, method).toBe(certify([{ ...withoutPersona, method }]))
+      }
+    })
+
+    // #600, ruling 47: a Capture nobody clicked to take is named on this document, with a
+    // Persona or without one.
+    describe('and a launched-passive Capture', () => {
+      const passive: Capture = { ...launched, id: 'cap-kat-p', method: 'launched-passive' }
+      const passiveWithoutPersona: Capture = {
+        ...withoutPersona,
+        id: 'cap-kat-q',
+        method: 'launched-passive'
+      }
+
+      it("says one with a Persona was taken without a click in the Persona's browser", () => {
+        const html = certify([passive])
+        expect(html).toContain(`${TSA_SENTENCE_END} ${LAUNCHED_PASSIVE_PERSONA_SENTENCE}</p>`)
+        expect(html).not.toContain(LAUNCHED_PERSONA_SENTENCE)
+        expect(html).not.toContain(LAUNCHED_PASSIVE_SENTENCE)
+        expect(html).not.toContain('Harbor Desk')
+      })
+
+      it('says one with no Persona was taken without a click in the launched browser', () => {
+        const html = certify([passiveWithoutPersona])
+        expect(html).toContain(`${TSA_SENTENCE_END} ${LAUNCHED_PASSIVE_SENTENCE}</p>`)
+        expect(html).not.toContain(LAUNCHED_PASSIVE_PERSONA_SENTENCE)
+      })
+
+      it('prints each sentence once, launched first and the Duplicate sentence last', () => {
+        const duplicate: Capture = {
+          ...passive,
+          id: 'cap-kat-d',
+          method: 'duplicate',
+          duplicateOfCaptureId: passive.id
+        }
+        const html = certify([
+          passiveWithoutPersona,
+          passive,
+          launched,
+          duplicate,
+          { ...passive, id: 'cap-kat-r' }
+        ])
+        expect(html).toContain(
+          `${TSA_SENTENCE_END} ${LAUNCHED_PERSONA_SENTENCE} ${LAUNCHED_PASSIVE_PERSONA_SENTENCE} ` +
+            `${LAUNCHED_PASSIVE_SENTENCE} ${DUPLICATE_SENTENCE}</p>`
+        )
+        for (const sentence of [LAUNCHED_PASSIVE_PERSONA_SENTENCE, LAUNCHED_PASSIVE_SENTENCE]) {
+          expect(html.split(sentence)).toHaveLength(2)
+        }
+      })
+
+      // #599 criterion 1.
+      it('never calls it witnessed', () => {
+        const html = certify([passive, passiveWithoutPersona])
+        expect(html).not.toMatch(/witness/i)
+      })
+    })
+  })
+})
+
+const DUPLICATE_SENTENCE =
+  'Duplicates copy an earlier capture and observed nothing themselves, so they are left out ' +
+  'of the trusted-time counts below and listed separately.'
+
+const LAUNCHED_PERSONA_SENTENCE =
+  "A capture whose method is launched and whose manifest entry names a Persona was captured in the Persona's launched browser."
+
+const LAUNCHED_PASSIVE_PERSONA_SENTENCE =
+  'A capture whose method is launched-passive and whose manifest entry names a Persona was ' +
+  "taken without a click in the Persona's launched browser."
+
+const LAUNCHED_PASSIVE_SENTENCE =
+  'A capture whose method is launched-passive and whose manifest entry names no Persona was ' +
+  'taken without a click in the launched browser.'

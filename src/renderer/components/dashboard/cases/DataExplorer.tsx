@@ -1,20 +1,25 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from '@tanstack/react-router'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { Search, ShieldCheck, Upload, X } from 'lucide-react'
 import type { ExhibitVerification, InventoryRow } from '@shared/types'
 import { Button } from '@renderer/components/ui'
-import { captureContentQueryOptions, capturesQueryOptions } from '@renderer/lib/api/captures'
+import {
+  captureContentQueryOptions,
+  captureMhtmlPartsQueryOptions,
+  capturesQueryOptions
+} from '@renderer/lib/api/captures'
 import {
   exhibitInventoryQueryOptions,
   manifestSnapshotQueryOptions,
+  storedImageQueryOptions,
   useVerifyAll
 } from '@renderer/lib/api/exhibits'
 import {
   extractedDataCategoriesQueryOptions,
   extractedDataSubcategoriesQueryOptions
 } from '@renderer/lib/api/extractedData'
-import { useStagingMutations } from '@renderer/lib/api/staging'
+import { stagingToolReportQueryOptions, useStagingMutations } from '@renderer/lib/api/staging'
 import { useAppStore } from '@renderer/stores/appStore'
 import {
   selectorMatchCountsQueryOptions,
@@ -25,8 +30,23 @@ import { DataTree } from '@renderer/components/data/DataTree'
 import { ArtifactTable, type StagingRowActions } from '@renderer/components/data/ArtifactTable'
 import { ArtifactTabs, type ArtifactTab } from '@renderer/components/data/ArtifactTabs'
 import { PropertiesTab } from '@renderer/components/data/PropertiesTab'
+import { ToolReportTab } from '@renderer/components/data/ToolReportTab'
+import { useToolReportCapture } from '@renderer/components/data/useToolReportCapture'
+import {
+  NOT_READ,
+  readsAsToolReport,
+  toolReportOutcome
+} from '@renderer/components/data/toolReportModel'
 import { ExtractedTextTab } from '@renderer/components/data/ExtractedTextTab'
 import { HeadersTlsTab, hasHeadersOrTls } from '@renderer/components/data/HeadersTlsTab'
+import {
+  IMAGE_TAB_HINT,
+  ImageExhibitEditor,
+  ImageTab,
+  type ImageAnnotations
+} from '@renderer/components/data/ImageTab'
+import { MhtmlPartsTab } from '@renderer/components/data/MhtmlPartsTab'
+import { PARTS_TAB_HINT } from '@renderer/components/data/mhtmlPartsModel'
 import {
   ChainVerdict,
   ManifestLedgerTab,
@@ -38,7 +58,7 @@ import { IndicatorsView } from '@renderer/components/data/IndicatorsView'
 import { UnreviewedView } from '@renderer/components/data/UnreviewedView'
 import { DiscardStagedDialog } from '@renderer/components/data/DiscardStagedDialog'
 import { useDataContextMenu } from '@renderer/components/data/useDataContextMenu'
-import { copyValue } from '@renderer/components/data/copy'
+import { copyDigest, copyValue } from '@renderer/components/data/copy'
 import { targetExhibitId, type LedgerRow } from '@renderer/components/data/ledgerModel'
 import {
   buildDataTree,
@@ -52,6 +72,7 @@ import {
   type IndicatorCategoryNode
 } from '@renderer/components/data/dataTreeModel'
 import {
+  exhibitLabel,
   filterRows,
   integrityCounts,
   rowsForNode,
@@ -84,7 +105,7 @@ function nodeTitle(key: DataNodeKey, rows: InventoryRow[]): { title: string; sub
     const id = key.slice('exhibit:'.length)
     const row = rows.find((r) => r.entity === 'exhibit' && r.id === id)
     return row && row.entity === 'exhibit'
-      ? { title: row.name, subtitle: `Exhibit ${row.citation}` }
+      ? { title: row.name, subtitle: exhibitLabel(row) }
       : { title: 'Exhibit', subtitle: '' }
   }
   if (key.startsWith('derived:')) {
@@ -126,6 +147,46 @@ function ReadFailed({
   )
 }
 
+// Mounted only while its tab shows, so the archive is read every time the tab is shown,
+// including when it leads the strip as soon as a row is selected (#991).
+function MhtmlPartsRead({ captureId, anchored }: { captureId: string; anchored: boolean }) {
+  const { data, isPending, isError, error, refetch } = useQuery(
+    captureMhtmlPartsQueryOptions(captureId)
+  )
+  if (isError) {
+    return <ReadFailed what="the MHTML parts" error={error} onRetry={() => void refetch()} />
+  }
+  if (isPending) {
+    return <p className="p-4 text-xs text-text-muted">Reading the stored MHTML…</p>
+  }
+  return (
+    <MhtmlPartsTab
+      listing={data}
+      anchored={anchored}
+      onCopy={(value, label) => void copyValue(value, label)}
+      onCopyDigest={(value, label) => void copyDigest(value, label)}
+    />
+  )
+}
+
+// Mounted only while its tab shows, as the parts read is.
+function StoredImageRead({
+  caseId,
+  id,
+  name,
+  annotations
+}: {
+  caseId: string
+  id: string
+  name: string
+  annotations?: ImageAnnotations
+}) {
+  const { data, isPending, isError, error, refetch } = useQuery(storedImageQueryOptions(caseId, id))
+  if (isError) return <ReadFailed what="the image" error={error} onRetry={() => void refetch()} />
+  if (isPending) return <p className="p-4 text-xs text-text-muted">Reading the stored image…</p>
+  return <ImageTab name={name} result={data} annotations={annotations} />
+}
+
 export function DataExplorer() {
   const { caseId } = useParams({ from: '/cases/$caseId/data' })
   const [node, setNode] = useState<DataNodeKey>('data-sources')
@@ -156,6 +217,7 @@ export function DataExplorer() {
     data: inventory,
     isLoading,
     isError: inventoryFailed,
+    isFetching: inventoryFetching,
     error: inventoryError,
     refetch: refetchInventory
   } = useQuery(exhibitInventoryQueryOptions(caseId))
@@ -284,12 +346,57 @@ export function DataExplorer() {
   // is empty.
   const shownRow = tableRows.find((row) => row.id === selectedId) ?? tableRows[0]
   const selectedRow = shownRow?.raw ?? null
+
+  // The image Exhibit being annotated (#2552), whose editor takes the table's and the strip's
+  // place. Another row, or another node, ends it.
+  const [annotatingId, setAnnotatingId] = useState<string | null>(null)
+  if (annotatingId !== null && annotatingId !== selectedRow?.id) setAnnotatingId(null)
+  const stopAnnotating = useCallback(() => setAnnotatingId(null), [])
+  // The image Exhibit whose annotations the Operator hid, as a Capture's are (#2543): reading
+  // and annotating share it, and another image opens with its own shown.
+  const [hiddenOn, setHiddenOn] = useState<string | null>(null)
+  const annotatedImage =
+    selectedRow?.entity === 'exhibit' && selectedRow.kind === 'image' ? selectedRow : null
+  const overlayVisible = annotatedImage === null || hiddenOn !== annotatedImage.id
+  const setOverlayVisible = (next: boolean) =>
+    setHiddenOn(next ? null : (annotatedImage?.id ?? null))
+  // An image Exhibit opened at one of its pins from a pin note or the pin note search (#2540),
+  // whatever the table shows. It waits for the inventory, and one this Case does not hold is
+  // dropped, so it cannot open on a later visit.
+  const imageRequest = useAppStore((s) => s.imageRequest)
+  const takeImageRequest = useAppStore((s) => s.takeImageRequest)
+  useEffect(() => {
+    if (imageRequest === null || !inventory) return
+    const held = inventory.rows.some((row) => row.entity === 'exhibit' && row.id === imageRequest)
+    if (!held && inventoryFetching) return
+    takeImageRequest()
+    if (!held) return
+    setNode('data-sources')
+    setQuery('')
+    setMultiIds(new Set())
+    setSelectedId(imageRequest)
+    setAnnotatingId(imageRequest)
+    setHiddenOn(null)
+  }, [imageRequest, inventory, inventoryFetching, takeImageRequest])
   const selectedCapture =
     selectedRow?.entity === 'exhibit' ? captureById.get(selectedRow.id) : undefined
-  const { data: extractedText } = useQuery({
+  const { data: extractedText, isPending: textPending } = useQuery({
     ...captureContentQueryOptions(selectedCapture?.id ?? '', 'txt'),
     enabled: selectedCapture !== undefined
   })
+  // Read whichever tab shows, since an unrecognized file's line belongs in Properties.
+  const pooledReport = selectedRow && readsAsToolReport(selectedRow) ? selectedRow : null
+  const {
+    data: toolReportRead,
+    isFetching: toolReportReading,
+    isError: toolReportFailed,
+    error: toolReportError,
+    refetch: refetchToolReport
+  } = useQuery({
+    ...stagingToolReportQueryOptions(caseId, pooledReport?.id ?? ''),
+    enabled: pooledReport !== null
+  })
+  const reportCapture = useToolReportCapture(caseId, pooledReport?.id ?? null)
   const highlightSelector = keywordSelectorId
     ? selectors.find((selector) => selector.id === keywordSelectorId)
     : undefined
@@ -356,6 +463,16 @@ export function DataExplorer() {
     setSelectedId(null)
     setMultiIds(new Set())
   }, [])
+  const setExpandedKeys = useCallback((keys: DataNodeKey[], open: boolean) => {
+    setExpanded((current) => {
+      const next = new Set(current)
+      for (const key of keys) {
+        if (open) next.add(key)
+        else next.delete(key)
+      }
+      return next
+    })
+  }, [])
   // Counts rail clicks so the Indicators view can leave search mode even when
   // the click re-picks the node already selected.
   const [railPicks, setRailPicks] = useState(0)
@@ -363,8 +480,11 @@ export function DataExplorer() {
     (key: DataNodeKey) => {
       selectNode(key)
       setRailPicks((picks) => picks + 1)
+      // The Indicators group's view asks for a category from the rail, so a
+      // pick of the group opens it to show its categories (#2346).
+      if (key === 'indicators') setExpandedKeys(['indicators'], true)
     },
-    [selectNode]
+    [selectNode, setExpandedKeys]
   )
   const toggleMulti = useCallback((id: string) => {
     setMultiIds((current) => {
@@ -383,16 +503,6 @@ export function DataExplorer() {
       return next
     })
   }
-  const setExpandedKeys = useCallback((keys: DataNodeKey[], open: boolean) => {
-    setExpanded((current) => {
-      const next = new Set(current)
-      for (const key of keys) {
-        if (open) next.add(key)
-        else next.delete(key)
-      }
-      return next
-    })
-  }, [])
 
   // Show target (ledger) and Show only this: land on the row under its own
   // node so the selection is visible whatever the rail was showing.
@@ -412,15 +522,10 @@ export function DataExplorer() {
     [rows, selectNode]
   )
 
-  // A pick in the view's columns moves the rail with it, opening the category
-  // so the selected row is visible.
-  const selectIndicator = useCallback(
-    (category: string, subcategory: string | null) => {
-      selectNode(
-        subcategory === null
-          ? indicatorCategoryKey(category)
-          : indicatorSubcategoryKey(category, subcategory)
-      )
+  const selectIndicatorSubcategory = useCallback(
+    (category: string, subcategory: string) => {
+      selectNode(indicatorSubcategoryKey(category, subcategory))
+      // Open the category in the rail so the selected row is visible.
       setExpandedKeys(['indicators', indicatorCategoryKey(category)], true)
     },
     [selectNode, setExpandedKeys]
@@ -436,6 +541,7 @@ export function DataExplorer() {
     rows,
     indicatorCategories: indicatorCategoryNames,
     context,
+    query,
     captureIds,
     onOpenCapture: openCapture,
     onVerify: verifyIds,
@@ -450,7 +556,7 @@ export function DataExplorer() {
       const targetId = line ? targetExhibitId(line, rows) : null
       if (targetId) showRow(targetId)
     },
-    onCopyHash: (value: string, label: string) => void copyValue(value, label)
+    onCopyHash: (value: string, label: string) => void copyDigest(value, label)
   }
 
   // Without the inventory the integrity buckets and the table would read as
@@ -487,6 +593,37 @@ export function DataExplorer() {
   // A tab with no data for the row's kind is absent, not empty (#1150).
   const tabs: ArtifactTab[] = []
   if (selectedRow) {
+    // A pooled image too, so the Operator sees what a Commit would anchor.
+    if (selectedRow.entity !== 'derived-file' && selectedRow.kind === 'image') {
+      tabs.push({
+        id: 'image',
+        label: 'Image',
+        hint: IMAGE_TAB_HINT,
+        content: (
+          <StoredImageRead
+            key={selectedRow.id}
+            caseId={caseId}
+            id={selectedRow.id}
+            name={selectedRow.name}
+            annotations={
+              annotatedImage
+                ? {
+                    exhibitId: annotatedImage.id,
+                    overlayVisible,
+                    toggleOverlay: () => setOverlayVisible(!overlayVisible),
+                    // Selects it as well: unselected, it shows only while it is the first row, and
+                    // a row a sync brings above it would end the edit.
+                    onAnnotate: () => {
+                      setSelectedId(annotatedImage.id)
+                      setAnnotatingId(annotatedImage.id)
+                    }
+                  }
+                : undefined
+            }
+          />
+        )
+      })
+    }
     // A zero-byte sidecar is no text, not one empty line.
     if (selectedCapture && typeof extractedText === 'string' && extractedText.length > 0) {
       tabs.push({
@@ -501,6 +638,22 @@ export function DataExplorer() {
                 ? { pattern: highlightSelector.pattern, isRegex: highlightSelector.isRegex }
                 : undefined
             }
+          />
+        )
+      })
+    }
+    // Pushed once the text read settles, failed or not: before then the tab would lead for a
+    // moment and start a read the strip then drops.
+    if (selectedCapture?.format === 'mhtml' && selectedCapture.mhtmlPath && !textPending) {
+      tabs.push({
+        id: 'parts',
+        label: 'MHTML Parts',
+        hint: PARTS_TAB_HINT,
+        content: (
+          <MhtmlPartsRead
+            key={selectedCapture.id}
+            captureId={selectedCapture.id}
+            anchored={selectedRow.rowType === 'anchored' && selectedRow.anchored}
           />
         )
       })
@@ -537,6 +690,13 @@ export function DataExplorer() {
         )
       })
     }
+    // A failed re-read keeps the earlier reading as data; it shows as failed, not as read.
+    const lastReport =
+      pooledReport && toolReportRead && !toolReportFailed
+        ? toolReportOutcome(toolReportRead, pooledReport.sizeBytes)
+        : undefined
+    // Nothing the earlier reading said shows while the file is read again.
+    const toolReport = toolReportReading ? undefined : lastReport
     tabs.push({
       id: 'properties',
       label: 'Properties',
@@ -546,23 +706,53 @@ export function DataExplorer() {
           row={selectedRow}
           rows={rows}
           capture={selectedCapture}
+          toolReport={
+            toolReport?.place === 'properties' ? `${NOT_READ} ${toolReport.reason}` : undefined
+          }
           onCopy={(value, label) => void copyValue(value, label)}
+          onCopyDigest={(value, label) => void copyDigest(value, label)}
         />
       )
     })
+    // A file an earlier reading found to be no report gets no tab while it is read again.
+    if (pooledReport && lastReport?.place !== 'properties') {
+      const outcome = toolReportReading ? undefined : lastReport
+      const count = outcome?.place === 'list' ? outcome.report.records.length : null
+      tabs.push({
+        id: 'tool-report',
+        label: 'Tool report',
+        hint: count === null ? undefined : String(count),
+        content: toolReportFailed ? (
+          <ReadFailed
+            what="the tool report"
+            error={toolReportError}
+            onRetry={() => void refetchToolReport()}
+          />
+        ) : (
+          <ToolReportTab
+            key={pooledReport.id}
+            outcome={outcome}
+            captures={captures}
+            capture={reportCapture}
+            onOpenCapture={openCapture}
+          />
+        )
+      })
+    }
   }
 
   const anchoredExhibitIds = rows
     .filter((row) => row.entity === 'exhibit' && row.rowType === 'anchored')
     .map((row) => row.id)
-  // The Exhibits under the current node, for the pane header's Verify — the
-  // inline route for the node menu's Verify (#1151). Same context as the
-  // table and the menu, so a Selector's hits are the rows it verifies.
-  const nodeExhibitIds = rowsForNode(rows, node, captureFacts, { verifications, keywordMatches })
-    .filter((row) => row.entity === 'exhibit')
+  // The Exhibits the table lists for the current node, for "Verify listed" above it: the rows
+  // of the node that a typed search has left. Same context as the table, so a Selector's hits
+  // are the rows it verifies, and a row the search hid is not verified unseen.
+  const listedIds = new Set(tableRows.map((row) => row.id))
+  const listedExhibitIds = rowsForNode(rows, node, captureFacts, { verifications, keywordMatches })
+    .filter((row) => row.entity === 'exhibit' && listedIds.has(row.id))
     .map((row) => row.id)
   const showNodeVerify =
-    nodeExhibitIds.length > 0 && node !== 'integrity-exceptions' && node !== 'manifest-ledger'
+    listedExhibitIds.length > 0 && node !== 'integrity-exceptions' && node !== 'manifest-ledger'
   const selectedExhibitId =
     selectedRow && selectedRow.rowType === 'anchored'
       ? selectedRow.entity === 'derived-file'
@@ -574,7 +764,7 @@ export function DataExplorer() {
     <div className="flex h-full min-h-0" data-testid="data-explorer">
       <aside className="flex w-[276px] shrink-0 flex-col border-r border-border bg-surface">
         <div className="border-b border-border p-2.5">
-          <div className="flex items-center gap-1.5 rounded border border-border-strong bg-canvas px-2 py-[5px]">
+          <div className="flex items-center gap-1.5 rounded border border-input bg-canvas px-2 py-[5px]">
             <Search size={13} className="shrink-0 text-text-muted" />
             <input
               type="text"
@@ -618,10 +808,19 @@ export function DataExplorer() {
             category={indicatorPick.category}
             subcategory={indicatorPick.subcategory}
             railPicks={railPicks}
-            onSelect={selectIndicator}
+            onSelectSubcategory={selectIndicatorSubcategory}
           />
         ) : node === 'unreviewed' ? (
           <UnreviewedView caseId={caseId} onTotal={reportUnreviewed} />
+        ) : annotatedImage && annotatingId === annotatedImage.id ? (
+          <ImageExhibitEditor
+            caseId={caseId}
+            exhibitId={annotatedImage.id}
+            name={annotatedImage.name}
+            overlayVisible={overlayVisible}
+            setOverlayVisible={setOverlayVisible}
+            onDone={stopAnnotating}
+          />
         ) : (
           <>
             <section className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -650,12 +849,12 @@ export function DataExplorer() {
                     size="sm"
                     className="gap-1.5"
                     disabled={progress !== null}
-                    title="Verify every exhibit under this node"
-                    onClick={() => verifyIds(nodeExhibitIds)}
+                    title="Verify every Exhibit the table lists"
+                    onClick={() => verifyIds(listedExhibitIds)}
                     data-testid="node-verify"
                   >
                     <ShieldCheck size={12} strokeWidth={1.8} />
-                    Verify
+                    Verify listed
                   </Button>
                 )}
                 {node === 'staging' && (
@@ -741,7 +940,7 @@ export function DataExplorer() {
                       data-testid="row-verify"
                     >
                       <ShieldCheck size={12} strokeWidth={1.8} />
-                      Verify
+                      Verify Exhibit
                     </Button>
                   ) : undefined
                 }

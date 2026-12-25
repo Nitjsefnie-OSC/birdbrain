@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { renderHook, act } from '@testing-library/react'
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest'
+import { renderHook, act, waitFor } from '@testing-library/react'
 
 // Mock the router module so we don't pull in the full route tree, and so we can
 // assert navigation intent and control the current pathname. vi.hoisted keeps
 // these refs available inside the hoisted vi.mock factory.
-const { navigate, routerState } = vi.hoisted(() => ({
+const { navigate, routerState, diagnosticsLog } = vi.hoisted(() => ({
   navigate: vi.fn(),
-  routerState: { location: { pathname: '/' } }
+  routerState: { location: { pathname: '/' } },
+  diagnosticsLog: vi.fn(async () => {})
 }))
 vi.mock('@renderer/router', () => ({
   router: {
@@ -21,14 +22,19 @@ vi.mock('@renderer/router', () => ({
 import { useServerStatus } from '@renderer/hooks/useServerStatus'
 import { useAppStore } from '@renderer/stores/appStore'
 import { queryClient } from '@renderer/lib/queryClient'
-import { queryKeys } from '@renderer/lib/queries'
-import type { Capture } from '@shared/types'
-import type { DeepLinkTarget, ExtensionAttachEvent } from '@shared/ipc'
+import { queryKeys } from '@renderer/lib/api/keys'
+import type { Capture, LaunchedBrowserStatus } from '@shared/types'
+import type {
+  DeepLinkTarget,
+  ExtensionAttachEvent,
+  ExtensionConnectionEvent,
+  SessionStateEvent
+} from '@shared/ipc'
 import { fakeBridge } from '../fakeBridge'
 
 // Registry of the callbacks the hook subscribes with, keyed by channel.
 type Handlers = {
-  extension?: (p: { connected: boolean }) => void
+  extension?: (p: ExtensionConnectionEvent) => void
   session?: (s: { sessionActive: boolean; activeCaseId?: string | null }) => void
   capture?: (e: unknown) => void
   newCapture?: (c: Capture) => void
@@ -36,15 +42,26 @@ type Handlers = {
   selectorRematched?: (p: { caseId: string }) => void
   sharingChanged?: (p: { caseId: string }) => void
   deepLink?: (t: DeepLinkTarget) => void
+  launchedBrowser?: (s: LaunchedBrowserStatus) => void
+  popOut?: (e: { poppedOut: boolean }) => void
 }
 
-function installBirdbrain(handlers: Handlers, unsubs: Record<string, ReturnType<typeof vi.fn>>) {
+// What main holds when the hook mounts. The default is no Capture Session.
+const idle: SessionStateEvent = { sessionActive: false, activeCaseId: null, captureCount: 0 }
+
+function installBirdbrain(
+  handlers: Handlers,
+  unsubs: Record<string, ReturnType<typeof vi.fn>>,
+  snapshot: () => Promise<SessionStateEvent>
+) {
   const register = (key: keyof Handlers, unsubKey: string) => (cb: unknown) => {
     handlers[key] = cb as never
     unsubs[unsubKey] = unsubs[unsubKey] ?? vi.fn()
     return unsubs[unsubKey]
   }
   fakeBridge({
+    session: { snapshot },
+    diagnostics: { log: diagnosticsLog },
     onExtensionConnection: register('extension', 'extension'),
     onSessionStateChanged: register('session', 'session'),
     onCaptureActivity: register('capture', 'capture'),
@@ -52,7 +69,9 @@ function installBirdbrain(handlers: Handlers, unsubs: Record<string, ReturnType<
     onExtensionAttach: register('extensionAttach', 'extensionAttach'),
     onSelectorRematched: register('selectorRematched', 'selectorRematched'),
     onSharingChanged: register('sharingChanged', 'sharingChanged'),
-    onDeepLinkNavigate: register('deepLink', 'deepLink')
+    onDeepLinkNavigate: register('deepLink', 'deepLink'),
+    onLaunchedBrowserStatus: register('launchedBrowser', 'launchedBrowser'),
+    onLaunchedBrowserPopOut: register('popOut', 'popOut')
   })
 }
 
@@ -73,16 +92,20 @@ function makeCapture(caseId: string, id: string): Capture {
 describe('useServerStatus', () => {
   let handlers: Handlers
   let unsubs: Record<string, ReturnType<typeof vi.fn>>
+  let snapshot: Mock<() => Promise<SessionStateEvent>>
 
   beforeEach(() => {
     handlers = {}
     unsubs = {}
+    snapshot = vi.fn(async () => idle)
     navigate.mockClear()
+    diagnosticsLog.mockClear()
     routerState.location.pathname = '/'
-    installBirdbrain(handlers, unsubs)
+    installBirdbrain(handlers, unsubs, () => snapshot())
     // Reset shared store state used across assertions.
     useAppStore.getState().setConnectedToExtension(false)
     useAppStore.getState().setSessionActive(false)
+    useAppStore.getState().setActiveCaseId(null)
     queryClient.clear()
   })
 
@@ -102,12 +125,17 @@ describe('useServerStatus', () => {
     expect(useAppStore.getState().selectedCaptureId).toBe('cap-9')
   })
 
-  it('mirrors extension connection state into the store', () => {
+  it('mirrors extension connection state and its versions into the store', () => {
     renderHook(() => useServerStatus())
-    act(() => handlers.extension?.({ connected: true }))
+    act(() => handlers.extension?.({ connected: true, version: '0.9.2', appVersion: '0.9.4' }))
     expect(useAppStore.getState().connectedToExtension).toBe(true)
-    act(() => handlers.extension?.({ connected: false }))
+    expect(useAppStore.getState().extensionVersions).toEqual({
+      version: '0.9.2',
+      appVersion: '0.9.4'
+    })
+    act(() => handlers.extension?.({ connected: false, version: null, appVersion: '0.9.4' }))
     expect(useAppStore.getState().connectedToExtension).toBe(false)
+    expect(useAppStore.getState().extensionVersions).toBeNull()
   })
 
   it('updates session active state and appends capture activity', () => {
@@ -126,6 +154,119 @@ describe('useServerStatus', () => {
     expect(navigate).toHaveBeenCalledWith({
       to: '/cases/$caseId',
       params: { caseId: 'case-9' }
+    })
+  })
+
+  it('keeps the Active Case each session event names', () => {
+    renderHook(() => useServerStatus())
+    act(() => handlers.session?.({ sessionActive: false, activeCaseId: 'case-9' }))
+    expect(useAppStore.getState().activeCaseId).toBe('case-9')
+    act(() => handlers.session?.({ sessionActive: false, activeCaseId: null }))
+    expect(useAppStore.getState().activeCaseId).toBeNull()
+  })
+
+  // A stop still names its Case. Stopping from the dashboard or Settings must not pull the
+  // Operator into it (the revision assessment's build notes).
+  it('does not follow a stopped Capture Session into its Case', () => {
+    routerState.location.pathname = '/settings'
+    renderHook(() => useServerStatus())
+    act(() => handlers.session?.({ sessionActive: true, activeCaseId: 'case-9' }))
+    navigate.mockClear()
+    routerState.location.pathname = '/'
+    act(() => handlers.session?.({ sessionActive: false, activeCaseId: 'case-9' }))
+    expect(navigate).not.toHaveBeenCalled()
+    expect(useAppStore.getState().sessionActive).toBe(false)
+    expect(useAppStore.getState().activeCaseId).toBe('case-9')
+  })
+
+  // The extension's popup activates a Case with no Capture Session running.
+  it('still opens a Case the extension activates while no Capture Session runs', () => {
+    renderHook(() => useServerStatus())
+    act(() => handlers.session?.({ sessionActive: false, activeCaseId: 'case-3' }))
+    expect(navigate).toHaveBeenCalledWith({ to: '/cases/$caseId', params: { caseId: 'case-3' } })
+  })
+
+  // #815: a reload starts the store Idle, and main pushes only on a change, so the Dashboard read
+  // Idle through a running Capture Session until a Case route activated.
+  describe('reading the Capture Session from main at mount', () => {
+    const active: SessionStateEvent = {
+      sessionActive: true,
+      activeCaseId: 'case-9',
+      captureCount: 2
+    }
+
+    function deferred(): {
+      promise: Promise<SessionStateEvent>
+      resolve: (s: SessionStateEvent) => void
+    } {
+      let resolve: (s: SessionStateEvent) => void = () => {}
+      const promise = new Promise<SessionStateEvent>((r) => (resolve = r))
+      return { promise, resolve }
+    }
+
+    it('shows a running Capture Session without entering its Case', async () => {
+      snapshot.mockResolvedValue(active)
+      renderHook(() => useServerStatus())
+      await waitFor(() => expect(useAppStore.getState().sessionActive).toBe(true))
+      expect(useAppStore.getState().activeCaseId).toBe('case-9')
+      expect(snapshot).toHaveBeenCalledTimes(1)
+      expect(navigate).not.toHaveBeenCalled()
+    })
+
+    // Started active, so a read that never wrote the store would fail here.
+    it('reads Idle when main holds no Capture Session', async () => {
+      useAppStore.setState({ sessionActive: true, activeCaseId: 'case-1' })
+      renderHook(() => useServerStatus())
+      await waitFor(() => expect(useAppStore.getState().sessionActive).toBe(false))
+      expect(useAppStore.getState().activeCaseId).toBeNull()
+      expect(navigate).not.toHaveBeenCalled()
+    })
+
+    it('asks main again rather than reading a cached snapshot', async () => {
+      queryClient.setQueryData(queryKeys.session, active)
+      useAppStore.setState({ sessionActive: true })
+      renderHook(() => useServerStatus())
+      await waitFor(() => expect(useAppStore.getState().sessionActive).toBe(false))
+      expect(snapshot).toHaveBeenCalledTimes(1)
+    })
+
+    it('yields to a pushed state that lands before the read returns', async () => {
+      const read = deferred()
+      snapshot.mockReturnValue(read.promise)
+      routerState.location.pathname = '/cases/case-9/overview'
+      renderHook(() => useServerStatus())
+      act(() => handlers.session?.(active))
+      await act(async () => {
+        read.resolve(idle)
+        await read.promise
+      })
+      expect(useAppStore.getState().sessionActive).toBe(true)
+      expect(useAppStore.getState().activeCaseId).toBe('case-9')
+    })
+
+    it('writes nothing once unmounted', async () => {
+      const read = deferred()
+      snapshot.mockReturnValue(read.promise)
+      const { unmount } = renderHook(() => useServerStatus())
+      unmount()
+      await act(async () => {
+        read.resolve(active)
+        await read.promise
+      })
+      expect(useAppStore.getState().sessionActive).toBe(false)
+      expect(useAppStore.getState().activeCaseId).toBeNull()
+    })
+
+    it('leaves the store Idle and logs the failure when the read fails', async () => {
+      snapshot.mockRejectedValue(new Error('main is gone'))
+      renderHook(() => useServerStatus())
+      await waitFor(() =>
+        expect(diagnosticsLog).toHaveBeenCalledWith(
+          expect.objectContaining({ code: 'query.failed', context: { domain: 'session' } })
+        )
+      )
+      expect(useAppStore.getState().sessionActive).toBe(false)
+      expect(useAppStore.getState().activeCaseId).toBeNull()
     })
   })
 
@@ -151,6 +292,11 @@ describe('useServerStatus', () => {
     // An open Data screen refetches its inventory and ledger (#1552).
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.exhibitInventory('case-1') })
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.manifestSnapshot('case-1') })
+    // Its selector matches are written at ingest, so an active selector filter
+    // re-resolves rather than leaving the new capture out of its list (#1203).
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: queryKeys.selectorMatchingCapturesAll('case-1')
+    })
   })
 
   it('seeds a fresh list when no captures were cached', () => {
@@ -240,6 +386,52 @@ describe('useServerStatus', () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.sharingSyncState('case-7') })
   })
 
+  // #2546: a sync round can bring a member's annotations to the Capture that is open.
+  it('reads the annotations of an open Capture again when a Shared Case changes', () => {
+    queryClient.setQueryData(queryKeys.annotations('cap-7'), { annotations: null })
+    renderHook(() => useServerStatus())
+    act(() => handlers.sharingChanged?.({ caseId: 'case-7' }))
+    expect(queryClient.getQueryState(queryKeys.annotations('cap-7'))?.isInvalidated).toBe(true)
+  })
+
+  it('writes each launched browser status into its query', () => {
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+    renderHook(() => useServerStatus())
+    const browser = {
+      family: 'chrome' as const,
+      label: 'Google Chrome',
+      caseId: 'case-1',
+      version: null,
+      connection: 'pipe' as const,
+      extensionWarnings: [],
+      sessionStartedAt: null,
+      tabs: []
+    }
+    act(() => handlers.launchedBrowser?.({ state: 'starting', browser, step: 'browser' }))
+    expect(queryClient.getQueryData(queryKeys.launchedBrowserStatus)).toEqual({
+      state: 'starting',
+      browser,
+      step: 'browser'
+    })
+    expect(invalidate).not.toHaveBeenCalled()
+    // An open browser has had its version saved, which the found-browsers list shows.
+    const open: LaunchedBrowserStatus = {
+      state: 'open',
+      browser: { ...browser, version: '149.0.7827.55' }
+    }
+    act(() => handlers.launchedBrowser?.(open))
+    expect(queryClient.getQueryData(queryKeys.launchedBrowserStatus)).toEqual(open)
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.launchedBrowsers })
+  })
+
+  it('writes whether the panel is popped out into its query', () => {
+    renderHook(() => useServerStatus())
+    act(() => handlers.popOut?.({ poppedOut: true }))
+    expect(queryClient.getQueryData(queryKeys.launchedBrowserPopOut)).toBe(true)
+    act(() => handlers.popOut?.({ poppedOut: false }))
+    expect(queryClient.getQueryData(queryKeys.launchedBrowserPopOut)).toBe(false)
+  })
+
   it('routes deep links to settings or dashboard', () => {
     renderHook(() => useServerStatus())
     act(() => handlers.deepLink?.('settings'))
@@ -254,6 +446,6 @@ describe('useServerStatus', () => {
     for (const fn of Object.values(unsubs)) {
       expect(fn).toHaveBeenCalledTimes(1)
     }
-    expect(Object.keys(unsubs)).toHaveLength(8)
+    expect(Object.keys(unsubs)).toHaveLength(10)
   })
 })

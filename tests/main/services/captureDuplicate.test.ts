@@ -5,16 +5,18 @@ import { tmpdir } from 'os'
 import { Readable } from 'stream'
 import { createHash } from 'crypto'
 import { initStorage, ensureCaseDir } from '@main/services/storage'
-import { initDatabase, closeDatabase } from '@main/services/db/core'
+import { initDatabase, closeDatabase, getDb } from '@main/services/db/core'
 import { createCase } from '@main/services/db/caseRepo'
 import { getCapture, insertCapture, listCaptures } from '@main/services/db/captureRepo'
 import { getExhibitSearchBuild } from '@main/services/db/searchFieldRepo'
 import { initManifest, verifyManifestChain } from '@main/services/manifest'
-import { createCaptureStore } from '@main/services/captureStore'
+import { createCaptureStore, defaultCaptureStore } from '@main/services/captureStore'
 import type { CaptureStore } from '@main/services/captureStore'
 import { createCaptureLifecycle } from '@main/services/captureLifecycle'
-import type { CaptureLifecycle } from '@main/services/captureLifecycle'
+import type { CaptureLifecycle, IngestParams } from '@main/services/captureLifecycle'
+import { createSelectorLifecycle } from '@main/services/selectorLifecycle'
 import type { SelectorLifecycle } from '@main/services/selectorLifecycle'
+import { createSelector } from '@main/services/db/selectorRepo'
 import { initInstallationId, resetInstallationId } from '@main/services/installationId'
 import { initSigningKey, resetSigningKey } from '@main/services/signingKey'
 import { exportCaseArchive, importCaseArchive } from '@main/services/caseArchive'
@@ -25,6 +27,17 @@ import { ManifestEntrySchema } from '@shared/schemas'
 import { canonicalStringify } from '@shared/verify'
 import type { Capture } from '@shared/types'
 import { appendFutureEntry } from '../../helpers/futureManifestEntry'
+import {
+  ENGINE_FILES,
+  ENGINE_HASHES,
+  ENGINE_INVENTORY,
+  ENGINE_SCROLL_TO_LOAD
+} from '../../helpers/captureEnginePackage'
+import {
+  ENGINE_ENTRY_FIELDS,
+  seedEngineCapture,
+  type EngineEntryFields
+} from '../../helpers/captureEngineCapture'
 
 // Duplication is a same-bytes operation, so the corroboration-only TLS re-fetch
 // (#123) that ingest performs would otherwise open a real socket while building
@@ -112,6 +125,131 @@ describe('createCaptureLifecycle.duplicate (#827)', () => {
     resetInstallationId()
     rmSync(tempDir, { recursive: true, force: true })
     vi.restoreAllMocks()
+  })
+
+  // The Case's slot is module-wide: an ingest into the Case waits for a duplicate that holds it.
+  it('holds an ingest into the Case until a duplicate holding its slot has appended', async () => {
+    let releaseCopy: () => void = () => {}
+    const copyHeld = new Promise<void>((resolve) => (releaseCopy = resolve))
+    let copyStarted = false
+    const store: CaptureStore = {
+      ...defaultCaptureStore,
+      copyArtifacts: async (...args) => {
+        copyStarted = true
+        await copyHeld
+        return defaultCaptureStore.copyArtifacts(...args)
+      }
+    }
+    const fetchTlsCertChain = vi.fn(async () => null)
+    const held = createCaptureLifecycle({
+      selectorLifecycle: { runActiveSelectorsForCapture: vi.fn() } as unknown as SelectorLifecycle,
+      store,
+      fetchTlsCertChain,
+      egressIsDirect: () => true
+    })
+
+    const duplicating = held.duplicate(source.id)
+    await vi.waitFor(() => expect(copyStarted).toBe(true))
+    const ingesting = held.ingest({
+      caseId,
+      url: 'https://example.com/later',
+      title: 'Later',
+      timestamp: '2026-04-05T13:00:00.000Z',
+      stream: Readable.from([Buffer.from('later page')]) as unknown as ReadableStream<Uint8Array>,
+      textContent: 'later',
+      headers: {},
+      browserVersion: 'Chrome/120',
+      userAgent: 'Mozilla/5.0',
+      httpStatus: 200,
+      operatorId: 'op-later',
+      operatorName: 'Later Operator',
+      toolVersion: '0.1.0'
+    })
+    await vi.waitFor(() => expect(fetchTlsCertChain).toHaveBeenCalledTimes(1))
+    // From the re-fetch to the append is microtasks only, so an ingest the slot did not hold
+    // would have appended by the next turn.
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(manifestLines()).toHaveLength(1)
+
+    releaseCopy()
+    const duplicated = await duplicating
+    const { capture } = await ingesting
+    expect(duplicated.status).toBe('duplicated')
+    const duplicateId = duplicated.status === 'duplicated' ? duplicated.capture.id : undefined
+    expect(manifestLines().map(({ captureId }) => captureId)).toEqual([
+      source.id,
+      duplicateId,
+      capture.id
+    ])
+    expect(verifyManifestChain(caseDir).valid).toBe(true)
+  })
+
+  // Three writers, with the duplicate queued behind the first ingest. A slot dropped as that
+  // ingest left it would let the second ingest append beside the duplicate that then holds it.
+  it('holds a second ingest behind a duplicate that queued behind the first', async () => {
+    let releaseCopy: () => void = () => {}
+    const copyHeld = new Promise<void>((resolve) => (releaseCopy = resolve))
+    let copyStarted = false
+    let duplicating: ReturnType<CaptureLifecycle['duplicate']> | undefined
+    const store: CaptureStore = {
+      ...defaultCaptureStore,
+      // The first ingest writes its text inside the Case's slot, so the duplicate queues there.
+      writeText: (...args) => {
+        duplicating ??= held.duplicate(source.id)
+        return defaultCaptureStore.writeText(...args)
+      },
+      copyArtifacts: async (...args) => {
+        copyStarted = true
+        await copyHeld
+        return defaultCaptureStore.copyArtifacts(...args)
+      }
+    }
+    const fetchTlsCertChain = vi.fn(async () => null)
+    const held: CaptureLifecycle = createCaptureLifecycle({
+      selectorLifecycle: { runActiveSelectorsForCapture: vi.fn() } as unknown as SelectorLifecycle,
+      store,
+      fetchTlsCertChain,
+      egressIsDirect: () => true
+    })
+    const ingest = (name: string) =>
+      held.ingest({
+        caseId,
+        url: `https://example.com/${name}`,
+        title: name,
+        timestamp: '2026-04-05T13:00:00.000Z',
+        stream: Readable.from([
+          Buffer.from(`${name} page`)
+        ]) as unknown as ReadableStream<Uint8Array>,
+        textContent: name,
+        headers: {},
+        browserVersion: 'Chrome/120',
+        userAgent: 'Mozilla/5.0',
+        httpStatus: 200,
+        operatorId: 'op-later',
+        operatorName: 'Later Operator',
+        toolVersion: '0.1.0'
+      })
+
+    const first = await ingest('first')
+    await vi.waitFor(() => expect(copyStarted).toBe(true))
+    const second = ingest('second')
+    await vi.waitFor(() => expect(fetchTlsCertChain).toHaveBeenCalledTimes(2))
+    // As above: an ingest the slot did not hold would have appended by the next turn.
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(manifestLines().map(({ captureId }) => captureId)).toEqual([source.id, first.capture.id])
+
+    releaseCopy()
+    const duplicated = await duplicating
+    const { capture } = await second
+    expect(duplicated?.status).toBe('duplicated')
+    const duplicateId = duplicated?.status === 'duplicated' ? duplicated.capture.id : undefined
+    expect(manifestLines().map(({ captureId }) => captureId)).toEqual([
+      source.id,
+      first.capture.id,
+      duplicateId,
+      capture.id
+    ])
+    expect(verifyManifestChain(caseDir).valid).toBe(true)
   })
 
   it('writes its own artifacts, its own signed entry, and leaves the chain valid', async () => {
@@ -254,6 +392,260 @@ describe('createCaptureLifecycle.duplicate (#827)', () => {
     })
     expect(ManifestEntrySchema.safeParse(entry).success).toBe(true)
     expect(verifyManifestChain(caseDir).valid).toBe(true)
+  })
+
+  // Ruling 4 of 2026-11-05 (docs/plans/2026-10-31-capture-engine-stage-2.md), and the launched
+  // browser's three fields beside it.
+  describe('a source taken under a Persona or in a launched browser', () => {
+    const PERSONA = { id: 'persona-row-id', label: 'Pseudonym A' }
+    const BROWSER = {
+      product: 'Chrome',
+      version: '154.0.8037.97',
+      family: 'chromium' as const,
+      connection: 'port' as const
+    }
+
+    async function ingestSource(extra: Partial<IngestParams>): Promise<Capture> {
+      const { capture } = await lifecycle.ingest({
+        caseId,
+        url: 'https://example.com/persona',
+        title: 'Persona',
+        timestamp: '2026-11-05T12:00:00.000Z',
+        stream: Readable.from([Buffer.from(MHTML_BODY)]) as unknown as ReadableStream<Uint8Array>,
+        textContent: TEXT,
+        headers: {},
+        browserVersion: 'Chrome/120',
+        userAgent: 'Mozilla/5.0',
+        httpStatus: 200,
+        operatorId: 'op-source',
+        operatorName: 'Original Operator',
+        toolVersion: '0.1.0',
+        method: 'background',
+        ...extra
+      })
+      return capture
+    }
+
+    async function duplicateOf(id: string): Promise<Capture> {
+      const result = await lifecycle.duplicate(id)
+      if (result.status !== 'duplicated') throw new Error('expected a duplicate')
+      return result.capture
+    }
+
+    function personaColumns(id: string): unknown {
+      return getDb().prepare('SELECT persona_id, persona_label FROM captures WHERE id = ?').get(id)
+    }
+
+    it("signs the source's Persona id and label on the copy's entry, and the row mirrors them", async () => {
+      const persona = await ingestSource({ persona: PERSONA })
+
+      const { id } = await duplicateOf(persona.id)
+
+      const entry = manifestLines().at(-1)!
+      expect(entry).toMatchObject({
+        captureId: id,
+        method: 'duplicate',
+        duplicateOfCaptureId: persona.id,
+        personaId: PERSONA.id,
+        personaLabel: PERSONA.label,
+        schemaVersion: 7
+      })
+      expect(ManifestEntrySchema.safeParse(entry).success).toBe(true)
+      expect(personaColumns(id)).toEqual({ persona_id: PERSONA.id, persona_label: PERSONA.label })
+      expect(verifyManifestChain(caseDir).valid).toBe(true)
+      await expect(lifecycle.verify(id)).resolves.toMatchObject({ status: 'verified' })
+    })
+
+    it("takes the Persona from the source's signed entry, never its edited row", async () => {
+      const persona = await ingestSource({ persona: PERSONA })
+      getDb()
+        .prepare('UPDATE captures SET persona_id = ?, persona_label = ? WHERE id = ?')
+        .run('edited-id', 'Edited label', persona.id)
+
+      const { id } = await duplicateOf(persona.id)
+
+      expect(manifestLines().at(-1)).toMatchObject({
+        personaId: PERSONA.id,
+        personaLabel: PERSONA.label
+      })
+      expect(personaColumns(id)).toEqual({ persona_id: PERSONA.id, persona_label: PERSONA.label })
+    })
+
+    it("signs the launched browser's product, version, family and connection on the copy's entry", async () => {
+      const launched = await ingestSource({
+        method: 'launched',
+        browserVersion: BROWSER.version,
+        launchedBrowser: BROWSER
+      })
+
+      const { id } = await duplicateOf(launched.id)
+
+      const entry = manifestLines().at(-1)!
+      expect(entry).toMatchObject({
+        method: 'duplicate',
+        browserProduct: BROWSER.product,
+        browserVersion: BROWSER.version,
+        browserFamily: BROWSER.family,
+        browserConnection: 'port',
+        schemaVersion: 8
+      })
+      expect('personaId' in entry).toBe(false)
+      expect('personaLabel' in entry).toBe(false)
+      expect(ManifestEntrySchema.safeParse(entry).success).toBe(true)
+      expect(getCapture(id)?.browserVersion).toBe(BROWSER.version)
+      expect(personaColumns(id)).toEqual({ persona_id: null, persona_label: null })
+      await expect(lifecycle.verify(id)).resolves.toMatchObject({ status: 'verified' })
+    })
+
+    // #600: the rule that took a passive source, as the schema admits on a `duplicate`.
+    it("signs the rule that took a passive source on the copy's entry, beside its browser", async () => {
+      const passive = await ingestSource({
+        method: 'launched-passive',
+        browserVersion: BROWSER.version,
+        launchedBrowser: BROWSER,
+        passiveRule: 'selector-match'
+      })
+      expect(manifestLines().at(-1)).toMatchObject({
+        captureId: passive.id,
+        method: 'launched-passive',
+        passiveRule: 'selector-match'
+      })
+
+      const { id } = await duplicateOf(passive.id)
+
+      const entry = manifestLines().at(-1)!
+      expect(entry).toMatchObject({
+        captureId: id,
+        method: 'duplicate',
+        duplicateOfCaptureId: passive.id,
+        passiveRule: 'selector-match',
+        browserProduct: BROWSER.product,
+        browserConnection: 'port',
+        schemaVersion: 8
+      })
+      expect(ManifestEntrySchema.safeParse(entry).success).toBe(true)
+      expect(verifyManifestChain(caseDir).valid).toBe(true)
+      await expect(lifecycle.verify(id)).resolves.toMatchObject({ status: 'verified' })
+    })
+
+    it('signs no Persona or browser key for a source with neither, and leaves the columns NULL', async () => {
+      const [sourceEntry] = manifestLines().filter((line) => line.type === 'capture')
+
+      const { id } = await duplicateOf(source.id)
+
+      const entry = manifestLines().at(-1)!
+      for (const key of [
+        'personaId',
+        'personaLabel',
+        'browserProduct',
+        'browserVersion',
+        'browserFamily',
+        'browserConnection'
+      ]) {
+        expect(key in entry, key).toBe(false)
+      }
+      expect(entry.schemaVersion).toBe(sourceEntry.schemaVersion)
+      expect(personaColumns(id)).toEqual({ persona_id: null, persona_label: null })
+    })
+  })
+
+  // D11 of docs/plans/2026-10-10-capture-engine-first-slice.md, on a source
+  // built by hand: nothing acquires the two files yet.
+  describe('a source whose entry carries the capture engine fields', () => {
+    const ENGINE_ID = 'engine-source'
+    const storeRoot = (): string => join(tempDir, 'captures')
+    const seed = (fields?: EngineEntryFields): Promise<Capture> =>
+      seedEngineCapture({
+        caseDir,
+        caseId,
+        captureId: ENGINE_ID,
+        store: createCaptureStore({ getRoot: storeRoot }),
+        fields
+      })
+
+    it.each([
+      { name: 'Bound TLS Details', fields: ENGINE_ENTRY_FIELDS },
+      {
+        name: 'a Bound TLS absence',
+        fields: { ...ENGINE_ENTRY_FIELDS, boundTls: undefined, boundTlsAbsent: 'from-cache' }
+      }
+    ] satisfies Array<{ name: string; fields: EngineEntryFields }>)(
+      'copies both files and re-anchors their facts, dropping $name',
+      async ({ fields }) => {
+        await seed(fields)
+        const sourceEntry = manifestLines().at(-1)!
+        expect(sourceEntry.boundTls).toEqual(fields.boundTls)
+        expect(sourceEntry.boundTlsAbsent).toEqual(fields.boundTlsAbsent)
+
+        const result = await lifecycle.duplicate(ENGINE_ID)
+        if (result.status !== 'duplicated') throw new Error('expected a duplicate')
+
+        const { id } = result.capture
+        const copied = (type: string): Buffer => readFileSync(join(caseDir, `${id}.${type}`))
+        expect(copied('warc.gz')).toEqual(ENGINE_FILES.transactionRecord)
+        expect(copied('pdf')).toEqual(ENGINE_FILES.pdf)
+        const entry = manifestLines().at(-1)!
+        expect(entry).toMatchObject({
+          method: 'duplicate',
+          inventory: ENGINE_INVENTORY,
+          scrollToLoad: ENGINE_SCROLL_TO_LOAD,
+          transactionRecordHash: ENGINE_HASHES.transactionRecord,
+          pdfHash: ENGINE_HASHES.pdf,
+          schemaVersion: 6
+        })
+        expect('boundTls' in entry).toBe(false)
+        expect('boundTlsAbsent' in entry).toBe(false)
+        expect(ManifestEntrySchema.safeParse(entry).success).toBe(true)
+        // The row mirrors the hashes the entry re-anchors (step 10 fills `pdf_hash`).
+        expect(getCapture(id)).toMatchObject({
+          inventory: ENGINE_INVENTORY,
+          scrollToLoad: ENGINE_SCROLL_TO_LOAD,
+          transactionRecordHash: ENGINE_HASHES.transactionRecord,
+          pdfHash: ENGINE_HASHES.pdf
+        })
+        expect(verifyManifestChain(caseDir).valid).toBe(true)
+        await expect(lifecycle.verify(id)).resolves.toMatchObject({ status: 'verified' })
+      }
+    )
+
+    it.each(['warc.gz', 'pdf'] as const)(
+      'refuses, and cleans up, when the copied .%s does not hash to its anchored value',
+      async (type) => {
+        await seed()
+        const realStore = createCaptureStore({ getRoot: storeRoot })
+        const corrupted = Buffer.from('corrupted copy')
+        const corruptStore: CaptureStore = {
+          ...realStore,
+          copyArtifacts: async (cid, sourceId, targetId) => {
+            const copied = await realStore.copyArtifacts(cid, sourceId, targetId)
+            const { abs, rel } = realStore.artifactPaths(cid, targetId, type)
+            writeFileSync(abs, corrupted)
+            const hash = createHash('sha256').update(corrupted).digest('hex')
+            return {
+              ...copied,
+              artifacts: { ...copied.artifacts, [type]: { rel, hash, sizeBytes: corrupted.length } }
+            }
+          }
+        }
+        const corruptLifecycle = createCaptureLifecycle({
+          selectorLifecycle: {
+            runActiveSelectorsForCapture: vi.fn()
+          } as unknown as SelectorLifecycle,
+          store: corruptStore
+        })
+        const before = manifestLines().length
+
+        const result = await corruptLifecycle.duplicate(ENGINE_ID)
+
+        expect(result).toEqual({ status: 'rejected', reason: 'copy_mismatch' })
+        expect(manifestLines()).toHaveLength(before)
+        expect(listCaptures(caseId)).toHaveLength(2)
+        const strays = readdirSync(caseDir).filter(
+          (f) => !f.startsWith(source.id) && !f.startsWith(ENGINE_ID) && f !== 'manifest.jsonl'
+        )
+        expect(strays).toEqual([])
+      }
+    )
   })
 
   it('copies no tags, notes or extracted data — only the bytes and their provenance', async () => {
@@ -597,6 +989,68 @@ describe('createCaptureLifecycle.duplicate (#827)', () => {
       textHash: createHash('sha256').update(Buffer.from(TEXT, 'utf-8')).digest('hex'),
       outcome: 'built'
     })
+  })
+
+  // A copy is matched against the case's active selectors like an ingested capture, and
+  // its matches carry the capture-time origin (#1082).
+  it("matches the copy's own text against the active selectors on the next tick", async () => {
+    const selector = createSelector({ caseId, pattern: 'only this page' })
+    createSelector({ caseId, pattern: 'drifted mirror' })
+    // A drifted source mirror matches only the second selector, so a row for the first and none
+    // for the second shows the copy was matched on its copied .txt bytes.
+    getDb()
+      .prepare('UPDATE capture_texts SET content = ? WHERE capture_id = ?')
+      .run('drifted mirror text', source.id)
+    const matching = createCaptureLifecycle({
+      selectorLifecycle: createSelectorLifecycle({ emitRematched: vi.fn() })
+    })
+
+    const result = await matching.duplicate(source.id)
+    if (result.status !== 'duplicated') throw new Error('expected a duplicate')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+
+    const rows = getDb()
+      .prepare(
+        'SELECT selector_id, matched_at, match_origin FROM selector_matches WHERE capture_id = ?'
+      )
+      .all(result.capture.id) as Array<{
+      selector_id: string
+      matched_at: string | null
+      match_origin: string | null
+    }>
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ selector_id: selector.id, match_origin: 'capture-time' })
+    expect(rows[0].matched_at).toEqual(expect.any(String))
+  })
+
+  // Pins runPostCaptureWork's shared no-text guard as duplicate reaches it.
+  it('runs no selectors for a copy whose source has no text', async () => {
+    const runActiveSelectorsForCapture = vi.fn()
+    const stubbed = createCaptureLifecycle({
+      selectorLifecycle: { runActiveSelectorsForCapture } as unknown as SelectorLifecycle
+    })
+    const { capture: textless } = await stubbed.ingest({
+      caseId,
+      url: 'https://example.com/no-text',
+      title: 'No text',
+      timestamp: '2026-04-05T12:00:00.000Z',
+      stream: Readable.from([Buffer.from(MHTML_BODY)]) as unknown as ReadableStream<Uint8Array>,
+      textContent: '',
+      headers: {},
+      browserVersion: 'Chrome/120',
+      userAgent: 'Mozilla/5.0',
+      httpStatus: 200,
+      operatorId: 'op-source',
+      operatorName: 'Original Operator',
+      toolVersion: '0.1.0'
+    })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+
+    const result = await stubbed.duplicate(textless.id)
+    if (result.status !== 'duplicated') throw new Error('expected a duplicate')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+
+    expect(runActiveSelectorsForCapture).not.toHaveBeenCalled()
   })
 
   it('keeps the committed entry, row and files when the post-commit mirror write fails', async () => {

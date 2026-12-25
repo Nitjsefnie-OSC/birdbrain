@@ -1,0 +1,259 @@
+import { createHash, generateKeyPairSync } from 'crypto'
+import { readFileSync } from 'fs'
+import { join } from 'path'
+import { describe, expect, it } from 'vitest'
+import { fingerprintPem } from '@main/services/sharing/joinHandshake'
+import { KEY_COMPARISON } from '@main/services/verifyProcedure'
+import { buildVerifyRunbook } from '@main/services/verifyRunbook'
+import { VERIFY_SCRIPT } from '@main/services/verifyScript'
+import { GITHUB_RELEASES_URL, MANIFEST_SCHEMA_VERSION } from '@shared/constants'
+
+// ADR-0023: the package names the manifest schema version it needs and where a
+// current verifier is, so a recipient holding an old verifier learns it from
+// the paperwork rather than from the run (#1172).
+
+const SECTION = '## Manifest schema version'
+
+const ROOT = join(__dirname, '..', '..', '..')
+
+const render = (
+  requiredSchemaVersion: number,
+  readerSchemaVersion = MANIFEST_SCHEMA_VERSION,
+  appVersion = '1.2.3-beta.4',
+  holdsPassiveCapture = false
+): string =>
+  buildVerifyRunbook(
+    { requiredSchemaVersion, readerSchemaVersion, appVersion },
+    { holdsPassiveCapture }
+  )
+
+// The runbook wraps prose at any space, so the assertions read it collapsed.
+const prose = (text: string): string => text.replace(/\s+/g, ' ')
+
+// The text from the section's heading to the next heading.
+const section = (runbook: string): string => {
+  const start = runbook.indexOf(`\n${SECTION}\n`)
+  expect(start).toBeGreaterThan(-1)
+  const end = runbook.indexOf('\n## ', start + SECTION.length + 1)
+  return runbook.slice(start, end)
+}
+
+describe('buildVerifyRunbook', () => {
+  it("states the schema needed, the writing build's reader and the releases page", () => {
+    const text = prose(section(render(2, 7, '1.2.3-beta.4')))
+    expect(text).toContain('This package needs a verifier that reads manifest schema 2.')
+    expect(text).toContain(
+      'Birdbrain 1.2.3-beta.4 wrote this package, and that build reads manifest schema up to 7.'
+    )
+    expect(text).toContain(
+      `Birdbrain releases are published, each with its source, at ${GITHUB_RELEASES_URL}.`
+    )
+  })
+
+  // No release ships a verifier binary (#847), so the remedy names how one is
+  // built. The script and the file it names are read from this source tree.
+  it('names the build script and the constant that sets the schema a verifier reads', () => {
+    const text = prose(section(render(3)))
+    expect(text).toContain(
+      '`birdbrain-verify` is built from the Birdbrain source with `pnpm build:verifier`'
+    )
+    expect(text).toContain(
+      "reads manifest schema up to the `MANIFEST_SCHEMA_VERSION` in that source's " +
+        '`src/shared/constants.ts`.'
+    )
+    const { scripts } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf-8')) as {
+      scripts: Record<string, string>
+    }
+    expect(scripts['build:verifier']).toBeDefined()
+    expect(readFileSync(join(ROOT, 'src', 'shared', 'constants.ts'), 'utf-8')).toContain(
+      `export const MANIFEST_SCHEMA_VERSION = ${MANIFEST_SCHEMA_VERSION}\n`
+    )
+  })
+
+  it("names the standalone verifier's too-old result as no verdict", () => {
+    const text = prose(section(render(3)))
+    expect(text).toContain(
+      'The standalone verifier, `birdbrain-verify`, prints `RESULT: VERIFIER TOO OLD` and exits 3'
+    )
+    expect(text).toContain('That result is not a tamper finding and not a pass')
+    // The result shipped with the reader of schema 3, so older builds do not print it.
+    expect(text).toContain('Builds of the verifier that read schema 2 or below predate the result.')
+    // ADR-0023: those builds fail the strict parse and report a broken chain.
+    expect(text).toContain(
+      'They reject an entry from a newer schema as malformed and print `RESULT: FAIL`, so on a ' +
+        'package that needs schema 3 or above, a FAIL from such a build does not show tampering.'
+    )
+  })
+
+  // A member on a newer build can write a member chain this package encloses,
+  // so the version a package needs can exceed what the build that wrote it
+  // reads. The remedy names the version the package needs, never the writing
+  // build, so it stays true then.
+  it('keys the remedy to the schema the package needs, above what the writing build reads', () => {
+    const text = prose(section(render(8, 7, '1.2.3-beta.4')))
+    expect(text).toContain('This package needs a verifier that reads manifest schema 8.')
+    expect(text).toContain('that build reads manifest schema up to 7.')
+    expect(text).toContain('Re-run with a verifier that reads manifest schema 8 or above.')
+    expect(text).not.toContain('1.2.3-beta.4 or later')
+  })
+
+  it('states the versions before the trust model, and only there', () => {
+    const runbook = render(2)
+    expect(runbook.indexOf(`\n${SECTION}\n`)).toBeLessThan(runbook.indexOf('\n## Trust model'))
+    // Every other line is the same for every package, so a test that reads the
+    // rest of the runbook can render it with any versions.
+    const rest = (text: string): string => text.replace(section(text), '')
+    expect(rest(render(2, 7, '1.0.0'))).toBe(rest(render(9, 8, '2.0.0')))
+  })
+
+  it('holds no fenced block, so the blocks a reader runs are the same in every package', () => {
+    expect(section(render(2))).not.toContain('```')
+  })
+
+  // The text of the paragraph directly below the first block that holds `marker`.
+  const belowBlock = (runbook: string, marker: string): string => {
+    const end = runbook.indexOf('\n```\n', runbook.indexOf(marker))
+    expect(end).toBeGreaterThan(-1)
+    return prose(runbook.slice(end + 5, runbook.indexOf('\n\n', end + 5))).trim()
+  }
+
+  // #2084, #2203: the receipt block's status, which sharedCaseExport.test.ts and
+  // verifyRunbookExecution.test.ts run, is stated directly below it.
+  it('states below the receipt block that it fails on a bad receipt or an unread chain', () => {
+    expect(belowBlock(render(3), 'receipt=$(mktemp)')).toBe(
+      'The block exits non-zero on any `RECEIPT FAIL` or `RECEIPT NAMES NO MERGE`, in any ' +
+        'chain it reads. It also exits non-zero on `CHAIN UNREADABLE`, for a chain `jq` fails ' +
+        'on, and on `CHAIN MISSING OR EMPTY`, when `manifest.jsonl` is missing or holds no ' +
+        'JSON object.'
+    )
+  })
+
+  // #2203: verifyRunbookExecution.test.ts runs both blocks on each such manifest.
+  it('states below the derived-file block that both exhibit blocks fail on an unread manifest', () => {
+    expect(belowBlock(render(3), `select(.type == "derivation")'`)).toBe(
+      'Both blocks above also exit non-zero when `manifest.jsonl` is missing or holds no JSON ' +
+        'object, printing `CHAIN MISSING OR EMPTY`, and when `jq` fails on it, printing ' +
+        '`CHAIN UNREADABLE`.'
+    )
+  })
+
+  it('keeps the trust model rule that an entry at schema 2 or above is signed', () => {
+    expect(prose(render(3))).toContain(
+      'Entries with `schemaVersion` 2 or above additionally carry an RSA `signature` ' +
+        'over that hash.'
+    )
+  })
+})
+
+// #600: the paragraph on a Capture taken without a click, printed only in a package that holds
+// one, so every other package's VERIFY.md stays byte for byte as it was.
+describe('buildVerifyRunbook on a package holding a launched-passive Capture', () => {
+  const PARAGRAPH =
+    '**Captures taken without a click.** At least one capture entry this package encloses has ' +
+    '`method: "launched-passive"`. A Capture Session running in a browser Birdbrain launched ' +
+    'took such a capture without a click, so it is never operator-witnessed. Its ' +
+    '`passiveRule` names the rule that took it: `"every-page"` for every page that loads, or ' +
+    '`"selector-match"` for pages a Selector matches. The entry names no Selector. Its Capture ' +
+    'Scope is the launched browser: the entry states that boundary through its method, as one ' +
+    'the capture engine enforced, not as an operator declaration.'
+  const without = render(8, 8, '1.0.0', false)
+  const holding = render(8, 8, '1.0.0', true)
+
+  it('explains the method, its rule and its Capture Scope', () => {
+    expect(prose(holding)).toContain(PARAGRAPH)
+  })
+
+  it('prints nothing about it in a package without one', () => {
+    expect(without).not.toContain('launched-passive')
+    expect(without).not.toContain('passiveRule')
+    expect(without).not.toContain('without a click')
+  })
+
+  it('adds the paragraph and nothing else, in Step 5 after the credentials paragraph', () => {
+    const start = holding.indexOf('**Captures taken without a click.**')
+    const end = holding.indexOf('\n\n', start)
+    expect(start).toBeGreaterThan(holding.indexOf('**What the Transaction Record holds of'))
+    expect(end).toBeLessThan(holding.indexOf('**Exhibits of other kinds.**'))
+    expect(holding.slice(0, start) + holding.slice(end + 2)).toBe(without)
+  })
+
+  // #599 criterion 1, as the design's "Capture Methods" section states it.
+  it('calls the Capture witnessed only to say it never is', () => {
+    expect(prose(holding).match(/[^ ]+ [^ ]*witness[^ ]*/gi)).toEqual(['never operator-witnessed.'])
+  })
+})
+
+// #2599: neither document may say a check proves more than it does.
+describe('what the verification documents say a check proves', () => {
+  const runbook = prose(render(3))
+
+  it('says in VERIFY.md what the checks show and what they do not', () => {
+    expect(runbook).toContain(
+      "signed each token step 6 requires, once you have confirmed that authority's root by step 6a."
+    )
+    expect(runbook).toContain(
+      'The checks do not show that a page was genuine, and they do not constrain the Operator, who ' +
+        "holds this installation's signing key (see Trust model). No step here binds " +
+        '`report.html`, `certification.html` or `notes.md` beyond the unsigned index.'
+    )
+    expect(runbook).toContain(
+      'The Operator holds that key and can write a new chain that passes every step here.'
+    )
+    expect(runbook).toContain(
+      "does not rest on the Operator, once you have confirmed the authority's root by step 6a:"
+    )
+    expect(runbook).toContain('It dates that hash only, not the Manifest Entry')
+    expect(runbook).toContain(
+      "no step here can re-derive the index's rows for `report.html`, `certification.html` or " +
+        '`notes.md`.'
+    )
+  })
+
+  it('claims no cover for an unsigned entry in either document', () => {
+    expect(runbook).toContain(
+      'They are legitimate, and they carry no signature of their own, so step 2 does not apply ' +
+        'to them.'
+    )
+    expect(VERIFY_SCRIPT).toContain('carry no signature, so step 2 does not cover them"')
+    for (const document of [runbook, VERIFY_SCRIPT]) {
+      expect(document).not.toMatch(/covered by|what covers them|rely on steps/)
+    }
+  })
+
+  // An entry at schemaVersion 2 or above owes a signature, so a missing one is no sign of age.
+  it('excuses a missing signature only at schemaVersion 1', () => {
+    expect(runbook).toContain(
+      'Skip an entry with no `signature` field only when its `schemaVersion` is 1 (see Trust ' +
+        'model). At 2 or above a missing signature fails the package.'
+    )
+    for (const document of [runbook, VERIFY_SCRIPT]) {
+      expect(document).not.toContain('pre-signing')
+    }
+  })
+
+  // No package encloses a verifier binary (#847).
+  it('names no verifier enclosed in the package', () => {
+    for (const document of [runbook, prose(VERIFY_SCRIPT)]) {
+      expect(document).not.toMatch(/verifier (# )?enclosed/)
+    }
+  })
+
+  it('states the key comparison once in each document, in the same words', () => {
+    for (const document of [runbook, VERIFY_SCRIPT]) {
+      expect(document.split(KEY_COMPARISON)).toHaveLength(2)
+    }
+    // verify.sh prints it inside double quotes.
+    expect(KEY_COMPARISON).not.toMatch(/["'$`\\]/)
+  })
+
+  it('is right that the fingerprint the app shows is not the SHA-256 of the key file', () => {
+    const { publicKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+    })
+    const shown = fingerprintPem(publicKey)
+    expect(shown).toMatch(/^[0-9a-f]{64}$/)
+    expect(shown).not.toBe(createHash('sha256').update(publicKey).digest('hex'))
+  })
+})

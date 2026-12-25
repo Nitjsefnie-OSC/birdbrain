@@ -1,5 +1,7 @@
 import { v4 as uuid } from 'uuid'
+import type { z } from 'zod'
 import type {
+  BoundTlsAbsence,
   Capture,
   CaptureFormat,
   CaptureMethod,
@@ -8,7 +10,14 @@ import type {
   TrustedTime,
   TlsCertChainResult
 } from '@shared/types'
-import { TlsCertChainResultSchema } from '@shared/schemas'
+import { BOUND_TLS_ABSENCES } from '@shared/types'
+import {
+  BoundTlsSchema,
+  CaptureInventorySchema,
+  ScrollToLoadRecordSchema,
+  TlsCertChainResultSchema
+} from '@shared/schemas'
+import type { BoundTls, CaptureInventory, ScrollToLoadRecord } from '@shared/schemas'
 import { getDb, type ImportCtx } from '@main/services/db/core'
 import { toFtsMatchQuery } from '@main/services/db/ftsQuery'
 import {
@@ -23,6 +32,7 @@ import {
   type ExhibitCitationResolver
 } from '@main/services/db/caseMemberRepo'
 import { settleRowsOnDeletedCapture } from '@main/services/sharing/workingRows'
+import { importedRowCheck } from '@main/services/db/workingRowRepo'
 
 // The list and single reads join the Capture's Exhibit row so the screens can
 // cite it (#1510). A Capture's Exhibit id IS its capture id, so the join is by
@@ -65,16 +75,26 @@ function withCitation(
   }
 }
 
-// One query for a batch snapshot (#394). Unordered and deduplicated by the
-// database: callers map rows back to their own id list. Ids with no row are
-// simply absent, and no case filter is applied — the caller decides whether a
-// foreign-case row is a fault.
+// One bound variable per id, so an unbounded IN list throws past SQLite's
+// variable limit (32766 in the better-sqlite3 build); the deletion
+// reconciliation scan passes one id per distinct deletion in a case's manifest (#692).
+const CAPTURE_ID_CHUNK = 500
+
+// A batch snapshot (#394). Unordered and deduplicated: callers map rows back
+// to their own id list. Ids with no row are simply absent, and no case filter
+// is applied — the caller decides whether a foreign-case row is a fault.
 export function getCapturesByIds(ids: string[]): Capture[] {
-  if (ids.length === 0) return []
-  const placeholders = ids.map(() => '?').join(', ')
-  const rows = getDb()
-    .prepare(`SELECT * FROM captures WHERE id IN (${placeholders})`)
-    .all(...ids) as Array<Record<string, unknown>>
+  // Deduplicated here because a repeated id in two chunks would return its row twice.
+  const unique = [...new Set(ids)]
+  const rows: Array<Record<string, unknown>> = []
+  for (let start = 0; start < unique.length; start += CAPTURE_ID_CHUNK) {
+    const chunk = unique.slice(start, start + CAPTURE_ID_CHUNK)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const chunkRows = getDb()
+      .prepare(`SELECT * FROM captures WHERE id IN (${placeholders})`)
+      .all(...chunk) as Array<Record<string, unknown>>
+    rows.push(...chunkRows)
+  }
   return rows.map(rowToCapture)
 }
 
@@ -119,7 +139,22 @@ export interface InsertCaptureParams {
   method?: CaptureMethod
   supersedesCaptureId?: string
   duplicateOfCaptureId?: string
+  // A link Capture's source (ADR-0040), all three or none.
+  linkedFromCaptureId?: string
+  linkedFromContentHash?: string
+  linkHref?: string
+  // The Persona the signed entry names (ADR-0030), the label as passed at ingest.
+  personaId?: string
+  personaLabel?: string
   consentSuppression?: ConsentSuppression
+  // Mirrors of the signed entry's capture engine fields: the objects as JSON,
+  // the hash and the absence reason as text.
+  inventory?: CaptureInventory
+  scrollToLoad?: ScrollToLoadRecord
+  transactionRecordHash?: string
+  boundTls?: BoundTls
+  boundTlsAbsent?: BoundTlsAbsence
+  pdfHash?: string
   // The Exhibit Number the capture entry carries (X46), so the row and the
   // entry state one number. Not a `captures` column: it lands on `exhibits`.
   exhibitNumber?: number
@@ -167,7 +202,18 @@ export const CAPTURE_COLUMNS: ReadonlyArray<{ column: string; default: unknown }
   { column: 'method', default: 'extension' },
   { column: 'supersedes_capture_id', default: null },
   { column: 'consent_suppression', default: null },
-  { column: 'duplicate_of_capture_id', default: null }
+  { column: 'duplicate_of_capture_id', default: null },
+  { column: 'transaction_record_hash', default: null },
+  { column: 'pdf_hash', default: null },
+  { column: 'inventory', default: null },
+  { column: 'scroll_to_load', default: null },
+  { column: 'bound_tls', default: null },
+  { column: 'bound_tls_absent', default: null },
+  { column: 'linked_from_capture_id', default: null },
+  { column: 'linked_from_content_hash', default: null },
+  { column: 'link_href', default: null },
+  { column: 'persona_id', default: null },
+  { column: 'persona_label', default: null }
 ]
 
 const ARTIFACT_PATH_COLUMNS = new Set(['html_path', 'screenshot_path', 'mhtml_path'])
@@ -224,7 +270,18 @@ export const insertCapture = function (params: InsertCaptureParams & { id?: stri
     method: params.method ?? null,
     supersedes_capture_id: params.supersedesCaptureId ?? null,
     consent_suppression: params.consentSuppression ?? null,
-    duplicate_of_capture_id: params.duplicateOfCaptureId ?? null
+    duplicate_of_capture_id: params.duplicateOfCaptureId ?? null,
+    linked_from_capture_id: params.linkedFromCaptureId ?? null,
+    linked_from_content_hash: params.linkedFromContentHash ?? null,
+    link_href: params.linkHref ?? null,
+    persona_id: params.personaId ?? null,
+    persona_label: params.personaLabel ?? null,
+    inventory: params.inventory !== undefined ? JSON.stringify(params.inventory) : null,
+    scroll_to_load: params.scrollToLoad !== undefined ? JSON.stringify(params.scrollToLoad) : null,
+    transaction_record_hash: params.transactionRecordHash ?? null,
+    pdf_hash: params.pdfHash ?? null,
+    bound_tls: params.boundTls !== undefined ? JSON.stringify(params.boundTls) : null,
+    bound_tls_absent: params.boundTlsAbsent ?? null
   }
 
   const run = d.transaction(() => {
@@ -454,6 +511,32 @@ function parseTlsCertChain(value: unknown): TlsCertChainResult | undefined {
   return result.success ? result.data : undefined
 }
 
+// The capture engine's mirror columns. Settings → Database can hand-edit the row, so each
+// column reads back undefined when it fails its own entry field's check, as parseTlsCertChain
+// does. No rule across columns applies: the row is a cache, and can hold a combination the
+// signed entry would refuse.
+const SHA256_HEX = /^[0-9a-f]{64}$/
+
+function parseMirroredHash(value: unknown): string | undefined {
+  return typeof value === 'string' && SHA256_HEX.test(value) ? value : undefined
+}
+
+function parseMirroredJson<T>(value: unknown, schema: z.ZodType<T>): T | undefined {
+  if (typeof value !== 'string' || value.length === 0) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value)
+  } catch {
+    return undefined
+  }
+  const result = schema.safeParse(parsed)
+  return result.success ? result.data : undefined
+}
+
+function parseBoundTlsAbsent(value: unknown): BoundTlsAbsence | undefined {
+  return BOUND_TLS_ABSENCES.find((absence) => absence === value)
+}
+
 function rowToCapture(row: Record<string, unknown>): Capture {
   return {
     id: row.id as string,
@@ -470,11 +553,22 @@ function rowToCapture(row: Record<string, unknown>): Capture {
     method: ((row.method as string) || 'extension') as CaptureMethod,
     supersedesCaptureId: (row.supersedes_capture_id as string) || undefined,
     duplicateOfCaptureId: (row.duplicate_of_capture_id as string) || undefined,
+    linkedFromCaptureId: (row.linked_from_capture_id as string) || undefined,
+    linkedFromContentHash: (row.linked_from_content_hash as string) || undefined,
+    linkHref: (row.link_href as string) || undefined,
+    personaId: (row.persona_id as string) || undefined,
+    personaLabel: (row.persona_label as string) || undefined,
     consentSuppression: (row.consent_suppression as ConsentSuppression) || undefined,
     mhtmlPath: (row.mhtml_path as string) || undefined,
     screenshotHash: (row.screenshot_hash as string) || undefined,
     textHash: (row.text_hash as string) || undefined,
     tlsCertChain: parseTlsCertChain(row.tls_cert_chain),
+    transactionRecordHash: parseMirroredHash(row.transaction_record_hash),
+    pdfHash: parseMirroredHash(row.pdf_hash),
+    inventory: parseMirroredJson(row.inventory, CaptureInventorySchema),
+    scrollToLoad: parseMirroredJson(row.scroll_to_load, ScrollToLoadRecordSchema),
+    boundTls: parseMirroredJson(row.bound_tls, BoundTlsSchema),
+    boundTlsAbsent: parseBoundTlsAbsent(row.bound_tls_absent),
     sizeBytes: (row.size_bytes as number) ?? undefined,
     manifestIndex: (row.manifest_index as number) ?? undefined,
     prevHash: (row.prev_hash as string) || undefined,
@@ -513,8 +607,8 @@ export function collectCaptureFavoritesForCase(caseId: string): Record<string, u
 
 // Rows come from a (possibly old-epoch) archive: missing keys fall back to the
 // drift-tested CAPTURE_COLUMNS defaults. id/case_id/supersedes_capture_id/
-// duplicate_of_capture_id are remapped, the verification result is cleared;
-// every capture gets a capture_texts row via ctx.getText.
+// duplicate_of_capture_id/linked_from_capture_id are remapped, the verification
+// result is cleared; every capture gets a capture_texts row via ctx.getText.
 export function importCaptureRows(rows: Record<string, unknown>[], ctx: ImportCtx): void {
   const d = getDb()
   const insertCap = d.prepare(CAPTURE_INSERT_SQL)
@@ -544,6 +638,9 @@ export function importCaptureRows(rows: Record<string, unknown>[], ctx: ImportCt
             ? ctx.mapId(cap.duplicate_of_capture_id as string)
             : null
         }
+        if (c.column === 'linked_from_capture_id') {
+          return cap.linked_from_capture_id ? ctx.mapId(cap.linked_from_capture_id as string) : null
+        }
         return cap[c.column] ?? c.default ?? null
       })
     )
@@ -567,7 +664,10 @@ export function importCaptureFavoriteRows(rows: Record<string, unknown>[], ctx: 
   const insert = getDb().prepare(
     'INSERT INTO capture_favorites (capture_id, created_at) VALUES (?, ?)'
   )
+  const inCase = importedRowCheck('captures', ctx, 'An archived favorite')
   for (const f of rows) {
-    insert.run(ctx.mapId(f.capture_id as string), f.created_at ?? null)
+    const captureId = ctx.mapId(f.capture_id as string)
+    inCase(captureId, 'Capture')
+    insert.run(captureId, f.created_at ?? null)
   }
 }

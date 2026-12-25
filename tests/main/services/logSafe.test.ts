@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
+import { WEBVIEW_PARTITIONS } from '@main/webviewPolicy'
 import type { LogContext, LogValue } from '@main/services/logSafe'
-import { code, context, ident, sanitizeError, sanitizeText, tag } from '@main/services/logSafe'
+import {
+  channel,
+  code,
+  context,
+  ident,
+  sanitizeError,
+  sanitizeText,
+  tag
+} from '@main/services/logSafe'
 
 // logSafe decides dev-vs-packaged from `app.isPackaged`, reached through a
 // defensive require('electron') so the module still loads outside an Electron
@@ -47,6 +56,16 @@ describe('code', () => {
 
   it('rejects lowercase prose', () => {
     expect(() => code('no such file')).toThrow()
+  })
+})
+
+describe('channel', () => {
+  it('accepts an IPC channel name', () => {
+    expect(channel('notes:update')).toBe('notes:update')
+  })
+
+  it('rejects prose', () => {
+    expect(() => channel('Operation Blackbird:notes')).toThrow()
   })
 })
 
@@ -117,6 +136,17 @@ describe('tag', () => {
         tag('crashed', inherited)
       }).toThrow(/failed validation/)
     }
+  })
+
+  // #898: the aggregate line of refused webview requests names its partition and no host.
+  it('accepts every webview partition under webviewPartition, and refuses a host', () => {
+    expect(WEBVIEW_PARTITIONS).toEqual(['mhtml-sandbox', 'legacy-html-sandbox', 'wayback-replay'])
+    for (const partition of WEBVIEW_PARTITIONS) {
+      expect(tag(partition, 'webviewPartition')).toBe(partition)
+    }
+    expect(() => tag('web.archive.org', 'webviewPartition')).toThrow(/failed validation/)
+    expect(() => tag('persist:persona-1', 'webviewPartition')).toThrow(/failed validation/)
+    expect(asPackagedApp(() => tag('tracker.example', 'webviewPartition'))).toBe('[invalid]')
   })
 
   it('rejects a caller-supplied allowlist at compile time (no minting your own vocabulary), and throws rather than crashing at runtime', () => {
@@ -411,6 +441,26 @@ describe('sanitizeError', () => {
     expect(out.stack).toContain(String.raw`src\main\services\bar.ts`)
   })
 
+  it('keeps the frames of an install path that contains a space', () => {
+    const homeDir = String.raw`C:\Users\Jane Doe`
+    const appRoot = String.raw`${homeDir}\AppData\Local\Programs\birdbrain\resources\app.asar`
+    const err = new Error('boom')
+    err.stack = [
+      'Error: boom',
+      String.raw`    at IrohStream.read (${appRoot}\out\main\index.js:120:7)`,
+      String.raw`    at Object.emit (${homeDir}\AppData\Local\Programs\birdbrain\resources\electron.asar\browser\init.js:2:3)`,
+      '    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)',
+      String.raw`    at Operation Blackbird (${appRoot}\out\main\index.js:1:2)`
+    ].join('\n')
+    const out = sanitizeError(err, appRoot, homeDir)
+    const lines = (out.stack ?? '').split('\n')
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toContain(String.raw`at IrohStream.read (out\main\index.js:120:7)`)
+    expect(lines[1]).toContain('at Object.emit (‹path›)')
+    expect(out.stack).not.toContain('Jane')
+    expect(out.stack).not.toContain('Blackbird')
+  })
+
   it('caps the stack at 20 frames', () => {
     const err = new Error('boom')
     err.stack = [
@@ -507,6 +557,46 @@ describe('context', () => {
       boundary: 'captureViewer',
       channel: 'captures:list'
     })
+  })
+
+  // #2127: a Background Job's lines carry its step, its failure kind and durations, never prose.
+  it("accepts a Background Job's step, failure kind and durations, and refuses anything else", () => {
+    const durations = {
+      timeLeftMs: 1,
+      setupMs: 2,
+      loadMs: 3,
+      networkIdleMs: 4,
+      scrollMs: 5,
+      postScrollIdleMs: 6,
+      settleMs: 7,
+      imagesMs: 8,
+      artifactsMs: 9,
+      transactionRecordMs: 10,
+      pdfMs: 11,
+      ingestMs: 12
+    }
+    const job = {
+      step: tag('network-idle', 'backgroundJobStep'),
+      failureKind: tag('refused-address', 'backgroundJobFailureKind'),
+      ...durations
+    }
+    expect(context(job)).toEqual({
+      step: 'network-idle',
+      failureKind: 'refused-address',
+      ...durations
+    })
+    expect(() => tag('example.com', 'backgroundJobStep')).toThrow(/failed validation/)
+    expect(() => tag('Blacklisted: example.com', 'backgroundJobFailureKind')).toThrow()
+    expect(() => context({ step: ident('loading') })).toThrow(/disallowed value/)
+    expect(() => context({ failureKind: ident('timeout'), loadMs: ident('3') })).toThrow()
+  })
+
+  it('accepts a webview partition and a count, and refuses a host under partition', () => {
+    expect(context({ partition: tag('wayback-replay', 'webviewPartition'), count: 3 })).toEqual({
+      partition: 'wayback-replay',
+      count: 3
+    })
+    expect(() => context({ partition: ident('tracker-example') })).toThrow(/disallowed value/)
   })
 
   it('rejects a value under a key whose format it does not match', () => {

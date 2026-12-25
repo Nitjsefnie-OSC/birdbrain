@@ -80,6 +80,111 @@ transport interface over sockets on 127.0.0.1, joins the `transport.ts` entry.
 `src/packages/transaction-record/**` was added to Acquisition at blocking tier on 2026-10-17 with
 #1903, the capture engine's step 7 (D12 of the first-slice plan): it decides which of the
 browser's exchanges a Transaction Record holds as complete and how the inventory counts the rest.
+`src/packages/evidence-package-layout/**` was added to Integrity core at blocking tier on
+2026-10-26 with #1904, the capture engine's step 1, which put the Transaction Record and PDF
+package paths in it. It had been on neither list, although Package Verification, `verify.sh`,
+Evidence Package export, the Shared Case sync and Case Archive export and import all take paths
+from it.
+On 2026-11-03 `src/main/services/selectorMatch.ts` was added to the Capture lifecycle table at
+blocking tier, the same move as #400: the Selector matcher moved there out of the already-listed
+`src/main/services/db/**`, so that the Selector Lifecycle and the live check passive capture is to
+add (#600) can share one rule instead of each keeping a copy (launched-browser design, "Selector
+matching and passive capture"). It decides which Selectors a Capture's text matches, and so which
+Persisted Matches the Selector repo writes. The rename-detection-off rule catches the move itself
+and nothing after, so outside `db/**` a later edit touching only this file would otherwise match
+no entry.
+`src/main/services/launchedBrowser/**` was added to Acquisition at blocking tier on 2026-11-03
+for #1831, step 3 of the launched-browser design's stage 2. It is a new acquisition path rather
+than a carve-out: it decides which browser starts, with which switches and browser profile, and
+whether its traffic can leave around the Egress. That code also holds the constant list of commands
+the engine may send the browser, and couples the browser to the Capture Session. The entry is a
+directory glob, so the files the clicked-Capture step (#1832) and the Persona browser profiles
+step (#1833) add to the same folder match it from their first commit; "Known gap" below explains
+why a new file that no entry names is otherwise missed. The step's edits to
+`src/main/services/session.ts` and `src/main/index.ts` already match their own blocking rows.
+On 2026-11-05 the clicked-Capture step (#1832) added five files under that glob, each matched by
+its row from the first commit: `tabRecording.ts` decides which of a tab's exchanges a Capture's
+Transaction Record holds and when a page counts as recorded from its first request, `scrub.ts`
+replaces credential values and removes request bodies before anything is held, `captureTab.ts`
+runs the Capture sequence and the cut, `captures.ts` refuses the tabs a Capture may not take and
+hands the rest to admission, and `tabPicking.ts` decides which tab the shortcut captures. The
+same step added three renderer files to Acquisition at blocking tier, by the precedent of
+`extension/src/popup/PopupApp.tsx`, which routes the extension's Captures: the panel's Capture
+control (`CaptureControl.tsx`), the tab picker (`TabPicker.tsx`), and the panel model whose
+`captureTarget` decides which tab the control names and takes (`captureSessionPanelModel.ts`).
+On 2026-11-09 `src/main/services/backgroundJobPool.ts` was added to Acquisition at blocking tier
+with #2132, slice 6 of the batch capture throughput design. It holds rules the already-listed
+`src/main/services/recapture.ts` applies: how many background renders run at once, which site a
+job's address belongs to for the one-running-job-per-site rule, and the free-memory floor. They
+sit in their own file so the unit suite can reach them, the reason #478 moved window sizing out
+of `src/main/index.ts`. The call differs from #515's: window geometry enters no evidence, while
+these rules decide which pages render side by side and when, which can change what a render
+observes, so the file is an inclusion rather than an exclusion.
+
+On 2026-11-10 `src/main/services/mhtmlParts.ts` was added to the Capture lifecycle table at
+blocking tier with #991, in the change that creates it. It reads a Capture's stored MHTML and
+reports what is inside it, so a wrong part boundary or span is a wrong statement about a Capture.
+No entry or glob names the file, so without the row a later edit touching only it would match no
+entry.
+
+On 2026-11-16 `src/packages/capture-finish/**` was added to Acquisition at blocking tier, in the
+change that creates it. The package holds three steps that were written twice. For a
+`background` Capture, `transactionRecorder.ts` held the end phases of a Transaction Record with
+its inventory part and Bound TLS Details, `backgroundRenderer.ts` held the print to PDF with its
+two limits, and `recapture.ts` held the assembly of the inventory a `capture` entry signs. For a
+`launched` Capture, `launchedBrowser/captureTab.ts` held all three. Those four files keep their
+blocking rows. Without the row, the code that decides those signed parts would have left the
+list by moving.
+
+On 2026-11-16 `src/packages/evidence-package-contents/**` was added to Integrity core at blocking
+tier, in the change that creates it. The decision of which files an export encloses moved there
+out of the already-listed `src/main/services/export.ts`: which Timestamp Tokens, which
+non-Capture Exhibits and which Derived Files, and under which package path. A later change the
+same day moved the decision for a Capture's own files there too: the page archive, the
+screenshot, the Transaction Record and the PDF. No entry or glob named the new directory, so
+without the row an edit touching only it would match no entry.
+
+On 2026-11-28 `src/main/services/packageFile.ts` was added to Export, reporting, archive at
+blocking tier, in the change that creates it (#932). An export used to read each file it encloses
+whole, in the already-listed `src/main/services/export.ts` and `captureStore.ts`. That read now
+happens in the new file, which hashes the file in chunks and reads it again for the zip and the
+report's screenshot. No entry or glob names the file, so without the row an edit touching only it
+would match no entry.
+
+On 2026-12-06 `src/packages/tool-report/**` was added to the Capture lifecycle table at blocking
+tier, in the change that creates the package (#2405, slice 1 of #2299). The package turns the
+bytes of a Maigret or Sherlock report into records and encodes a record list into its stored
+form. No Case holds those stored bytes yet. The second pull request of the
+[OSINT tool adapter design](2026-11-28-osint-tool-adapter-design.md) hashes them into a signed
+`derivation` entry, and that design and ADR-0061 put the package on the list in the change that
+adds it. The folder's five fixture files had matched no entry until this row.
+
+On 2026-12-13 the start dialog's two files,
+`src/renderer/components/launchedBrowser/StartDialog.tsx` and `startDialogModel.ts`, were added
+to Acquisition at blocking tier with #2497, the slice of #600 that makes passive capture
+reachable, by the precedent of the three renderer files the clicked-Capture step added on
+2026-11-05. The dialog chooses the passive rule a launch names, and
+the launched browser signs that rule onto each `launched-passive` Capture's entry as
+`passiveRule`, so a wrong choice is a wrong signed statement of why a page was taken. Neither file
+matched an entry before these rows.
+
+On 2026-12-18 five files that decide which annotations an export draws were added at blocking tier
+with #2549 and #2550: `src/main/services/reportAnnotations.ts`, `src/shared/annotationGroups.ts`,
+`src/shared/annotationCopies.ts`, and the export dialog's `AnnotationChoices.tsx` and
+`UndrawnPrompt.tsx`. They decide whether a Redaction covers the report's image, who the report names
+for a pin, what it says it left out, and what the Operator is told before agreeing to an export
+without it. None of the five matched an entry before these rows.
+
+On 2026-11-09 the rows that stale-closed issues had left unwritten were added. The selection
+bar (`extension/src/selectionBar.ts`, ruling W25 on #967) and the two files of the capture
+interface suppression protocol (`captureSuppression.ts`, `captureHygiene.ts`) joined Acquisition
+at blocking tier. `src/main/webviewPolicy.ts`, split out of `src/main/index.ts` by #856, joined
+Integrity core at blocking tier, and `src/main/windowReveal.ts`, split out by the #643 fix,
+joined the exclusions (#1409). The Links tab, `captureLinks.ts`, `htmlParts.ts`,
+`guestLink.ts` and `useLinkMenuTarget.ts` joined Interpretation surfaces at blocking tier,
+because each reads, resolves or sends the address Capture link signs (#1728).
+`src/renderer/components/signals/**` joined the exclusions beside
+`src/renderer/components/selectors/**` (#1083).
 
 ### Known gap: carve-outs are caught by review, not by a check
 
@@ -90,8 +195,8 @@ entry. That is why each amendment above was needed, and every one of them was wr
 person or an agent noticed while reading a diff.
 
 Whether that is the intended control or a gap worth closing with a check is open (#1410). Read
-this as an unresolved gap rather than a decision already taken. It is a live one: two further
-carve-outs from `src/main/index.ts` are on neither list today (#1409).
+this as an unresolved gap rather than a decision already taken. It has happened in practice:
+two further carve-outs from `src/main/index.ts` sat on neither list until 2026-11-09 (#1409).
 
 ## List format
 
@@ -210,6 +315,9 @@ that caused it was to record the carved-out file as an exclusion (#515), which i
 | `extension/src/background.ts` | blocking | Orchestrates MHTML/screenshot/text capture; caches response headers anchored into the signed manifest |
 | `extension/src/content.ts` | blocking | In-page capture: screenshot stitching, DOM mutation during capture, selector matching over page text |
 | `extension/src/toast.ts` | blocking | Injects DOM before/during capture — its markup can land inside captured bytes |
+| `extension/src/selectionBar.ts` | blocking | Injects the in-page selection bar, whose DOM can land inside captured bytes, the same failure mode as `extension/src/toast.ts` (W25). Added 2026-11-09 (#967) |
+| `extension/src/captureSuppression.ts` | blocking | The suppress and restore boundary every injected element registers with, so that no extension interface appears in a screenshot or archived DOM. Added 2026-11-09 (#967) |
+| `extension/src/captureHygiene.ts` | blocking | The background's fallback strip of injected extension interface from a tab before its frames are taken; a wrong match removes a page's own element from the evidence. Added 2026-11-09 (#967) |
 | `extension/src/utils/api.ts` | blocking | Builds the multipart capture payload that becomes hashed evidence and manifest fields |
 | `extension/src/utils/headers.ts` | blocking | Deterministic header normalization anchored into the hash-chained manifest |
 | `extension/src/popup/popup.tsx` | blocking | Routes a capture to a case (chain-of-custody routing) |
@@ -220,16 +328,28 @@ that caused it was to record the carved-out file as an exclusion (#515), which i
 | `src/main/services/captureServer.ts` | blocking | Ingest endpoint: upload validation, case routing, ingest-time selector matching |
 | `src/shared/urlPatterns.ts` | blocking | The ignored-URL matcher both sides run: it decides what never enters a case at all, and names the rule recorded as the reason for the absence |
 | `src/shared/urlCanonicalize.ts` | blocking | Canonical URL identity for the extension attach routes: decides which Capture a Tag or Note binds to, and whether an attach request ingests its payload or binds to an existing Capture |
-| `src/shared/localAddress.ts` | blocking | The address classification the viewer's Capture link and the background capture both run: it decides which links and redirects a background capture refuses to render and store (#1726). Added 2026-10-16 |
+| `src/shared/extensionVersion.ts` | blocking | Decides the extension version every new Capture records, which the PDF cover, `report.html` and a Case Archive's `data.json` carry, and maps the package version into the manifest the release zip ships (#726). Added 2026-11-10 |
+| `src/shared/localAddress.ts` | blocking | The address classification the viewer's Capture link, the background capture and the viewer's Wayback link lookup run: it decides which links and redirects a background capture refuses to render and store (#1726), and which link addresses are never sent to archive.org (#1737). Added 2026-10-16 |
+| `src/shared/waybackLinkBatch.ts` | advisory | Decides which link addresses a Wayback batch discloses to archive.org (#1738): the list the confirmation shows after de-duplication and the 50-address cap, and main's refusal of a confirmed list that names an address twice or one its own address check rejects. Advisory, because the answers are not stored, anchored or exported, so it changes no evidentiary result; the refusal rule it calls stays in `src/shared/localAddress.ts`, and the single-link refusal sits in `src/main/ipcHandlers.ts`, also advisory. Added 2026-10-26 |
 | `src/main/services/exclusionPolicy.ts` | blocking | Resolves the per-case exclusion list into the answer the acquisition routes check before ingest, so it decides what those routes refuse. Not every route asks: the pipeline self-test (`POST /api/captures/test`) is a documented exception, so read the call sites rather than assuming coverage is total |
 | `src/main/services/serverToken.ts` | blocking | Authenticates ingest; weakening admits spoofed captures into the evidence chain |
 | `src/main/services/session.ts` | blocking | Active-case state deciding which case a capture is filed under |
 | `src/main/services/recapture.ts` | blocking | Recapture queue re-acquiring URLs as new evidence |
+| `src/main/services/backgroundJobPool.ts` | blocking | The rules `recapture.ts` applies to decide how many background renders run at once, which jobs share a site and so are not started side by side, and when free memory holds a second render (#2132). Added 2026-11-09 |
 | `src/main/services/backgroundRenderer.ts` | blocking | Headless render producing the artifacts that get hashed |
 | `src/main/services/localAddressPolicy.ts` | blocking | Applies that classification to recapture links and each redirect hop, and holds the test-only loopback switch a packaged build ignores (#1726). Added 2026-10-16 |
 | `src/main/services/egress.ts` | blocking | The Egress (ADR-0032): the proxy configuration every render, the Wayback pane and update checks receive, the routed fetch for the TSA request, the Wayback lookup and the filter lists, and what a signed capture entry records about the route (#1695). Added 2026-10-17 |
 | `src/main/services/consentBlocker.ts` | blocking | Suppresses consent overlays during recapture — alters acquired page content |
 | `src/packages/transaction-record/**` | blocking | Turns the browser's network events into the exchanges a Transaction Record holds and the inventory counts of what it lacks, and a main document's `securityDetails` into Bound TLS Details |
+| `src/main/services/transactionRecorder.ts` | blocking | Sets up each debugger session of a background render, decides which events and bodies reach the Transaction Record and under what budget, and whether the record is present or `failed` (#1929). Added 2026-10-26 |
+| `src/packages/capture-finish/**` | blocking | Finishes a `background` or `launched` Capture once its recording has stopped: writes the Transaction Record from what the recording collected and states its inventory part and Bound TLS Details or why they are absent, prints the PDF under its height and size limits, and assembles the inventory the `capture` entry signs. Each Capture Method supplies its own bounds, checks and signed facts. Added 2026-11-16 |
+| `src/main/services/testCertificateAllowance.ts` | blocking | Holds the test-only switch that makes a render accept one TLS leaf, which a packaged build ignores (#1929). Added 2026-10-26 |
+| `src/main/services/launchedBrowser/**` | blocking | Starts the browser the Operator browses in and drives it (#1831): which executable runs, with which switches and browser profile, which commands the engine may send it, and the Egress checks that refuse to start it or close it when its traffic could leave around the proxy. Since #1832 it also records each tab, removes credential values and request bodies, takes clicked Captures and picks the shortcut's tab. Added 2026-11-03, amended 2026-11-05 |
+| `src/renderer/components/launchedBrowser/CaptureControl.tsx` | blocking | Names the tab a clicked Capture in the launched browser takes and sends it, with the Operator's Scroll-to-load choice (#1832). Added 2026-11-05 |
+| `src/renderer/components/launchedBrowser/TabPicker.tsx` | blocking | Picks the tab a Capture takes when the shortcut cannot tell which tab is meant (#1832). Added 2026-11-05 |
+| `src/renderer/components/launchedBrowser/captureSessionPanelModel.ts` | blocking | `captureTarget` decides which tab the Capture control names and takes, and the tab flags say whether a Capture of it carries a Transaction Record (#1832). Added 2026-11-05 |
+| `src/renderer/components/launchedBrowser/StartDialog.tsx` | blocking | Sends the passive rule the Operator chose, or the one a joined Capture Session holds, with the launch; each `launched-passive` Capture's entry signs that rule as `passiveRule` (#600). Added 2026-12-13 |
+| `src/renderer/components/launchedBrowser/startDialogModel.ts` | blocking | Decides which passive rule each choice in the start dialog names, and which rule a launch that joins a running Capture Session takes; each `launched-passive` Capture's entry signs that rule as `passiveRule` (#600). Added 2026-12-13 |
 
 ### Integrity core (hash, manifest, signing, trusted time, verification)
 
@@ -245,6 +365,7 @@ independent of the Operator who holds it.
 | Path | Tier | Why |
 |---|---|---|
 | `src/main/services/manifest.ts` | blocking | Hash-chained, signed audit manifest append/verify. The chain detects edits made without the installation-local signing key; it is not an Operator-independent guarantee |
+| `src/shared/manifestEntryRules.ts` | blocking | The schema version a reader needs for each Manifest Entry type and for each field a later schema added. `appendManifestEntry` stamps it on the entry and `ManifestEntrySchema` refuses an entry stamped lower, so a wrong value writes entries that an older verifier reports as a broken chain, or that it cannot read at all. The chain result's capture fields take their names from it too. Moved out of `src/main/services/manifest.ts` and `src/shared/schemas.ts`. Added 2026-11-16 |
 | `src/main/services/signingKey.ts` | blocking | Manifest signing keypair generation/storage/signing — the key the chain's assurance is bounded by |
 | `src/main/services/timestamp.ts` | blocking | RFC 3161 `TimeStampReq` construction (message imprint = the capture's `contentHash`) and TSA round-trip. The token dates the content; it does not prove manifest-chain integrity |
 | `src/main/services/timestampWorker.ts` | blocking | Async timestamping worker writing manifest entries |
@@ -255,24 +376,34 @@ independent of the Operator who holds it.
 | `src/main/services/installationId.ts` | blocking | Installation identity in manifest entries and certification |
 | `src/shared/verify/**` | blocking | Verification core: canonical JSON, chain, signature, RFC 3161 token, package verifier |
 | `src/verifier/**` | blocking | Standalone verifier CLI (fs+crypto-only constraint) |
-| `src/main/index.ts` | blocking | Enforces evidence-viewer invariants (webview navigation block, sandbox webPreferences); boots DB/capture server/installation id |
+| `src/packages/evidence-package-layout/**` | blocking | The Package Layout: the exporter, Package Verification and `verify.sh` read every Evidence Package path from it, so changing a name changes where verification looks for that file in every package already exported. It also names the member and lineage chain files in a Case directory, which the manifest, the Shared Case sync modules and Case Archive export and import read. Added 2026-10-26 with #1904, which put the Transaction Record and PDF paths in it |
+| `src/packages/evidence-package-contents/**` | blocking | The Package Contents: decides which files an Evidence Package or a Working Copy encloses for its Timestamp Tokens, non-Capture Exhibits and Derived Files, and the package path of each. `report.html`, `evidence.json`, `certification.html` and the zip are all written from its result, so a wrong decision is a file a signed entry anchors and the package lacks, or a file the documents name and the zip does not hold. Added 2026-11-16, moved out of `src/main/services/export.ts` |
+| `src/main/index.ts` | blocking | Wires the evidence-viewer invariants: sandboxed `webPreferences` on its windows, and the guest hooks (`will-attach-webview`, the window-open and navigation handlers, the guest sessions' permission handlers and request filter) that apply the decisions `src/main/webviewPolicy.ts` takes; boots DB/capture server/installation id |
+| `src/main/webviewPolicy.ts` | blocking | Decides each `<webview>` guest's policy per partition: which URLs and request hosts the MHTML and legacy HTML evidence viewers may load, with scripts off, navigation blocked and no permission granted, and which the Wayback replay pane may. Split out of the included `src/main/index.ts` by #856, and left off both lists until #1409. Added 2026-11-09 |
+| `src/main/webviewAttachedUrls.ts` | blocking | Records the `src` each `<webview>` guest was admitted on, which the request filter in `src/main/index.ts` passes to `decideWebviewRequest` as the one `file:` URL that guest may read. A wrong binding gives an evidence viewer another file on the machine. Added 2026-12-13 with #896 |
+| `src/main/storageRootUrl.ts` | blocking | The storage root as a file URL, under which `decideWebviewAttach` admits an evidence viewer's artefact on a network share. Split out of the included `src/main/index.ts` by #896. Added 2026-12-13 |
 
 ### Capture lifecycle, storage, parsing, extraction
 
 | Path | Tier | Why |
 |---|---|---|
 | `src/main/services/captureLifecycle.ts` | blocking | Ingest/delete pipeline: hashing, manifest entries, trusted-time reconciliation |
+| `src/main/services/captureRow.ts` | blocking | Maps a signed `capture` entry to the `captures` row the ingest, a Duplicate and the received-row writer insert: which entry field lands in which column, and what each writer states beside the entry. A defect here leaves a row saying something its entry does not. Added 2026-11-16 |
+| `src/main/services/operatorName.ts` | blocking | The operator gate (X47): capture admission, recapture, duplicate, deletion, the Staging Pool commit, the trusted-time worker, the Shared Case pull and the Exhibit backfill refuse to sign an entry when it returns an empty name, so a change here decides whether an entry can name nobody. Added 2026-11-10 (#1332) |
 | `src/main/services/captureStore.ts` | blocking | Owner of capture artifact bytes on disk |
 | `src/main/services/exhibitNumbering.ts` | blocking | Takes the next Exhibit Number from the signed chain (X45), the number new capture and Exhibit entries record and a citation names. Added 2026-10-01; it shipped off the list with #1660 |
 | `src/main/services/exhibitBackfill.ts` | blocking | Startup backfill that appends signed `renumber` and `derivation` entries and anchors each Derived File's `outputHash`. Added 2026-10-01; it shipped off the list |
 | `src/main/services/thumbnails.ts` | blocking | Renders the thumbnail bytes the backfill hashes into a signed `derivation` entry; those Derived Files ship in evidence packages and the package verifier binds them. Moved from the exclusions on 2026-10-01 |
 | `src/main/services/storage.ts` | blocking | Storage root and case directory layout |
 | `src/main/services/mhtmlDecoder.ts` | blocking | MHTML parsing feeding text extraction |
+| `src/main/services/mhtmlParts.ts` | blocking | Reads a Capture's stored MHTML and states its parts: the boundaries, types, byte offsets, sizes and per-part SHA-256 it returns over IPC, for the MHTML Parts tab planned in #991. Added 2026-11-10 with #991 |
 | `src/main/services/dataExtractor.ts` | blocking | IOC extraction pipeline entry |
 | `src/main/services/extraction/**` | blocking | Source selection, sanitizer, IOC adapter, validators — determine extracted results |
 | `src/main/services/db/**` | blocking | All evidentiary records: schema, repos, dbAdmin row edit/restore/purge |
 | `src/main/services/selectorLifecycle.ts` | blocking | Retro-matching writes `selector_matches` rows that ride in case archives |
 | `src/main/services/safeRegex.ts` | blocking | Regex evaluation deciding those persisted matches (follows the selector cluster call below) |
+| `src/main/services/selectorMatch.ts` | blocking | The Selector matcher: decides which Selectors a Capture's text matches, and so which persisted matches the Selector repo writes (follows the selector cluster call below). Added 2026-11-03 |
+| `src/packages/tool-report/**` | blocking | Reads a Maigret or Sherlock report's bytes into records through one adapter per format, or refuses the file, and encodes a record list into the stored form the OSINT tool adapter design anchors in a signed `derivation` entry (ADR-0061). A wrong field mapping or a changed stored form is a wrong statement about what a report held (#2405). Added 2026-12-06 |
 
 ### Annotation, redaction, notes-to-evidence binding
 
@@ -281,6 +412,9 @@ independent of the Operator who holds it.
 | `src/main/services/annotations.ts` | blocking | Persists annotation shapes incl. redaction rects burned into exports |
 | `src/main/services/burnAnnotations.ts` | blocking | Composites annotations/redactions onto exported pixels |
 | `src/main/services/renderAnnotationsSvg.ts` | blocking | Shape rendering for burn-in — a wrong redact rect leaks or destroys content |
+| `src/main/services/reportAnnotations.ts` | blocking | Decides which members' annotations and Redactions each report image carries, what its legend lists, and when an image is left out. Added 2026-12-18 |
+| `src/shared/annotationCopies.ts` | blocking | Decides which annotations that two layers hold are drawn, and which author the report names for each. Added 2026-12-18 |
+| `src/shared/annotationGroups.ts` | blocking | Maps each kind of annotation to the export switch that leaves it out; a Redaction in another group would be left out by the wrong switch. Added 2026-12-18 |
 | `src/main/services/noteAnchorResolver.ts` | blocking | Binds notes to hash-covered text |
 | `src/shared/noteDoc.ts` | blocking | Note document model + text derivation (feeds FTS and exported reports) |
 | `src/shared/noteAnchor.ts` | blocking | Anchor model deciding which evidence a note points at |
@@ -301,8 +435,11 @@ independent of the Operator who holds it.
 | `src/main/services/importIdMaps.ts` | blocking | Checks and composes the import id maps that bind a renamed row to its signed entries and decide which Derived Files a Case Archive carries (#1017) |
 | `src/main/services/zip.ts` | blocking | Evidence container write |
 | `src/main/services/zipRead.ts` | blocking | Evidence container read |
+| `src/main/services/packageFile.ts` | blocking | Hashes each file an export encloses and reads it again for the zip and the report's screenshot, stopping the export when the second read differs. Added 2026-11-28 (#932) |
 | `src/main/services/csvEscape.ts` | blocking | Escaping behind CSV exports of case data |
 | `src/renderer/components/export/ExportDialog.tsx` | blocking | Export options directly shape the package. Narrowed from `src/renderer/components/export/**` on 2026-08-23. See the tier amendment |
+| `src/renderer/components/export/AnnotationChoices.tsx` | blocking | The switches that choose which annotations the report draws, Redactions among them. Added 2026-12-18 |
+| `src/renderer/components/export/UndrawnPrompt.tsx` | blocking | Names the Captures whose annotations cannot be drawn and asks before the export goes on without them. Added 2026-12-18 |
 
 ### AI analysis
 
@@ -320,6 +457,11 @@ independent of the Operator who holds it.
 | `src/renderer/components/captures/ProvenanceBadge.tsx` | blocking | Integrity + trusted-time status rendering |
 | `src/renderer/components/captures/getProvenanceColor.ts` | blocking | Status-to-meaning mapping |
 | `src/renderer/components/captures/MhtmlViewer.tsx` | blocking | Evidence rendering invariants (JS disabled, navigation blocked) |
+| `src/renderer/components/captures/LinksTab.tsx` | blocking | Shows the links a stored page holds, marks a link whose visible text names another host, and hands the chosen row's address to Capture link, which signs it as the new Capture's `linkHref` (ADR-0040) and prints it in the report. Added 2026-11-09 (#1728) |
+| `src/main/services/captureLinks.ts` | blocking | Reads the links out of a Capture's MHTML for the Links tab. The address it reports for a row is the one Capture link signs as `linkHref`, so a wrong resolution signs a claim that the source page named an address it did not. Added 2026-11-09 (#1728) |
+| `src/main/services/htmlParts.ts` | blocking | Reads a stored page's HTML parts under fixed ceilings and resolves each link's href, for `src/main/services/captureLinks.ts` and the Case search field index: the resolution that becomes a signed `linkHref`. Added 2026-11-09 |
+| `src/renderer/components/captures/useLinkMenuTarget.ts` | blocking | Builds the Capture link request from the Links tab and the viewer's context menu: the address main signs as `linkHref` (ADR-0040), and the source Capture id main uses to find the source's verified entry, whose own id it signs as `linkedFromCaptureId`. Main checks that the address equals the queued URL and that the source verifies, not that the source page holds the link. Added 2026-11-09 |
+| `src/renderer/components/captures/guestLink.ts` | blocking | Reads the link address out of the stored-page viewer on a right-click (`readGuestContextMenu`) and on a click (`linkClickOutcome`); that address is the one Capture link signs as `linkHref`. Added 2026-11-09 |
 | `src/renderer/components/captures/WaybackPanel.tsx` | blocking | Pins Wayback corroboration refs: builds each pin from the chosen snapshot and the lookup's `checkedAt`. Replaced the `WaybackTab.tsx` entry on 2026-10-12; #856 deleted that file, and the entry matched nothing from then on |
 | `src/renderer/components/captures/CaptureDownloadMenu.tsx` | blocking | Per-capture evidence export surface |
 | `src/renderer/components/overview/VerifyBar.tsx` | blocking | Case-level verification display |
@@ -363,7 +505,9 @@ records state.
 | Path | Tier | Why |
 |---|---|---|
 | `src/main/ipcHandlers.ts` | advisory | Shapes inputs/outputs of evidence operations (see judgment call 1) |
+| `src/main/ipc/**` | advisory | Handler logic moved out of `ipcHandlers.ts` by domain, so it shapes the same inputs and outputs |
 | `src/preload/index.ts` | advisory | Single privileged chokepoint for every evidence channel |
+| `src/shared/birdbrainApi.ts` | advisory | Builds the preload's bridge from the channel list, so it decides which channels the renderer reaches and where |
 | `src/shared/ipc.ts` | advisory | Typed payloads for evidence operations (see judgment call 1) |
 | `src/shared/types.ts` | advisory | Domain contracts for captures, provenance, trusted time, exports |
 | `src/shared/schemas.ts` | advisory | Zod validation at trust boundaries (upload, manifest entry, settings) |
@@ -402,6 +546,7 @@ It is *notable* exclusions, not an exhaustive complement of the include list.
 | `src/main/services/deepLink.ts` | Navigation plumbing |
 | `src/main/services/extensionPath.ts` | Extension setup plumbing |
 | `src/main/windowSize.ts` | Main-window geometry, and the `BIRDBRAIN_WINDOW_SIZE` override read only in an unpackaged build. It holds none of the invariants `src/main/index.ts` is listed for: no capture, content hash, manifest entry, canonical JSON field or signature depends on the size of the window the evidence is later viewed in. Split out of the included `src/main/index.ts` by #478, and left off both lists until #515 |
+| `src/main/windowReveal.ts` | When the app's windows, the main window and the pop-out, are shown: on `ready-to-show`, or under Linux on `did-finish-load` as well. It holds none of the invariants `src/main/index.ts` is listed for, the same reasoning as `src/main/windowSize.ts`. Split out of the included `src/main/index.ts` by the #643 fix, and left off both lists until #1409 |
 | `src/main/captureServerPort.ts` | The Capture Server port, and the `BIRDBRAIN_CAPTURE_SERVER_PORT` override read only in an unpackaged build, for the two-instance e2e spec (#1882). The same reasoning as `src/main/windowSize.ts`: the server behind the port hashes and stores a Capture the same way on any port, and a packaged build always listens where the extension looks |
 | `src/main/services/sharing/transport.ts` | The transport interface and its in-process form, `MemoryTransport` (#1512). A transport carries bytes between installations: it reads no message and decides nothing about what the session accepts, which the four blocking modules above do. The same reasoning as `src/main/services/exclusionPolicy.ts`'s inclusion in reverse (#227) and as `src/main/windowSize.ts` (#515): the evidentiary decision lives elsewhere. `irohTransport.ts` (#1809), the same interface over Iroh, joins this entry, and so does `loopbackTransport.ts` (#1882), the test-only form over sockets on 127.0.0.1 that the two-instance e2e spec selects through `BIRDBRAIN_E2E_SHARING_BRIDGE`, read only in an unpackaged build |
 | `src/renderer/lib/api/**` | High-churn typed passthrough; evidence parameters originate in included dialogs and are enforced in main (but see judgment call 2) |
@@ -420,6 +565,7 @@ It is *notable* exclusions, not an exhaustive complement of the include list.
 | `src/renderer/components/ui/**` | Shared UI primitives |
 | `src/renderer/components/notes/**` | Note-editing UI; the evidence binding lives in the included `src/shared/noteAnchor.ts` / `src/main/services/noteAnchorResolver.ts` |
 | `src/renderer/components/selectors/**` | Selector-management UI; matching lives in main |
+| `src/renderer/components/signals/**` | Selector and tag management UI, and the per-case capture exclusion card; matching lives in main, and the exclusions it writes are enforced in main by the included `src/main/services/exclusionPolicy.ts` |
 | `src/renderer/hooks/**` | Renderer chrome |
 | `src/renderer/routes/**` | Renderer chrome |
 | `src/renderer/stores/**` | UI-only state |
@@ -465,10 +611,11 @@ It is *notable* exclusions, not an exhaustive complement of the include list.
    the "interpretation" clause (what evidence a note points at, and note text in exported
    reports/archives).
 7. **Selector cluster (`src/main/services/selectorLifecycle.ts`,
-   `src/main/services/safeRegex.ts`).** Originally excluded as "matches never enter the evidence
-   package" — the challenge pass found that factually wrong (`src/main/services/caseArchive.ts`
-   exports and re-imports `selectors` and `selectorMatches`). Included on that basis; if selector
-   matches are ruled non-evidentiary despite riding in archives, drop both.
+   `src/main/services/safeRegex.ts`, `src/main/services/selectorMatch.ts`).** Originally excluded
+   as "matches never enter the evidence package" — the challenge pass found that factually wrong
+   (`src/main/services/caseArchive.ts` exports and re-imports `selectors` and `selectorMatches`).
+   Included on that basis; if selector matches are ruled non-evidentiary despite riding in
+   archives, drop all three.
 8. **Accepted glob false positives.** `src/main/services/db/**` sweeps in the read-only
    `src/main/services/db/diagnosticsRepo.ts`; `src/renderer/components/settings/db/**` sweeps in
    the generic `src/renderer/components/settings/db/ConfirmDialog.tsx`. Accepted: a per-file list

@@ -30,10 +30,34 @@ case "$cmd" in close|sweep) ;; *)
 esac
 [ -z "$older" ] || [[ "$older" =~ ^[0-9]+$ ]] || { echo "teardown: --older-than takes a number of days" >&2; exit 2; }
 
+# Git for Windows reports worktree paths as C:/..., while $HOME and pwd in Git Bash give /c/...
+# Every shell path is put in git's form, or the root and caller checks would never match.
+gitpath() { if [ -n "$1" ] && command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+# Under WSL, git lists a tree registered from Windows as prunable, because the path means nothing
+# to Linux: a drive path as C:/... up to git 2.47 and as <git dir>/worktrees/<id>/C:/... from
+# 2.48, which reads it as relative, and a WSL network path as //wsl.localhost/... or //wsl$/....
+# Only a Windows host can tell whether such a tree is gone. Windows ignores case in the host name
+# and git records it as typed, so the match does too.
+case "${TEARDOWN_HOST_OS:-$(uname -s)}" in MINGW* | MSYS* | CYGWIN*) on_windows=1 ;; *) on_windows=0 ;; esac
+foreign_path() {
+  [ "$on_windows" -eq 0 ] || return 1
+  case "${1,,}" in
+    [a-z]:/* | */worktrees/*/[a-z]:/* | //wsl.localhost/* | '//wsl$/'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # The tree roots are variables so the tests can place fixture trees without touching real ones.
-t3_root="${TEARDOWN_T3_ROOT:-$HOME/.t3/worktrees}"
-tmp_root="${TEARDOWN_TMP_ROOT:-/tmp}"
+t3_root="$(gitpath "${TEARDOWN_T3_ROOT:-$HOME/.t3/worktrees}")"
+# T3 Code's worktreesDirectory setting moves its trees: set to ~/worktrees, as on the
+# maintainer's Windows machine, they land beside the scratch root as birdbrain/t3-<id>.
+t3_named_root="$(gitpath "$HOME/worktrees/birdbrain")"
+tmp_root="$(gitpath "${TEARDOWN_TMP_ROOT:-/tmp}")"
+# Where the creation rule (SKILL.md) puts scratch trees: on disk, because /tmp on the
+# maintainer's machine is a shared tmpfs. Trees under /tmp from before that rule still count.
+scratch_root="$(gitpath "${TEARDOWN_SCRATCH_ROOT:-$HOME/worktrees/birdbrain/scratch}")"
 artefact_paths=".preflight .health coverage test-results playwright-report out dist extension/dist .serena/cache"
+kept_artefact=".preflight/verification.md"
 
 say() { [ "$count" -eq 1 ] || echo "teardown: $*"; }
 fail() { echo "teardown: refused: $*" >&2; exit 1; }
@@ -42,7 +66,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$PWD"; git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || repo="$here"
 main_wt="$(git -C "$repo" worktree list --porcelain | awk '/^worktree /{print substr($0,10); exit}')"
 [ -n "$main_wt" ] || fail "not inside a git repository"
-caller="$(pwd -P)"
+caller="$(gitpath "$(pwd -P)")"
 own_pid=""; [ "$cmd" = close ] && own_pid="${CLAUDE_PID:-}"
 
 # One record per registered tree: path, head, branch, lock reason, prunable. "-" marks an empty
@@ -109,7 +133,18 @@ age_days() {
   echo $(( (now - ct) / 86400 ))
 }
 
-under() { case "$1/" in "$2"/*) return 0 ;; *) return 1 ;; esac; }
+# Windows paths compare without case: pwd keeps the case the caller typed, git keeps the disk's.
+under() {
+  local a="$1/" b="$2"
+  [ "$on_windows" -eq 0 ] || { a="${a,,}"; b="${b,,}"; }
+  case "$a" in "$b"/*) return 0 ;; *) return 1 ;; esac
+}
+under_scratch() { under "$1" "$tmp_root" || under "$1" "$scratch_root"; }
+t3_tree() {
+  under "$1" "$t3_root" && return 0
+  under "$1" "$t3_named_root" || return 1
+  case "${1:${#t3_named_root}+1}" in [Tt]3-*) return 0 ;; *) return 1 ;; esac
+}
 tip_merged() { case ",$2," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
 # Echoes "<apply|report> <lane> <detail>" for one tree. Apply lanes are the only ones any
@@ -117,8 +152,9 @@ tip_merged() { case ",$2," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 classify_tree() {
   local path="$1" head="$2" br="$3" lock="$4" prunable="$5" pid state
   if [ "$path" = "$main_wt" ]; then echo "report main-checkout -"; return; fi
-  case "$path" in /*) ;; *) echo "report mangled-path -"; return ;; esac
+  case "$path" in /* | [A-Za-z]:/*) ;; *) echo "report mangled-path -"; return ;; esac
   case "$path" in *\\*) echo "report mangled-path -"; return ;; esac
+  if foreign_path "$path"; then echo "report windows-path not-checkable-off-windows"; return; fi
   if [ "$prunable" = yes ] || [ ! -d "$path" ]; then echo "apply gone -"; return; fi
   if [ "$lock" != "-" ]; then
     pid="$(lock_pid "$lock")"
@@ -130,8 +166,16 @@ classify_tree() {
   state="$(tree_state "$path")"
   case "$state" in clean|serena) ;; *) echo "report ${state%% *} ${state#* }"; return ;; esac
   if [ "$br" = "-" ]; then
-    if under "$path" "$tmp_root" && [ -n "$(git -C "$main_wt" for-each-ref --count=1 --contains "$head" refs/heads refs/remotes)" ]; then
-      echo "apply detached-tmp -"
+    if under_scratch "$path" && [ -n "$(git -C "$main_wt" for-each-ref --count=1 --contains "$head" refs/heads refs/remotes)" ]; then
+      echo "apply detached-scratch -"
+    elif [ -n "$own_pid" ] && [ "$(lock_pid "$lock")" = "$own_pid" ]; then
+      # The session that locked a clean scratch tree is closing it: nothing uncommitted is
+      # lost, and its commits stay in the shared object store whether or not a ref holds them.
+      echo "apply detached-own -"
+    elif [ "$lock" != "-" ] && under_scratch "$path"; then
+      # Same for a scratch tree whose locking session is gone (the lock pid is dead, or
+      # close got this far): a preflight tree left at a squash-merged head, say.
+      echo "apply detached-dead-lock -"
     else
       echo "report detached -"
     fi
@@ -187,6 +231,14 @@ clean_artefacts() {
     [ -e "$path/$a" ] || continue
     git -C "$path" check-ignore -q "$a" || { say "kept $a: not ignored in $path"; continue; }
     [ -z "$(git -C "$path" ls-files -- "$a" | head -1)" ] || { say "kept $a: git tracks files under it in $path"; continue; }
+    # The stop hook (.claude/hooks/verify-before-stop.sh) reads the block after the
+    # implementer's last step, so an artefact pass that deleted it would send every verified
+    # run back to preflight.
+    if [ "$artefacts" -eq 1 ] && [ "$a" = "${kept_artefact%%/*}" ] && [ -f "$path/$kept_artefact" ]; then
+      find "${path:?}/$a" -mindepth 1 ! -path "$path/$kept_artefact" -delete \
+        && say "cleared $path/$a, kept $kept_artefact"
+      continue
+    fi
     rm -rf "${path:?}/$a" && say "removed $path/$a"
   done
 }
@@ -205,8 +257,15 @@ if [ "$cmd" = close ]; then
     rec="$(trees | awk -F'\t' -v p="$want" '$1==p')"
     [ -n "$rec" ] || fail "$want is not a registered worktree"
     IFS=$'\t' read -r path head br lock prunable <<<"$rec"
-    [ "$path" != "$main_wt" ] || fail "$path is the main checkout"
-    if under "$path" "$t3_root" && [ "$t3" -eq 0 ]; then
+    # An artefact pass keeps the tree, and on the Actions host an implementer can be working in
+    # the main checkout. On a workstation that checkout's dist/ can hold packaged builds.
+    if [ "$path" = "$main_wt" ]; then
+      [ "$artefacts" -eq 1 ] && [ "${GITHUB_ACTIONS:-}" = true ] || fail "$path is the main checkout"
+    fi
+    if foreign_path "$path"; then
+      say "refused $path: a Windows path, and this host cannot see Windows trees; close it from Windows"; rc=1; continue
+    fi
+    if t3_tree "$path" && [ "$t3" -eq 0 ]; then
       say "refused $path: a t3code thread tree; pass --t3code to close it"; rc=1; continue
     fi
     clean_artefacts "$path"
@@ -229,7 +288,7 @@ fi
 load_prs || { if [ "$count" -eq 1 ]; then echo "teardown: count skipped, PR state unreadable"; exit 0; fi; fail "cannot read PR state (gh pr list)"; }
 declare -A tally
 held=" "
-apply_n=0 report_n=0 pruned=0 acted=0 failed=0
+apply_n=0 report_n=0 pruned=0 acted=0 failed=0 foreign=0
 note() {
   # <action> <lane> <kind> <name> <detail>
   tally["$1 $3 $2"]=$(( ${tally["$1 $3 $2"]:-0} + 1 ))
@@ -239,7 +298,7 @@ note() {
 gate() {
   # Demotes an apply lane to report under the t3code and age gates; echoes the reason if so.
   local path="$1" head="$2" days
-  if [ -n "$path" ] && under "$path" "$t3_root" && [ "$t3" -eq 0 ]; then echo "t3code-tree"; return; fi
+  if [ -n "$path" ] && t3_tree "$path" && [ "$t3" -eq 0 ]; then echo "t3code-tree"; return; fi
   if [ -n "$older" ]; then days="$(age_days "$path" "$head")"; [ "$days" -ge "$older" ] || echo "${days}d-old"; fi
 }
 
@@ -251,6 +310,7 @@ while IFS=$'\t' read -r path head br lock prunable; do
     [ -z "$why" ] || { action=report; detail="$detail,$why"; }
   fi
   note "$action" "$lane" tree "$path" "$br $detail"
+  [ "$lane" = windows-path ] && foreign=$((foreign + 1))
   [ "$apply" -eq 1 ] && [ "$action" = apply ] || continue
   if [ "$lane" = gone ]; then pruned=1; continue; fi
   if remove_tree "$path" "$lock"; then
@@ -260,7 +320,13 @@ while IFS=$'\t' read -r path head br lock prunable; do
     failed=$((failed + 1)); say "FAILED to remove $path"
   fi
 done < <(trees)
-if [ "$pruned" -eq 1 ]; then git -C "$main_wt" worktree prune && say "pruned registrations whose directory is gone"; fi
+# git worktree prune takes no path: it would drop the Windows trees along with the gone ones.
+if [ "$pruned" -eq 1 ] && [ "$foreign" -gt 0 ]; then
+  say "refused to prune: $foreign Windows tree(s) are registered and this host cannot see them; prune from Windows"
+  failed=$((failed + 1))
+elif [ "$pruned" -eq 1 ]; then
+  git -C "$main_wt" worktree prune && say "pruned registrations whose directory is gone"
+fi
 
 while read -r br; do
   case "$held" in *" $br "*) continue ;; esac

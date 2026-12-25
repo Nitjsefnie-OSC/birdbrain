@@ -9,7 +9,9 @@ import {
 } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import type { Capture, HashVerification } from '@shared/types'
-import { settingsQueryOptions, useVerifyCapture } from '@renderer/lib/queries'
+import { settingsQueryOptions } from '@renderer/lib/api/settings'
+import { useVerifyCapture } from '@renderer/lib/api/captures'
+import { formatUtcTimestamp } from '@renderer/components/captures/waybackPanelModel'
 
 interface Props {
   capture: Capture
@@ -26,7 +28,7 @@ function TrustedTimeChip({
   timestampingEnabled: boolean
 }) {
   if (result.trustedTime === 'rfc3161') {
-    const detail = [result.tsaName, result.stampedAt && new Date(result.stampedAt).toLocaleString()]
+    const detail = [result.tsaName, result.stampedAt && formatUtcTimestamp(result.stampedAt)]
       .filter(Boolean)
       .join(' — ')
     return (

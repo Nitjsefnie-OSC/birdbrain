@@ -1,16 +1,24 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import type { Mock } from 'vitest'
-import { act, render, screen, fireEvent, cleanup } from '@testing-library/react'
+import { act, render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
-import type { Capture } from '@shared/types'
+import type { BirdbrainSettings, Capture, Note } from '@shared/types'
+import type { EnqueueResult, RecaptureEnqueuePayload } from '@shared/ipc'
 
-// The panel's own chrome is what is under test. The custody section, the tag
-// popover and the inline note editor each drag in their own data graph and
-// contribute nothing to the actions menu.
+// The panel's own chrome is what is under test. The custody section's body, the
+// tag popover and the inline note editor each drag in their own data graph and
+// contribute nothing to it.
 vi.mock('@renderer/components/captures/ForensicsTab', () => ({
-  ForensicsTab: () => null
+  ForensicsTab: () => <div data-testid="forensics-tab-stub" />
+}))
+// The section's own facts are tested in CaptureMethodSection.test.tsx; here, where it sits and
+// that its link to the verification result opens Chain of custody.
+vi.mock('@renderer/components/captures/CaptureMethodSection', () => ({
+  CaptureMethodSection: ({ onShowCustody }: { onShowCustody: () => void }) => (
+    <button data-testid="capture-method-stub" onClick={onShowCustody} />
+  )
 }))
 vi.mock('@renderer/components/captures/TagEditorPopover', () => ({
   TagEditorPopover: () => null
@@ -18,14 +26,27 @@ vi.mock('@renderer/components/captures/TagEditorPopover', () => ({
 vi.mock('@renderer/components/notes/NoteEditor', () => ({
   NoteEditor: () => null
 }))
+const editorArgs = vi.hoisted(() => vi.fn<(args: { noteId?: string }) => void>())
 vi.mock('@renderer/components/notes/useNoteEditor', () => ({
-  useNoteEditor: () => null
+  useNoteEditor: (args: { noteId?: string }) => {
+    editorArgs(args)
+    return null
+  }
 }))
 
 import { CaptureDetailsPanel } from '@renderer/components/captures/CaptureDetailsPanel'
-import { fakeBridge } from '../renderer/fakeBridge'
+import { useAppStore } from '@renderer/stores/appStore'
+import { queryKeys } from '@renderer/lib/api/keys'
+import { settleVpnWarning, useVpnWarningStore } from '@renderer/lib/vpnWarning'
+import { fakeBridge, quietVpnWarning } from '../renderer/fakeBridge'
+import {
+  HIDDEN_MEMBERS_KEY,
+  resetLayersStore
+} from '@renderer/components/captures/annotation/layersStore'
 import { stubMatchMedia } from './matchMediaStub'
+import { pinNonUtcTimeZone } from './timeZoneStub'
 import { MAC_PLATFORM, restorePlatform, stubPlatform } from '../renderer/platformStub'
+import { isDisabledItem, nextTurn, press } from './menuKeys'
 
 const capture: Capture = {
   id: 'cap1',
@@ -42,29 +63,53 @@ const capture: Capture = {
 let onCopyUrl: Mock<() => void>
 let onCopyHash: Mock<() => void>
 let onDuplicate: Mock<() => void>
+let onOpenExternal: Mock<() => void>
+let toggleFavorite: Mock<(captureId: string) => Promise<boolean>>
+// What settings.json holds. A write changes it and the next read returns it, as main does.
+let stored: Partial<BirdbrainSettings>
+let settingsGet: Mock<() => Promise<Partial<BirdbrainSettings>>>
+let settingsUpdate: Mock<
+  (partial: Partial<BirdbrainSettings>) => Promise<Partial<BirdbrainSettings>>
+>
+let client: QueryClient
 
-function renderPanel(
-  props: { isDuplicating?: boolean; onDelete?: () => void; capture?: Capture } = {}
-) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  function Wrapper({ children }: { children: ReactNode }) {
-    return <QueryClientProvider client={client}>{children}</QueryClientProvider>
-  }
-  return render(
+interface PanelProps {
+  isDuplicating?: boolean
+  onDelete?: () => void
+  capture?: Capture
+}
+
+function panel(props: PanelProps = {}) {
+  return (
     <CaptureDetailsPanel
       capture={props.capture ?? capture}
       caseId="case1"
       onCollapse={vi.fn()}
-      onOpenExternal={vi.fn()}
+      onOpenExternal={onOpenExternal}
       onCopyUrl={onCopyUrl}
       onCopyHash={onCopyHash}
       onDuplicate={onDuplicate}
       isDuplicating={props.isDuplicating ?? false}
       onDelete={props.onDelete ?? vi.fn()}
       onOpenAddNote={vi.fn()}
-    />,
-    { wrapper: Wrapper }
+    />
   )
+}
+
+function renderPanel(props: PanelProps = {}) {
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const mounted = client
+  function Wrapper({ children }: { children: ReactNode }) {
+    return <QueryClientProvider client={mounted}>{children}</QueryClientProvider>
+  }
+  return render(panel(props), { wrapper: Wrapper })
+}
+
+// The settings read has settled, and the panel has rendered what it returned. A check that the
+// section is closed means nothing before this.
+async function settingsSettled(): Promise<void> {
+  await waitFor(() => expect(client.getQueryState(queryKeys.settings)?.status).not.toBe('pending'))
+  await nextTurn()
 }
 
 beforeEach(() => {
@@ -72,10 +117,19 @@ beforeEach(() => {
   onCopyUrl = vi.fn()
   onCopyHash = vi.fn()
   onDuplicate = vi.fn()
+  onOpenExternal = vi.fn()
+  toggleFavorite = vi.fn(async () => true)
+  stored = { custodySectionOpen: false }
+  settingsGet = vi.fn(async () => ({ ...stored }))
+  settingsUpdate = vi.fn(async (partial) => {
+    stored = { ...stored, ...partial }
+    return { ...stored }
+  })
   fakeBridge({
     notes: { list: vi.fn(async () => []) },
     tags: { list: vi.fn(async () => []), getForCapture: vi.fn(async () => []) },
-    captures: { listFavorites: vi.fn(async () => []) }
+    captures: { listFavorites: vi.fn(async () => []), toggleFavorite },
+    settings: { get: settingsGet, update: settingsUpdate }
   })
 })
 
@@ -92,13 +146,33 @@ describe('CaptureDetailsPanel actions menu', () => {
     renderPanel({ onDelete: () => (focusedAtDelete = document.activeElement) })
     const trigger = await screen.findByTestId('capture-details-actions-btn')
     fireEvent.click(trigger)
-    const item = screen.getByText('Delete capture').closest('button') as HTMLButtonElement
+    const item = screen.getByRole('menuitem', { name: 'Delete capture' })
     item.focus()
 
     fireEvent.click(item)
 
     expect(focusedAtDelete).toBe(trigger)
     expect(document.activeElement).toBe(trigger)
+  })
+
+  it('opens the URL from Open URL, and closes the menu on use', async () => {
+    renderPanel()
+    fireEvent.click(await screen.findByTestId('capture-details-actions-btn'))
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Open URL' }))
+
+    expect(onOpenExternal).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('stars the Capture from Star, and closes the menu on use', async () => {
+    renderPanel()
+    fireEvent.click(await screen.findByTestId('capture-details-actions-btn'))
+
+    fireEvent.click(screen.getByTestId('capture-details-star-btn'))
+
+    await waitFor(() => expect(toggleFavorite).toHaveBeenCalledWith('cap1'))
+    expect(screen.queryByRole('menu')).toBeNull()
   })
 
   it('offers Copy URL with its accelerator, and closes the menu on use', async () => {
@@ -182,11 +256,391 @@ describe('CaptureDetailsPanel actions menu', () => {
 
     fireEvent.click(await screen.findByTestId('capture-details-actions-btn'))
     const item = screen.getByTestId('capture-details-duplicate-btn')
-    expect((item as HTMLButtonElement).disabled).toBe(true)
+    expect(isDisabledItem(item)).toBe(true)
     expect(item.textContent).toContain('Duplicating')
 
     fireEvent.click(item)
     expect(onDuplicate).not.toHaveBeenCalled()
+  })
+})
+
+describe('CaptureDetailsPanel actions menu from the keyboard', () => {
+  it('opens on its first item, walks to the last with End, and skips a disabled item', async () => {
+    renderPanel({ isDuplicating: true })
+    const trigger = await screen.findByTestId('capture-details-actions-btn')
+    // A title alone is a tooltip; the name has to be the trigger's own (#938).
+    expect(trigger.getAttribute('aria-label')).toBe('Capture actions')
+    trigger.focus()
+    await press('Enter')
+    const star = screen.getByTestId('capture-details-star-btn')
+    await waitFor(() => expect(document.activeElement).toBe(star))
+
+    const remove = screen.getByRole('menuitem', { name: 'Delete capture' })
+    await press('End', remove)
+    // Duplicate sits above Delete and is disabled, so the arrow passes over it.
+    await press('ArrowUp', screen.getByTestId('capture-details-recapture-btn'))
+    await press('Home', star)
+  })
+
+  it('closes on Escape and returns focus to the trigger', async () => {
+    renderPanel()
+    const trigger = await screen.findByTestId('capture-details-actions-btn')
+    fireEvent.click(trigger)
+    await screen.findByRole('menu')
+    await press('Escape')
+    expect(screen.queryByRole('menu')).toBeNull()
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
+  })
+})
+
+describe('CaptureDetailsPanel Chain of custody section', () => {
+  function heading(): HTMLElement {
+    return screen.getByTestId('custody-section-toggle')
+  }
+
+  function body(): HTMLElement | null {
+    return screen.queryByTestId('custody-section-body')
+  }
+
+  it('starts closed on an installation that has stored no choice', async () => {
+    renderPanel()
+    await settingsSettled()
+
+    expect(settingsGet).toHaveBeenCalled()
+    expect(body()).toBeNull()
+    expect(screen.queryByTestId('forensics-tab-stub')).toBeNull()
+    expect(heading().getAttribute('aria-expanded')).toBe('false')
+    expect(screen.getByRole('button', { name: 'Expand chain of custody' })).toBeTruthy()
+    expect(settingsUpdate).not.toHaveBeenCalled()
+  })
+
+  it('starts open on an installation that stored it open', async () => {
+    stored = { custodySectionOpen: true }
+    renderPanel()
+
+    expect(await screen.findByTestId('custody-section-body')).toBeTruthy()
+    expect(screen.getByTestId('forensics-tab-stub')).toBeTruthy()
+    expect(heading().getAttribute('aria-expanded')).toBe('true')
+    expect(screen.getByRole('button', { name: 'Collapse chain of custody' })).toBeTruthy()
+    expect(settingsUpdate).not.toHaveBeenCalled()
+  })
+
+  it('opens and closes from its heading, and writes each choice to settings', async () => {
+    renderPanel()
+    await settingsSettled()
+
+    fireEvent.click(heading())
+    expect(body()).not.toBeNull()
+    expect(screen.getByTestId('forensics-tab-stub')).toBeTruthy()
+    expect(heading().getAttribute('aria-expanded')).toBe('true')
+    await waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(1))
+    expect(settingsUpdate).toHaveBeenLastCalledWith({ custodySectionOpen: true })
+
+    fireEvent.click(heading())
+    expect(body()).toBeNull()
+    expect(heading().getAttribute('aria-expanded')).toBe('false')
+    await waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(2))
+    expect(settingsUpdate).toHaveBeenLastCalledWith({ custodySectionOpen: false })
+  })
+
+  it('opens and closes from the chevron, and writes each choice to settings', async () => {
+    renderPanel()
+    await settingsSettled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Expand chain of custody' }))
+    expect(body()).not.toBeNull()
+    await waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(1))
+    expect(settingsUpdate).toHaveBeenLastCalledWith({ custodySectionOpen: true })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse chain of custody' }))
+    expect(body()).toBeNull()
+    await waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(2))
+    expect(settingsUpdate).toHaveBeenLastCalledWith({ custodySectionOpen: false })
+  })
+
+  it('reads the stored choice back the next time the panel mounts', async () => {
+    renderPanel()
+    await settingsSettled()
+    fireEvent.click(heading())
+    await waitFor(() => expect(stored.custodySectionOpen).toBe(true))
+    cleanup()
+
+    renderPanel()
+    expect(await screen.findByTestId('custody-section-body')).toBeTruthy()
+    fireEvent.click(heading())
+    await waitFor(() => expect(stored.custodySectionOpen).toBe(false))
+    cleanup()
+
+    renderPanel()
+    await settingsSettled()
+    expect(body()).toBeNull()
+  })
+
+  it('stays as it was left when another Capture is selected', async () => {
+    const { rerender } = renderPanel()
+    await settingsSettled()
+    fireEvent.click(heading())
+    expect(body()).not.toBeNull()
+
+    rerender(panel({ capture: { ...capture, id: 'cap2' } }))
+    expect(body()).not.toBeNull()
+    expect(heading().getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('opens at once, and stays open, when the settings write fails', async () => {
+    settingsUpdate.mockRejectedValueOnce(new Error('disk full'))
+    renderPanel()
+    await settingsSettled()
+
+    fireEvent.click(heading())
+    expect(body()).not.toBeNull()
+    await waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(1))
+    await nextTurn()
+    expect(body()).not.toBeNull()
+    expect(stored.custodySectionOpen).toBe(false)
+  })
+
+  it('opens when the settings could not be read', async () => {
+    settingsGet.mockRejectedValue(new Error('unreadable'))
+    renderPanel()
+    await settingsSettled()
+    expect(client.getQueryState(queryKeys.settings)?.status).toBe('error')
+    expect(body()).toBeNull()
+
+    fireEvent.click(heading())
+    expect(body()).not.toBeNull()
+    await waitFor(() =>
+      expect(settingsUpdate).toHaveBeenLastCalledWith({ custodySectionOpen: true })
+    )
+  })
+
+  it('re-verifies from its heading while it is closed, and stays closed', async () => {
+    let finish: (result: { status: string }) => void = () => {}
+    const verify = vi.fn(() => new Promise<{ status: string }>((resolve) => (finish = resolve)))
+    window.birdbrain.captures.verify = verify as unknown as typeof window.birdbrain.captures.verify
+    renderPanel()
+    await settingsSettled()
+    const invalidate = vi.spyOn(client, 'invalidateQueries')
+    const reverify = screen.getByTestId('forensics-reverify-btn')
+    expect(reverify.textContent).toBe('Re-verify')
+    expect(body()).toBeNull()
+
+    fireEvent.click(reverify)
+
+    await waitFor(() => expect(reverify.textContent).toBe('Verifying…'))
+    expect(verify.mock.calls).toEqual([['cap1']])
+    expect(reverify.hasAttribute('disabled')).toBe(true)
+    expect(body()).toBeNull()
+
+    finish({ status: 'verified' })
+    await waitFor(() => expect(reverify.textContent).toBe('Re-verify'))
+    // The header chip reads the Capture, which this refetch brings up to date.
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.captures('case1') })
+    expect(reverify.hasAttribute('disabled')).toBe(false)
+    expect(body()).toBeNull()
+    expect(settingsUpdate).not.toHaveBeenCalled()
+  })
+})
+
+describe('CaptureDetailsPanel Recapture at the VPN warning', () => {
+  it('shows no Recapture error when the Operator stops at the warning', async () => {
+    useVpnWarningStore.setState({ open: false, request: null, settle: null })
+    const enqueue = vi.fn(async () => ({
+      batchId: 'batch',
+      accepted: 1,
+      jobIds: ['job'],
+      rejected: []
+    }))
+    window.birdbrain.recapture.enqueue = enqueue
+    window.birdbrain.egress.checkVpnWarning = vi.fn(async () => ({
+      caseId: 'case1',
+      warn: true,
+      canMute: true
+    }))
+    renderPanel()
+    const trigger = await screen.findByTestId('capture-details-actions-btn')
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByTestId('capture-details-recapture-btn'))
+    await waitFor(() => expect(useVpnWarningStore.getState().open).toBe(true))
+    act(() => settleVpnWarning('dismiss'))
+
+    // The item is enabled again once the stopped Recapture has settled.
+    fireEvent.click(trigger)
+    await waitFor(() =>
+      expect(isDisabledItem(screen.getByTestId('capture-details-recapture-btn'))).toBe(false)
+    )
+    expect(enqueue).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('capture-details-recapture-error')).toBeNull()
+  })
+})
+
+describe('CaptureDetailsPanel Recapture with Persona', () => {
+  const harbor = {
+    id: 'p-harbor',
+    label: 'Harbor Desk',
+    notes: '',
+    createdAt: '',
+    lastImportAt: null,
+    lastImportCount: null
+  }
+  const stamped: Capture = {
+    ...capture,
+    method: 'background',
+    personaId: 'p-harbor',
+    personaLabel: 'Harbor Desk'
+  }
+  const accepted: EnqueueResult = { batchId: 'batch', accepted: 1, jobIds: ['job'], rejected: [] }
+
+  function stubPersonas(list: (typeof harbor)[]) {
+    const { birdbrain } = window
+    birdbrain.persona.list = vi.fn(async () => list)
+    birdbrain.persona.describe = vi.fn(async () => ({ count: 14, earliestExpiry: null }))
+    birdbrain.captures.list = vi.fn(async () => [capture])
+    birdbrain.egress.checkVpnWarning = quietVpnWarning().checkVpnWarning
+  }
+
+  async function openMenu() {
+    fireEvent.click(await screen.findByTestId('capture-details-actions-btn'))
+    await screen.findByRole('menu')
+  }
+
+  it('offers no second Recapture while no Persona exists', async () => {
+    stubPersonas([])
+    renderPanel()
+    await waitFor(() => expect(window.birdbrain.persona.list).toHaveBeenCalled())
+    await nextTurn()
+    await openMenu()
+
+    expect(screen.getByTestId('capture-details-recapture-btn')).toBeTruthy()
+    expect(screen.queryByTestId('capture-details-recapture-persona-btn')).toBeNull()
+  })
+
+  it('keeps the one-click Recapture free of a Persona, even on a Capture that carries one', async () => {
+    stubPersonas([harbor])
+    const enqueue = vi
+      .fn<(payload: RecaptureEnqueuePayload) => Promise<EnqueueResult>>()
+      .mockResolvedValue(accepted)
+    window.birdbrain.recapture.enqueue = enqueue
+    renderPanel({ capture: stamped })
+    await openMenu()
+    await screen.findByTestId('capture-details-recapture-persona-btn')
+    fireEvent.click(screen.getByTestId('capture-details-recapture-btn'))
+
+    await waitFor(() => expect(enqueue).toHaveBeenCalledOnce())
+    expect(enqueue.mock.calls[0]).toEqual([
+      { urls: [capture.url], caseId: 'case1', supersedesCaptureId: 'cap1' }
+    ])
+    expect(enqueue.mock.calls[0][0]).not.toHaveProperty('personaId')
+  })
+
+  it('recaptures this Capture with the Persona chosen in its dialog', async () => {
+    stubPersonas([harbor])
+    const enqueueCaptures = vi.fn(async () => accepted)
+    window.birdbrain.recapture.enqueueCaptures = enqueueCaptures
+    renderPanel()
+    await openMenu()
+    const item = await screen.findByTestId('capture-details-recapture-persona-btn')
+    expect(item.textContent).toBe('Recapture with Persona…')
+    fireEvent.click(item)
+
+    const dialog = await screen.findByTestId('recapture-persona-dialog')
+    fireEvent.click(await within(dialog).findByRole('radio', { name: /^Harbor Desk/ }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Recapture as Harbor Desk' }))
+
+    await waitFor(() => expect(enqueueCaptures).toHaveBeenCalledOnce())
+    expect(enqueueCaptures.mock.calls[0]).toEqual([
+      { caseId: 'case1', captureIds: ['cap1'], personaId: 'p-harbor' }
+    ])
+  })
+})
+
+describe('CaptureDetailsPanel Persona row', () => {
+  it('names the Persona of a background Capture, in full on hover', async () => {
+    const label = 'Harbor Desk, the night-shift account for the ferry line operator'
+    renderPanel({ capture: { ...capture, method: 'background', personaLabel: label } })
+
+    const row = await screen.findByTestId('capture-details-persona')
+    expect(row.textContent).toBe(`${label}· persona session used`)
+    const name = within(row).getByText(label)
+    expect(name.getAttribute('title')).toBe(label)
+    expect(name.className).toContain('truncate')
+  })
+
+  // The row #1499 shipped, markup and all, so the launched wording leaves it as it was.
+  it('renders the background row as before the launched wording', async () => {
+    renderPanel({ capture: { ...capture, method: 'background', personaLabel: 'Harbor Desk' } })
+
+    expect((await screen.findByTestId('capture-details-persona')).outerHTML).toBe(
+      '<span data-testid="capture-details-persona" class="flex flex-wrap gap-x-1">' +
+        '<span class="max-w-full truncate text-text-primary" title="Harbor Desk">Harbor Desk</span>' +
+        '<span class="text-text-muted">· persona session used</span></span>'
+    )
+  })
+
+  it('shows no row for a background Capture made with no Persona', async () => {
+    renderPanel({ capture: { ...capture, method: 'background' } })
+    await screen.findByTestId('capture-details-actions-btn')
+    expect(screen.queryByTestId('capture-details-persona')).toBeNull()
+  })
+
+  // Frame D of #1833's drawing: the label, then the method's wording in muted text.
+  it('names the Persona of a launched Capture, in full on hover', async () => {
+    const label = 'Harbor Desk, the night-shift account for the ferry line operator'
+    renderPanel({ capture: { ...capture, method: 'launched', personaLabel: label } })
+
+    const row = await screen.findByTestId('capture-details-persona')
+    expect(row.textContent).toBe(`${label}· captured in the Persona's launched browser`)
+    const name = within(row).getByText(label)
+    expect(name.getAttribute('title')).toBe(label)
+    expect(name.className).toContain('truncate')
+    expect(within(row).getByText("· captured in the Persona's launched browser").className).toBe(
+      'text-text-muted'
+    )
+  })
+
+  it('shows no row for a launched Capture made with no Persona', async () => {
+    renderPanel({ capture: { ...capture, method: 'launched' } })
+    await screen.findByTestId('capture-details-actions-btn')
+    expect(screen.queryByTestId('capture-details-persona')).toBeNull()
+  })
+
+  // Ruling 47's wording for a Capture a running Capture Session took (#600).
+  it('names the Persona of a launched-passive Capture as taken without a click', async () => {
+    const label = 'Harbor Desk'
+    renderPanel({ capture: { ...capture, method: 'launched-passive', personaLabel: label } })
+
+    const row = await screen.findByTestId('capture-details-persona')
+    expect(row.textContent).toBe(
+      `${label}· taken without a click in the Persona's launched browser`
+    )
+    expect(
+      within(row).getByText("· taken without a click in the Persona's launched browser").className
+    ).toBe('text-text-muted')
+  })
+
+  it('shows no row for a launched-passive Capture made with no Persona', async () => {
+    renderPanel({ capture: { ...capture, method: 'launched-passive' } })
+    await screen.findByTestId('capture-details-actions-btn')
+    expect(screen.queryByTestId('capture-details-persona')).toBeNull()
+  })
+
+  // A duplicate copies its source's Persona fields, but no Persona session rendered it.
+  it('shows no row for any other method, even one that carries a Persona', async () => {
+    for (const method of ['duplicate', 'extension', 'companion'] as const) {
+      renderPanel({ capture: { ...capture, method, personaLabel: 'Harbor Desk' } })
+      await screen.findByTestId('capture-details-actions-btn')
+      expect(screen.queryByTestId('capture-details-persona')).toBeNull()
+      cleanup()
+    }
+  })
+
+  // The method column is unconstrained text that the repository casts, so a row can name a key
+  // every object inherits.
+  it('shows no row for a method named after an inherited object key', async () => {
+    const method = 'constructor' as string as Capture['method']
+    renderPanel({ capture: { ...capture, method, personaLabel: 'Harbor Desk' } })
+    await screen.findByTestId('capture-details-actions-btn')
+    expect(screen.queryByTestId('capture-details-persona')).toBeNull()
   })
 })
 
@@ -227,6 +681,29 @@ describe('CaptureDetailsPanel provenance line', () => {
 
     expect(await screen.findByText(/Duplicate/)).toBeTruthy()
   })
+
+  // #600: a Capture taken without a click names that on its Captured row, with or without a
+  // Persona, so it never reads as the unlabelled, operator-witnessed `extension` baseline.
+  it('says a launched-passive Capture was taken without a click', async () => {
+    for (const personaLabel of [undefined, 'Harbor Desk']) {
+      renderPanel({ capture: { ...capture, method: 'launched-passive', personaLabel } })
+      expect(
+        (await screen.findByText(/MHTML Archive/)).textContent?.endsWith(
+          ' · MHTML Archive · Taken without a click'
+        )
+      ).toBe(true)
+      cleanup()
+    }
+  })
+
+  it('never calls a launched-passive Capture witnessed', async () => {
+    renderPanel({
+      capture: { ...capture, method: 'launched-passive', personaLabel: 'Harbor Desk' }
+    })
+    await screen.findByTestId('capture-details-persona')
+    expect(document.body.textContent).toMatch(/without a click/)
+    expect(document.body.textContent).not.toMatch(/witness/i)
+  })
 })
 
 describe('CaptureDetailsPanel relative times', () => {
@@ -245,5 +722,401 @@ describe('CaptureDetailsPanel relative times', () => {
       vi.advanceTimersByTime(60_000)
     })
     expect(screen.getByText(/1 minute ago/)).toBeTruthy()
+  })
+})
+
+// #1520: the hover behind the relative time names the capture time in UTC, as the viewer does.
+describe('CaptureDetailsPanel capture time', () => {
+  pinNonUtcTimeZone()
+
+  it('names the full capture time in UTC behind the relative one', async () => {
+    renderPanel({ capture: { ...capture, timestamp: '2026-08-01T21:04:05.000Z' } })
+
+    expect((await screen.findByText(/MHTML Archive/)).getAttribute('title')).toBe(
+      'Aug 1, 2026 21:04:05 UTC'
+    )
+  })
+})
+
+describe('CaptureDetailsPanel How it was taken (#1816)', () => {
+  it('sits above Chain of custody', async () => {
+    renderPanel()
+    const section = await screen.findByTestId('capture-method-stub')
+    const custody = screen.getByTestId('custody-section-toggle')
+    expect(section.compareDocumentPosition(custody) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('opens Chain of custody from its link to the verification result, and keeps it open', async () => {
+    renderPanel()
+    await settingsSettled()
+    expect(screen.queryByTestId('custody-section-body')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('capture-method-stub'))
+    expect(screen.getByTestId('custody-section-body')).toBeTruthy()
+    await waitFor(() =>
+      expect(settingsUpdate).toHaveBeenLastCalledWith({ custodySectionOpen: true })
+    )
+
+    fireEvent.click(screen.getByTestId('capture-method-stub'))
+    expect(screen.getByTestId('custody-section-body')).toBeTruthy()
+  })
+
+  it('names the method of a launched Capture in the Captured row', async () => {
+    renderPanel({ capture: { ...capture, method: 'launched' } })
+    expect((await screen.findByText(/MHTML Archive/)).textContent).toMatch(
+      / · MHTML Archive · Launched browser$/
+    )
+  })
+})
+
+// #2540: a pin's Note names the Capture it is on, as the note written in this panel does.
+describe('CaptureDetailsPanel and the Notes of pins', () => {
+  const written = (id: string, updatedAt: string, pinned = false): Note => ({
+    id,
+    caseId: 'case1',
+    captureId: 'cap1',
+    title: pinned ? '' : 'Example',
+    body: id,
+    createdAt: updatedAt,
+    updatedAt,
+    ...(pinned
+      ? {
+          pin: {
+            number: 1,
+            captureId: 'cap1',
+            captureTitle: 'Example',
+            authorName: null,
+            authorHue: 'accent',
+            captureDeleted: false,
+            readOnly: false
+          }
+        }
+      : {})
+  })
+
+  function stubNotes(notes: Note[]) {
+    editorArgs.mockClear()
+    fakeBridge({
+      notes: { list: vi.fn(async () => notes) },
+      tags: { list: vi.fn(async () => []), getForCapture: vi.fn(async () => []) },
+      captures: { listFavorites: vi.fn(async () => []), toggleFavorite },
+      settings: { get: settingsGet, update: settingsUpdate }
+    })
+    renderPanel()
+  }
+
+  it("edits the Capture's own note, though a pin's Note on it is newer, and counts no pin", async () => {
+    stubNotes([
+      written('pin-note', '2026-08-03T00:00:00.000Z', true),
+      written('own-note', '2026-08-02T00:00:00.000Z')
+    ])
+    await waitFor(() => expect(editorArgs.mock.lastCall?.[0].noteId).toBe('own-note'))
+    expect(screen.queryByText('2 notes')).toBeNull()
+  })
+
+  it("starts a new note where the Capture has only a pin's Note", async () => {
+    stubNotes([written('pin-note', '2026-08-03T00:00:00.000Z', true)])
+    await settingsSettled()
+    await waitFor(() => expect(client.getQueryData(queryKeys.notes('case1'))).toHaveLength(1))
+    await nextTurn()
+    expect(editorArgs.mock.lastCall?.[0].noteId).toBeUndefined()
+  })
+})
+
+// #2530: a Capture with nothing drawn on it says so, and offers the editor.
+describe('CaptureDetailsPanel with no annotations', () => {
+  function stubAnnotations(
+    shapes: number,
+    screenshot: string | null = 'AAAA',
+    deleted: number[] = shapes === 0 ? [] : [2]
+  ) {
+    fakeBridge({
+      notes: { list: vi.fn(async () => []) },
+      tags: { list: vi.fn(async () => []), getForCapture: vi.fn(async () => []) },
+      captures: {
+        listFavorites: vi.fn(async () => []),
+        toggleFavorite,
+        getContent: vi.fn(async () => screenshot)
+      },
+      settings: { get: settingsGet, update: settingsUpdate },
+      annotations: {
+        get: vi.fn(async () => ({
+          annotations:
+            shapes === 0
+              ? null
+              : {
+                  captureId: 'cap1',
+                  schemaVersion: 1,
+                  shapes: [
+                    {
+                      kind: 'rect',
+                      id: 'r1',
+                      x: 1,
+                      y: 1,
+                      w: 9,
+                      h: 9,
+                      stroke: '#000',
+                      strokeWidth: 2
+                    }
+                  ],
+                  imageWidth: 100,
+                  imageHeight: 100,
+                  updatedAt: 'now',
+                  updatedBy: null
+                },
+          pins:
+            shapes === 0
+              ? []
+              : [
+                  {
+                    id: 'p1',
+                    captureId: 'cap1',
+                    number: 1,
+                    body: 'The login form',
+                    createdAt: '2026-08-01T12:00:00.000Z',
+                    updatedAt: '2026-08-01T12:00:00.000Z'
+                  }
+                ],
+          deletedPins: deleted
+        }))
+      }
+    })
+  }
+
+  afterEach(() => {
+    useAppStore.setState({ annotating: false, selectedCaptureId: null })
+  })
+
+  it('shows the empty state, whose Annotate opens the editor on the Screenshot view', async () => {
+    stubAnnotations(0)
+    useAppStore.getState().setSelectedCaptureId('cap1')
+    useAppStore.getState().setActiveViewerTab('page')
+    renderPanel()
+
+    const empty = await screen.findByTestId('capture-details-annotations-empty')
+    expect(empty.textContent).toContain('No annotations yet')
+    expect(empty.textContent).toContain('The stored screenshot never changes.')
+
+    fireEvent.click(within(empty).getByRole('button', { name: 'Annotate' }))
+    expect(useAppStore.getState().activeViewerTab).toBe('screenshot')
+    expect(useAppStore.getState().annotating).toBe(true)
+  })
+
+  it('offers no Annotate on a Capture with no screenshot to draw on', async () => {
+    stubAnnotations(0, null)
+    renderPanel()
+    await settingsSettled()
+    await waitFor(() => expect(window.birdbrain.captures.getContent).toHaveBeenCalled())
+    await waitFor(() => expect(window.birdbrain.annotations.get).toHaveBeenCalled())
+    await nextTurn()
+    expect(screen.queryByTestId('capture-details-annotations-empty')).toBeNull()
+  })
+
+  it('says nothing about annotations on a Capture that has some', async () => {
+    stubAnnotations(1)
+    renderPanel()
+    await settingsSettled()
+    await waitFor(() => expect(window.birdbrain.annotations.get).toHaveBeenCalled())
+    await nextTurn()
+    expect(screen.queryByTestId('capture-details-annotations-empty')).toBeNull()
+  })
+
+  // #2541: the Pins tab takes the place of the legend that floated over the screenshot.
+  it('lists the pins of a Capture that has annotations in the Pins tab', async () => {
+    stubAnnotations(1)
+    renderPanel()
+    const section = await screen.findByTestId('capture-details-annotations')
+    expect(within(section).getByRole('tab', { name: /Pins/ })).toBeDefined()
+    expect(within(section).getByTestId('pins-tab-row').textContent).toContain('The login form')
+    expect(within(section).getByTestId('pins-tab-deleted').textContent).toBe(
+      'Pin 2 deleted. Numbers are never reused.'
+    )
+  })
+
+  it('keeps the Pins tab for a Capture whose only annotation was a pin since deleted', async () => {
+    stubAnnotations(0, 'AAAA', [1])
+    renderPanel()
+    const section = await screen.findByTestId('capture-details-annotations')
+    expect(within(section).getByTestId('pins-tab-empty').textContent).toContain('No pins yet')
+    expect(within(section).getByTestId('pins-tab-deleted').textContent).toBe(
+      'Pin 1 deleted. Numbers are never reused.'
+    )
+    expect(screen.queryByTestId('capture-details-annotations-empty')).toBeNull()
+  })
+
+  it('starts the Pins tab filter empty on another Capture', async () => {
+    stubAnnotations(1)
+    const { rerender } = renderPanel()
+    const filter = await screen.findByTestId('pins-filter')
+    fireEvent.change(filter, { target: { value: 'zebra' } })
+    expect(screen.getByTestId('pins-tab-no-match')).toBeDefined()
+    rerender(panel({ capture: { ...capture, id: 'cap2' } }))
+    await waitFor(() =>
+      expect((screen.getByTestId('pins-filter') as HTMLInputElement).value).toBe('')
+    )
+    expect(screen.queryByTestId('pins-tab-no-match')).toBeNull()
+  })
+
+  // #2541 asks for the tab's own empty state. The rail's empty state stays above it: the design
+  // gives the two their own places, and no picture shows a Capture with neither.
+  it("shows the Pins tab with its empty state beside the rail's on a Capture with no annotations", async () => {
+    stubAnnotations(0)
+    renderPanel()
+    const empty = await screen.findByTestId('capture-details-annotations-empty')
+    expect(empty.textContent).toContain('No annotations yet')
+    const section = screen.getByTestId('capture-details-annotations')
+    expect(within(section).getByRole('tab', { name: /Pins/ })).toBeDefined()
+    expect(within(section).getByTestId('pins-tab-empty').textContent).toBe(
+      'No pins yetDrop a pin (P) to add a note.'
+    )
+  })
+
+  it('shows no Pins tab on a Capture with no screenshot', async () => {
+    stubAnnotations(1, null)
+    renderPanel()
+    await settingsSettled()
+    await waitFor(() => expect(window.birdbrain.captures.getContent).toHaveBeenCalled())
+    await waitFor(() => expect(window.birdbrain.annotations.get).toHaveBeenCalled())
+    await nextTurn()
+    expect(screen.queryByTestId('capture-details-annotations')).toBeNull()
+  })
+})
+
+// #2547: a Shared Case has a Layers tab beside Pins, with a switch for each member.
+describe('CaptureDetailsPanel Layers tab', () => {
+  const rosterEntry = (installationId: string, code: string, name: string, index: number) => ({
+    caseId: 'case1',
+    installationId,
+    publicKeyPem: 'pem',
+    memberCode: code,
+    operatorName: name,
+    nodeId: `node-${code}`,
+    role: index === 0 ? 'owner' : 'member',
+    addedAtIndex: index,
+    revokedAtIndex: null,
+    fingerprint: null
+  })
+
+  function stubShared(sharedAt: string | null) {
+    fakeBridge({
+      notes: { list: vi.fn(async () => []) },
+      tags: { list: vi.fn(async () => []), getForCapture: vi.fn(async () => []) },
+      captures: {
+        listFavorites: vi.fn(async () => []),
+        toggleFavorite,
+        getContent: vi.fn(async () => 'AAAA')
+      },
+      settings: { get: settingsGet, update: settingsUpdate },
+      cases: {
+        get: vi.fn(async () => ({
+          id: 'case1',
+          name: 'Ferry Line',
+          sharedAt,
+          isDemo: false,
+          archived: false,
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-01T00:00:00.000Z'
+        }))
+      },
+      sharing: {
+        getMembers: vi.fn(async () => ({
+          caseId: 'case1',
+          installationId: 'inst-rv',
+          isOwner: true,
+          members: [
+            rosterEntry('inst-rv', 'RV', 'R. Vance', 0),
+            rosterEntry('inst-jl', 'JL', 'J. Lind', 1)
+          ],
+          invites: [],
+          pendingJoins: []
+        }))
+      },
+      manifest: {
+        snapshot: vi.fn(async () => ({
+          caseId: 'case1',
+          entries: [],
+          chain: { valid: true },
+          signers: [],
+          head: null,
+          citationRule: { prefixed: true, localMemberCode: 'RV' }
+        }))
+      },
+      annotations: {
+        get: vi.fn(async () => ({
+          annotations: null,
+          pins: [],
+          deletedPins: [],
+          others: [
+            {
+              authorInstallationId: 'inst-jl',
+              authorName: 'J. Lind',
+              authorHue: 1,
+              leftAt: null,
+              hasLayer: true,
+              verified: true,
+              layer: {
+                captureId: 'cap1',
+                schemaVersion: 1,
+                shapes: [
+                  {
+                    kind: 'rect',
+                    id: 'j1',
+                    x: 1,
+                    y: 1,
+                    w: 9,
+                    h: 9,
+                    stroke: '#000',
+                    strokeWidth: 2
+                  }
+                ],
+                imageWidth: 100,
+                imageHeight: 100,
+                updatedAt: 'now',
+                updatedBy: null
+              },
+              pins: [],
+              deletedPins: []
+            }
+          ]
+        }))
+      }
+    })
+  }
+
+  afterEach(() => {
+    localStorage.clear()
+    resetLayersStore()
+  })
+
+  it("switches a member's annotations off for this Case, and remembers it", async () => {
+    stubShared('2026-12-10T00:00:00.000Z')
+    renderPanel()
+    const section = await screen.findByTestId('capture-details-annotations')
+    fireEvent.click(await within(section).findByRole('tab', { name: /Layers/ }))
+    const rows = await within(section).findAllByTestId('layers-row')
+    expect(rows.map((r) => r.getAttribute('data-member'))).toEqual(['own', 'inst-jl'])
+    expect(within(rows[0]).getByTestId('layers-row-line').textContent).toBe('No annotations here')
+    expect(within(rows[1]).getByTestId('layers-row-line').textContent).toBe('1 annotation · 0 pins')
+    fireEvent.click(within(rows[1]).getByRole('switch'))
+    await waitFor(() =>
+      expect(within(section).getAllByTestId('layers-row-line')[1].textContent).toBe(
+        '1 annotation · 0 pins · hidden'
+      )
+    )
+    expect(within(section).getByRole('switch').getAttribute('aria-checked')).toBe('false')
+    expect(JSON.parse(localStorage.getItem(HIDDEN_MEMBERS_KEY)!)).toEqual({ case1: ['inst-jl'] })
+  })
+
+  it('has no Layers tab in a Case that is not shared', async () => {
+    stubShared(null)
+    renderPanel()
+    const section = await screen.findByTestId('capture-details-annotations')
+    await waitFor(() => expect(window.birdbrain.cases.get).toHaveBeenCalled())
+    await nextTurn()
+    expect(
+      within(section)
+        .getAllByRole('tab')
+        .map((t) => t.textContent)
+    ).toEqual(['Pins0'])
   })
 })

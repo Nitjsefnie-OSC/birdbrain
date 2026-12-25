@@ -1,5 +1,9 @@
 import type { Capture, InventoryRow } from '@shared/types'
-import { formatBytes } from '@renderer/components/data/dataTableModel'
+import {
+  exhibitLabel,
+  formatBytes,
+  UNNUMBERED_NO_OPERATOR
+} from '@renderer/components/data/dataTableModel'
 import { kindSingular } from '@renderer/components/data/dataTreeModel'
 
 interface PropertiesTabProps {
@@ -7,9 +11,13 @@ interface PropertiesTabProps {
   rows: InventoryRow[]
   // The Capture row for a Capture Exhibit, for the Collector fields.
   capture?: Capture
+  // Why a pooled file no adapter recognized was not read as a tool report (#2443).
+  toolReport?: string
   // The inline route for the menu's Copy SHA-256 and Copy relative path
-  // (#1151): a copy button beside each.
+  // (#1151): a copy button beside each. The SHA-256 goes through
+  // onCopyDigest, so an empty or malformed digest is not announced as copied.
   onCopy?: (value: string, label: string) => void
+  onCopyDigest?: (value: string, label: string) => void
 }
 
 interface Prop {
@@ -18,18 +26,27 @@ interface Prop {
   mono?: boolean
   // What a copy of this value is announced as; absent means not copyable.
   copyAs?: string
+  digest?: boolean
 }
 
 // Q10: kind, origin, Exhibit Number, recorded size (labelled as recorded at
 // ingest, never a fresh stat), the real relative path, and Collector from the
 // four version fields. No Remote address — the app records none. A Derived
 // File adds its parent and derivation.
-export function propertiesFor(row: InventoryRow, rows: InventoryRow[], capture?: Capture): Prop[] {
+export function propertiesFor(
+  row: InventoryRow,
+  rows: InventoryRow[],
+  capture?: Capture,
+  toolReport?: string
+): Prop[] {
   const props: Prop[] = []
   if (row.entity === 'exhibit') {
     props.push({ label: 'Kind', value: kindSingular(row.kind) })
     props.push({ label: 'Origin', value: row.origin })
-    props.push({ label: 'Exhibit Number', value: `Exhibit ${row.citation}` })
+    props.push({
+      label: 'Exhibit Number',
+      value: row.unnumberedReason ? UNNUMBERED_NO_OPERATOR : exhibitLabel(row)
+    })
     props.push({
       label: 'Anchoring',
       value:
@@ -54,6 +71,7 @@ export function propertiesFor(row: InventoryRow, rows: InventoryRow[], capture?:
     props.push({ label: 'Created', value: row.createdAt })
   } else {
     props.push({ label: 'Kind', value: `${kindSingular(row.kind)} (not anchored)` })
+    if (toolReport) props.push({ label: 'Tool report', value: toolReport })
     props.push({ label: 'Origin', value: row.origin })
     if (row.sourceUrl) props.push({ label: 'Stated source', value: row.sourceUrl })
     props.push({ label: 'Arrived', value: row.arrivedAt })
@@ -62,7 +80,8 @@ export function propertiesFor(row: InventoryRow, rows: InventoryRow[], capture?:
     label: 'SHA-256',
     value: row.contentHash,
     mono: true,
-    copyAs: row.entity === 'staged-file' ? 'SHA-256 (not anchored)' : 'SHA-256'
+    copyAs: row.entity === 'staged-file' ? 'SHA-256 (not anchored)' : 'SHA-256',
+    digest: true
   })
   props.push({ label: 'Size (recorded at ingest)', value: formatBytes(row.sizeBytes) })
   props.push({
@@ -85,36 +104,46 @@ export function propertiesFor(row: InventoryRow, rows: InventoryRow[], capture?:
   return props
 }
 
-export function PropertiesTab({ row, rows, capture, onCopy }: PropertiesTabProps) {
+export function PropertiesTab({
+  row,
+  rows,
+  capture,
+  toolReport,
+  onCopy,
+  onCopyDigest
+}: PropertiesTabProps) {
   return (
     <dl
       className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-2 p-4 text-xs"
       data-testid="properties-tab"
     >
-      {propertiesFor(row, rows, capture).map((prop) => (
-        <div key={prop.label} className="contents">
-          <dt className="text-text-faint">{prop.label}</dt>
-          <dd
-            className={
-              prop.mono
-                ? 'break-all font-mono text-text-secondary'
-                : 'break-words text-text-secondary'
-            }
-          >
-            {prop.value}
-            {prop.copyAs && onCopy && (
-              <button
-                type="button"
-                className="ml-2 rounded px-1.5 py-0.5 text-[10px] text-accent hover:bg-accent-subtle"
-                onClick={() => onCopy(prop.value, prop.copyAs!)}
-                data-testid={`copy-${prop.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
-              >
-                Copy
-              </button>
-            )}
-          </dd>
-        </div>
-      ))}
+      {propertiesFor(row, rows, capture, toolReport).map((prop) => {
+        const copy = prop.digest ? onCopyDigest : onCopy
+        return (
+          <div key={prop.label} className="contents">
+            <dt className="text-text-faint">{prop.label}</dt>
+            <dd
+              className={
+                prop.mono
+                  ? 'break-all font-mono text-text-secondary'
+                  : 'break-words text-text-secondary'
+              }
+            >
+              {prop.value}
+              {prop.copyAs && copy && (
+                <button
+                  type="button"
+                  className="ml-2 rounded px-1.5 py-0.5 text-[10px] text-accent hover:bg-accent-subtle"
+                  onClick={() => copy(prop.value, prop.copyAs!)}
+                  data-testid={`copy-${prop.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+                >
+                  Copy
+                </button>
+              )}
+            </dd>
+          </div>
+        )
+      })}
     </dl>
   )
 }

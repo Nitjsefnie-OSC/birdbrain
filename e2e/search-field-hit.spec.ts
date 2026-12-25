@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures/electronApp'
 
-// Case search over mail headers (docs/plans/2026-10-09-case-retrieval-first-slice.md,
+// Case search over mail headers (https://github.com/thebristolsound/birdbrain/blob/3732deda582651e2e6f6a7b4ddeb757d9ce83d86/docs/plans/2026-10-09-case-retrieval-first-slice.md,
 // D6 and D7): a header address found from the top bar opens the Capture's Text tab with
 // the address marked, and the exact check finds it in the stored text. The page, person
 // and addresses are invented.
@@ -20,7 +20,7 @@ test.describe('Case search field hits', () => {
     test.setTimeout(60000)
 
     await page.evaluate(() => {
-      window.location.hash = '/cases/new'
+      window.location.hash = '/cases/new?blank=true'
     })
     await page.waitForSelector('[data-testid="case-name-input"]', { timeout: 10000 })
     await page.fill('[data-testid="case-name-input"]', 'Header Search E2E')

@@ -10,7 +10,7 @@ repository root.
 
 ## Prerequisites
 
-Node 20 (`.mise.toml` pins it; `node --version` should print `v20.x`) and `Xvfb`. On Arch:
+Node 24 (`.mise.toml` pins it; `node --version` should print `v24.x`) and `Xvfb`. On Arch:
 
 ```bash
 sudo pacman -S --needed xorg-server-xvfb
@@ -58,11 +58,11 @@ already in place, so the app opens straight to the dashboard. `quit` deletes tha
 | `launch fresh` | Start as a first install: no `settings.json`, so the app seeds the demo case and opens the onboarding tour (`click-text skip tour` closes it). |
 | `size [w h]` | Resize the window (default 1440 900). The default window is 900x571. |
 | `ss [name]` | Screenshot to `/tmp/birdbrain-shots/<name>.png`. Includes `<webview>` content. |
-| `new-case [name]` | Create a case through the New Case form and remember its id. |
+| `new-case [name]` | Choose Blank Case on the New Case start step, fill the form, and remember the new case's id. |
 | `capture [slug]` | Post a manual capture with a small valid MHTML to the capture server (`127.0.0.1:19845`) for the case from `new-case`, the same route the extension uses. Prints the server's JSON. |
 | `case-view <tab>` | Go to `/cases/<id>/<tab>`: `overview`, `captures`, and so on. |
 | `goto <route>` | Set the hash route, for example `goto /cases/new`. |
-| `click <css>` / `click-text <text>` / `click-role <role> <name>` | Playwright clicks, 10 second timeout. |
+| `click <css>` / `click-text <text>` / `click-role <role> <name>` | Playwright clicks, 10 second timeout. `click-text` and `click-role` match any element whose text or name contains the argument and click the first, so `click-role button Export` can hit a case named "Export demo"; scope with `click <css>` when a name is not unique. |
 | `fill <css> <text>` / `type <text>` / `press <key>` | Keyboard input. |
 | `wait <css>` / `text [css]` / `testids` | Wait for an element, print `innerText`, list every `data-testid` on screen. |
 | `eval <js>` | Evaluate in the renderer and print JSON. |
@@ -89,6 +89,39 @@ The e2e fixture (`e2e/fixtures/electronApp.ts`) passes no ozone flag, so on a Wa
 the `env` prefix is what keeps its windows on `Xvfb`; CI needs no prefix. Most main-process
 changes are covered faster by a unit test than by the driver. The full verify block is
 `pnpm preflight`; see `docs/agents/testing.md`.
+
+## Capture proof
+
+A change to what a Capture writes is proved against a build of `origin/main`, with
+`.claude/skills/run-birdbrain/capture-proof.mjs`. Build `origin/main` in a second worktree and
+this branch here, then:
+
+```bash
+P=.claude/skills/run-birdbrain/capture-proof.mjs
+xvfb-run -a node $P take main --repo <origin/main worktree> --keep-profile
+xvfb-run -a node $P take branch
+node $P compare main branch        # exits 1 when the descriptions differ, and names the field
+xvfb-run -a node $P verify main    # this build verifies what the other build wrote
+```
+
+`take` makes one `background` and one `launched` Capture of a page it serves on loopback, so it
+needs `xdotool` and a Chromium the app can launch; it fails, and compares nothing, where the
+app offers no browser or either Capture fails. A label names a folder of its own under the
+output folder, and `take` deletes that label's folder before it writes, so every command
+refuses a label that is not a plain name, such as `../..`. `compare` and `verify` refuse a run
+that does not hold one Capture of each method, and `compare` refuses a run with a file that is
+missing or does not hash to the value its entry signs, and an MHTML it cannot read part by
+part. It refuses a transaction record that does not start with a WARC record, and one that
+holds a record with no blank line after its WARC headers, with a line among them that is no
+WARC header, or with no type; it makes no other check of a record, such as its declared length.
+`compare` describes each Capture by its schema version, address, HTTP status, inventory,
+scroll-to-load record, Bound TLS Details, MHTML parts, record structure, PDF page count,
+screenshot and text, and a difference outside that description does not show. It leaves out
+ids, times, the hashes of files that embed a time, and the entry's other signed fields, among
+them the response headers, the final address, the TLS Cert Chain, the user agent, the Egress
+and the browser's product, version and family. `verify` changes one record byte to show the
+verification read the record.
+Output goes to `.preflight/capture-proof/`; `--port` moves the capture server off 29411.
 
 ## Gotchas
 

@@ -15,7 +15,11 @@ const FRICTION_PER_AGENT = 3
 const FRICTION_SOURCES = ['dispatcher', 'implementer', 'reviewer', 'pr-review']
 const FRICTION_KINDS = ['friction', 're-derived', 'confusing']
 const FRICTION_HEADER = '| # | from | kind | anchor | cost | fix |'
-const BOT_TRIGGER = /^@(coderabbitai|codex) (review|full review|security review)$/
+const BOT_TRIGGER = /^@codex (review|security review)$/
+// The first lines cleanup.sh reads as a claim, and the line by which a claim names its run.
+// DISPATCH_CLAIM_TEXT and claim_mark in .github/scripts/dispatch/lib.sh are the same texts.
+const CLAIM = /^(Cycle claim: PR #\d+|Dispatch slot claimed for this issue; a cycle is starting\.)$/
+const claimMark = (runId) => `<!-- dispatch run: ${runId} -->`
 // The leading note an agent adds when posting as the maintainer (global agent instructions).
 // The second form is the current one; the first predates it and still passes.
 const DISCLOSURE = [
@@ -26,8 +30,7 @@ const DISCLOSURE = [
 // check by name.
 const FORBIDDEN = [
   [/^\s*co-authored-by:/im, 'a Co-authored-by trailer'],
-  [/Generated (with|by) \[Claude Code\]/, 'the platform attribution footer'],
-  [/Summary by CodeRabbit|coderabbitai/i, 'CodeRabbit text']
+  [/Generated (with|by) \[Claude Code\]/, 'the platform attribution footer']
 ]
 
 // `cap` counts top-layer lines only; a <details> block is not on the top layer. `machineFirst`
@@ -35,7 +38,7 @@ const FORBIDDEN = [
 // exempt from the plain-language check. `details` is 'required', 'optional' or 'none'.
 const KINDS = [
   // A review-bot trigger is the command alone: the bot reads it back, so it is
-  // exempt from the plain-language check and from the CodeRabbit-text rule.
+  // exempt from the plain-language check.
   { name: 'bot trigger', first: BOT_TRIGGER, cap: 1, machineFirst: true, details: 'none' },
   { name: 'cycle claim', first: /^Cycle claim: PR #\d+$/, cap: 3, machineFirst: true, details: 'optional' },
   { name: 'cycle release', first: /^Cycle release: PR #\d+$/, cap: 2, machineFirst: true, details: 'none' },
@@ -62,7 +65,9 @@ const KINDS = [
   },
   {
     name: 'review reply',
-    first: /^(Applied\.|Not applied: \S.*)$/,
+    // `Applied in the description.` answers a finding against the PR description, which a body
+    // edit fixes with no commit to name (ADR-0060).
+    first: /^(Applied\.|Applied in the description\.|Not applied: \S.*)$/,
     cap: 1,
     details: 'optional',
     check(lines, top, blocks, findings) {
@@ -107,6 +112,18 @@ const KINDS = [
     check: frictionFindings
   }
 ]
+
+// A headless cycle's claim names its run, so the cleanup after that cycle undoes no other run's
+// claim. An interactive session's claim names none, and no cleanup touches it.
+function claimFindings(lines, top, findings) {
+  if (process.env.BIRDBRAIN_DISPATCH !== '1') return
+  const runId = process.env.DISPATCH_RUN_ID
+  if (!runId) {
+    findings.push('DISPATCH_RUN_ID is not set, so this claim cannot name its run; stop and report it')
+  } else if (!lines.some((l, i) => top[i] && l.trim() === claimMark(runId))) {
+    findings.push(`a claim names its run; add this line of its own, outside any <details> block: ${claimMark(runId)}`)
+  }
+}
 
 // One numbered plain sentence per note on top, and one table row per note in the block.
 function frictionFindings(lines, top, blocks, findings) {
@@ -190,7 +207,6 @@ export function lintComment(raw) {
   const first = all[0].trim()
   const kind = KINDS.find((k) => k.first.test(first))
   for (const [re, what] of FORBIDDEN) {
-    if (kind && kind.name === 'bot trigger' && what === 'CodeRabbit text') continue
     if (re.test(text)) findings.push(`comment contains ${what}; delete it`)
   }
 
@@ -218,6 +234,7 @@ export function lintComment(raw) {
     findings.push(`a ${kind.name} carries its detail in a <details> block below the top layer`)
   }
   if (kind && kind.check) kind.check(all, top, blocks, findings)
+  if (CLAIM.test(first)) claimFindings(all, top, findings)
 
   const exempt = (i) => i === 0 && Boolean(kind && kind.machineFirst)
   const plain = plainLanguageFindings(all, top, exempt)

@@ -2,11 +2,14 @@ import { describe, it, expect } from 'vitest'
 import {
   classifySelection,
   isActionableSelection,
+  isQuoteTextOf,
   normalizeSelection,
+  selectionQuoteText,
   selectionToTagName,
   SELECTION_KINDS,
   SELECTION_MAX_LENGTH,
-  SELECTION_MIN_LENGTH
+  SELECTION_MIN_LENGTH,
+  SELECTION_QUOTE_MAX_LENGTH
 } from '@shared/selectionKind'
 
 /**
@@ -60,6 +63,46 @@ const KNOWN_ANSWERS: Array<{
   {
     input: 'https://meridian-trust-secure.com:8443/inbox',
     value: 'meridian-trust-secure.com:8443',
+    kind: 'domain',
+    note: 'Path stripped — watches for this host anywhere in a page.'
+  },
+  // A fully qualified name's trailing dot is not in the page text a Selector
+  // is tested against, so keeping it would match almost nothing (#879).
+  {
+    input: 'https://example.com./x',
+    value: 'example.com',
+    kind: 'domain',
+    note: 'Path stripped — watches for this host anywhere in a page.'
+  },
+  {
+    input: 'https://example.com.:8443/x',
+    value: 'example.com:8443',
+    kind: 'domain',
+    note: 'Path stripped — watches for this host anywhere in a page.'
+  },
+  // With the dot gone these would leave a bare port or colon, and ':' is a
+  // substring of nearly every capture's text.
+  {
+    input: 'https://.:/x',
+    value: '',
+    kind: 'domain',
+    note: 'Path stripped — watches for this host anywhere in a page.'
+  },
+  {
+    input: 'https://..:/x',
+    value: '',
+    kind: 'domain',
+    note: 'Path stripped — watches for this host anywhere in a page.'
+  },
+  {
+    input: 'https://.:8443/x',
+    value: '',
+    kind: 'domain',
+    note: 'Path stripped — watches for this host anywhere in a page.'
+  },
+  {
+    input: 'https://:8443/x',
+    value: '',
     kind: 'domain',
     note: 'Path stripped — watches for this host anywhere in a page.'
   },
@@ -159,6 +202,31 @@ describe('isActionableSelection', () => {
     expect(isActionableSelection('     ')).toBe(false)
     expect(SELECTION_MIN_LENGTH).toBe(3)
   })
+
+  // Each passes the length bounds but derives an empty value, and an empty
+  // Selector is a substring of every capture's text (#877, #879).
+  it.each([
+    '...',
+    'https://operator@',
+    'https:///path',
+    'https://?utm=1',
+    'https://#frag',
+    'https://@/x',
+    'https://.:/x',
+    'https://..:/x',
+    'https://:8443/x'
+  ])('rejects %s, whose derived value is empty', (input) => {
+    expect(classifySelection(input).value).toBe('')
+    expect(isActionableSelection(input)).toBe(false)
+  })
+
+  it('still offers a URL whose authority is non-empty', () => {
+    expect(isActionableSelection('https://example.com/x')).toBe(true)
+    expect(classifySelection('https://example.com/x')).toMatchObject({
+      value: 'example.com',
+      kind: 'domain'
+    })
+  })
 })
 
 describe('selectionToTagName', () => {
@@ -185,5 +253,72 @@ describe('selectionToTagName', () => {
     for (const input of ['', '---', '。。。']) {
       expect(selectionToTagName(input)).not.toBe('')
     }
+  })
+})
+
+// A Quote keeps the passage's line breaks (#1003).
+describe('selectionQuoteText', () => {
+  const ADDRESS = '  Acme Holdings Ltd\n12 Harbour Road\n\nBristol BS1 4AA \n'
+
+  it('trims the raw selection and keeps its line structure', () => {
+    expect(selectionQuoteText(ADDRESS)).toBe(
+      'Acme Holdings Ltd\n12 Harbour Road\n\nBristol BS1 4AA'
+    )
+  })
+
+  it('keeps indentation inside the passage untouched', () => {
+    expect(selectionQuoteText('if (x) {\n  run()\n}')).toBe('if (x) {\n  run()\n}')
+  })
+
+  it('accepts a passage exactly at the cap', () => {
+    const atCap = `a${'\n'.repeat(SELECTION_QUOTE_MAX_LENGTH - 2)}b`
+    expect(selectionQuoteText(atCap)).toBe(atCap)
+  })
+
+  it('falls back to the collapsed passage over the cap, never a truncated one', () => {
+    const overCap = `a${'\n'.repeat(SELECTION_QUOTE_MAX_LENGTH - 1)}b`
+    expect(selectionQuoteText(overCap)).toBe('a b')
+  })
+
+  it('caps at 1000 characters, above the actionable maximum of the collapsed form', () => {
+    expect(SELECTION_QUOTE_MAX_LENGTH).toBe(1000)
+    expect(SELECTION_QUOTE_MAX_LENGTH).toBeGreaterThan(SELECTION_MAX_LENGTH)
+  })
+
+  it('reads an empty selection as empty', () => {
+    expect(selectionQuoteText('')).toBe('')
+    expect(selectionQuoteText('  \n ')).toBe('')
+  })
+})
+
+describe('isQuoteTextOf', () => {
+  it('accepts the quote text of the passage the bar was raised for', () => {
+    const raw = 'Acme Holdings Ltd\n12 Harbour Road'
+    expect(isQuoteTextOf(selectionQuoteText(raw), normalizeSelection(raw))).toBe(true)
+  })
+
+  it('rejects text that is a different passage once collapsed', () => {
+    expect(
+      isQuoteTextOf('Acme Holdings Ltd\nSomewhere else', 'Acme Holdings Ltd 12 Harbour Road')
+    ).toBe(false)
+  })
+
+  it('accepts quote text exactly at the cap', () => {
+    const atCap = `a${'\n'.repeat(SELECTION_QUOTE_MAX_LENGTH - 2)}b`
+    expect(atCap).toHaveLength(SELECTION_QUOTE_MAX_LENGTH)
+    expect(isQuoteTextOf(atCap, 'a b')).toBe(true)
+  })
+
+  it('rejects quote text over the cap even when it collapses to the passage', () => {
+    const overCap = `a${'\n'.repeat(SELECTION_QUOTE_MAX_LENGTH - 1)}b`
+    expect(isQuoteTextOf(overCap, 'a b')).toBe(false)
+  })
+
+  it('rejects untrimmed quote text, which the content script never sends', () => {
+    expect(isQuoteTextOf(' a\nb', 'a b')).toBe(false)
+  })
+
+  it('rejects an empty pair rather than reading two blanks as a match', () => {
+    expect(isQuoteTextOf('', '')).toBe(false)
   })
 })

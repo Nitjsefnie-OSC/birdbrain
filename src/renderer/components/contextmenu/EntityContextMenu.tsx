@@ -49,6 +49,7 @@ function ActionItem({ action, defer }: { action: MenuAction; defer: Defer }) {
     <ContextMenuItem
       danger={action.danger}
       disabled={action.disabled}
+      title={action.hint}
       data-testid={`context-menu-item-${action.id}`}
       onSelect={() => (action.takesFocus ? defer(action.run) : action.run())}
     >
@@ -200,12 +201,14 @@ export function EntityContextMenu({
                 checked={!hidden.includes(keyFor(entry.id))}
                 onCheckedChange={() => toggle(entry.id)}
                 onSelect={(event) => event.preventDefault()}
-                className={hidden.includes(keyFor(entry.id)) ? 'opacity-45' : undefined}
               >
-                <span className="flex h-3.5 w-3.5 items-center justify-center rounded-sm border border-border-strong">
+                <span className="flex h-3.5 w-3.5 items-center justify-center rounded-sm border border-control">
                   {!hidden.includes(keyFor(entry.id)) && <Check className="h-3 w-3 text-accent" />}
                 </span>
-                {entry.label}
+                {/* A hidden action dims its label only, so the empty box keeps its 3:1 edge. */}
+                <span className={hidden.includes(keyFor(entry.id)) ? 'opacity-45' : undefined}>
+                  {entry.label}
+                </span>
               </ContextMenuCheckboxItem>
             ) : (
               <Entry entry={entry} defer={defer} onDrill={setDrilled} />

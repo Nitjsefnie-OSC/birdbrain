@@ -34,6 +34,7 @@ import {
 } from '../../packages/evidence-package-layout/index'
 import { renderShellPathHelpers } from '../../packages/evidence-package-layout/shell'
 import {
+  KEY_COMPARISON,
   MEMBER_CHAINS_STEP,
   VERIFY_RECIPES,
   sentenceStart,
@@ -61,6 +62,49 @@ function openStep(number: VerifyStepNumber | string, title = ''): string {
 const [CHAIN_PREFIX, CHAIN_SUFFIX] = memberChainPath('\u0000').split('\u0000')
 
 const jqStrings = (values: Iterable<string>): string => JSON.stringify([...values])
+
+// Whether one raw chain line, read with jq -R, spells every token outside its
+// strings as true, false, null or a number in the JSON grammar, and holds one
+// value. It walks code points rather than parsing, so jq's own reader, which
+// accepts 01, +1, .5, NaN and Infinity, plays no part. Strings collapse to a
+// lone quote mark first, so text such as "01" or "NaN" inside one is never read.
+// A raw control character in a string stays behind as a NUL, which no token
+// spells: JSON.parse rejects it there, and jq 1.6 accepts U+001F.
+const JQ_STRICT_LINE = String.raw`def digit: . >= 48 and . <= 57;
+def json_space: . == 32 or . == 9 or . == 10 or . == 13;
+def separator: json_space or . == 34 or . == 44 or . == 58 or . == 91 or . == 93
+  or . == 123 or . == 125;
+def number_state($c):
+  if . == "start" and $c == 45 then "sign"
+  elif (. == "start" or . == "sign") and $c == 48 then "zero"
+  elif (. == "start" or . == "sign" or . == "int") and ($c | digit) then "int"
+  elif (. == "zero" or . == "int") and $c == 46 then "point"
+  elif (. == "point" or . == "fraction") and ($c | digit) then "fraction"
+  elif (. == "zero" or . == "int" or . == "fraction") and ($c == 101 or $c == 69) then "e"
+  elif . == "e" and ($c == 43 or $c == 45) then "exponent sign"
+  elif (. == "e" or . == "exponent sign" or . == "exponent") and ($c | digit) then "exponent"
+  else "bad" end;
+def json_literal: implode as $t | $t == "true" or $t == "false" or $t == "null"
+  or (reduce .[] as $c ("start"; number_state($c))
+    | . == "zero" or . == "int" or . == "fraction" or . == "exponent");
+[foreach explode[] as $c ({quoted: false, escaped: false, bare: null};
+    if .quoted then .bare = (if $c < 32 then 0 else null end)
+      | if .escaped then .escaped = false
+        elif $c == 92 then .escaped = true
+        elif $c == 34 then .quoted = false
+        else . end
+    else .bare = $c | .quoted = ($c == 34) end;
+    .bare | numbers)] as $bare
+| ($bare | map(if separator then 32 else . end) | implode | split(" ")
+    | all(.[] | select(length > 0); explode | json_literal))
+  and (reduce $bare[] as $c ({depth: 0, literal: false, values: 0};
+      ($c | separator | not) as $literal
+      | if .depth == 0 and ($c == 34 or $c == 91 or $c == 123
+          or ($literal and (.literal | not))) then .values += 1 else . end
+      | if $c == 91 or $c == 123 then .depth += 1
+        elif $c == 93 or $c == 125 then .depth -= 1 else . end
+      | .literal = $literal)
+    | .values == 1)`
 
 // The jq programs step 4a runs. Each is the sh-quotable form of one rule in
 // src/shared/verify/sharedCase.ts, named after the function it mirrors; none
@@ -245,7 +289,7 @@ def keep($own; $all): select(. as $id | any($own[]; . == $id) or (any($all[]; . 
 | ($l[] | select(.type == "deletion") | .captureId | keep($la; $la + $ra)),
   ($r[] | select(.type == "deletion") | .captureId | keep($ra; $la + $ra))`
 
-// describeRoster, as the verifier enclosed beside this script words it.
+// describeRoster, as the Birdbrain verifier words it.
 const JQ_DESCRIBE_ROSTER = String.raw`"\(.members | length) member(s): "
   + ([.members[] | "\(.memberCode)=\(.installationId)"
       + (if .revokedAt == null then "" else " (revoked)" end)] | join(", "))`
@@ -394,7 +438,8 @@ check_chain() {
   cc_at=0
   while IFS= read -r cc_line || [ -n "$cc_line" ]; do
     blank_line "$cc_line" && continue
-    if bom_led "$cc_line" || ! printf '%s' "$cc_line" | jq empty >/dev/null 2>&1; then
+    if bom_led "$cc_line" || ! printf '%s' "$cc_line" | jq empty >/dev/null 2>&1 ||
+      loose_json "$cc_line"; then
       fail "$cc_name: entry $cc_at: Invalid JSON"
       return 1
     fi
@@ -833,14 +878,16 @@ export const VERIFY_SCRIPT = `#!/bin/sh
 # for it - the enclosed public key, or, for an entry before an import entry,
 # the key the first import entry after it carries - and recomputes to its own
 # entryHash, and for every capture this package's
-# signed chain still calls active and in scope, its page, screenshot and RFC
-# 3161 token are enclosed and match that signed entry. In a Shared Case package
+# signed chain still calls active and in scope, its page and RFC 3161 token are
+# enclosed and match that signed entry, and so are its screenshot, Transaction
+# Record and PDF wherever that entry carries their hashes. In a Shared Case package
 # it also means that every other member's chain the package carries verifies,
 # to its last line and by that same rule, under the key the member-add for that
 # member in its Case Owner's chain carries; that every merge entry names an
 # entry of the chain it names with that entry's entryHash; and that each
 # member's exhibits that are active and in scope match the chain their author
-# signed. A line that begins with a byte-order mark, or that holds a NUL byte,
+# signed. A line that begins with a byte-order mark, that holds a NUL byte, or
+# that holds a value spelled outside the JSON grammar or more than one value,
 # fails as Invalid JSON, as it does in the Birdbrain verifier, in ${ROOT.manifest}
 # and in every member chain. Every read of a member chain after its check takes
 # the lines that check verified, every whole-file read of ${ROOT.manifest} after
@@ -851,13 +898,15 @@ export const VERIFY_SCRIPT = `#!/bin/sh
 # is a FAILURE, not a silence; a deleted or out-of-selection capture's token is
 # expected absent, exactly like its page and screenshot. What exit 0 does NOT
 # mean: it does not recompute a package-wide hash the way the binary verifier
-# does, so a file with no signed entry of its own (${ROOT.report}) is checked only
-# against the unsigned index in ${stepRef(1)}, and evidence.json, which that index
-# does not list, is not hashed by any step. Nor does it mean the
+# does, so no check here binds a document with no signed entry of its own
+# (${ROOT.report}, ${ROOT.certification} and any ${ROOT.notes}) beyond the unsigned
+# index, and evidence.json, which that index does not list, is not hashed by
+# any step. Nor does it mean the
 # enclosed TSA root is the authority's real root — ${stepRef('6a')} prints that root's
 # fingerprint so you can check it against a source outside this package. Until
 # you have, the trusted-time result is conditional on a file whoever built this
-# package supplied.
+# package supplied. The signatures show which key signed each signed entry, not
+# who held the key.
 
 set -u
 
@@ -1014,6 +1063,25 @@ nul_line() {
   jq -Rrn "$nul_filter" "$1"
 }
 
+# Whether line $1 holds a value spelled outside the JSON grammar, or more than
+# one value. jq reads 01 as 1, NaN as null and {}{} as two values, and jq 1.6
+# reads a raw U+001F inside a string, so a per-line read accepts the line and
+# recomputes the entryHash from its own reading, but the JSON.parse the
+# Birdbrain verifier reads each line with rejects it. The check reads the line
+# as text, not through jq's number reader.
+strict_filter='${JQ_STRICT_LINE}'
+loose_json() {
+  [ "$(printf '%s' "$1" | jq -Rr "$strict_filter")" != true ]
+}
+
+# loose_json over the whole of file $1, which jq reads as one string.
+# ${stepRef(5)} holds ${ROOT.exportEntry} in a variable with its newlines deleted,
+# which joins tru and e into true, and a shell variable drops NUL bytes, so
+# this reads the file itself.
+loose_json_file() {
+  [ "$(jq -Rrs "$strict_filter" "$1")" != true ]
+}
+
 # A whole-file read that jq did not finish: the entries after the point it
 # stopped were never read, so this is never a pass.
 unread() {
@@ -1041,7 +1109,7 @@ recompute_entry_hash() {
   printf '%s' "$1" | ${VERIFY_RECIPES.canonicalEntryBody} | sha256_stdin
 }
 
-printf '${ROOT.verifyScript} - Birdbrain evidence package, by-hand verification (see ${ROOT.verifyRunbook})\\n'
+printf '${ROOT.verifyScript} - checks this Birdbrain Evidence Package with standard tools (${ROOT.verifyRunbook} explains each step)\\n'
 
 exec 3>&1 4>&2
 stdout_saved=1
@@ -1154,7 +1222,7 @@ else
     if [ -z "$(field "$line" '.signature // empty')" ]; then
       unsigned_count=$((unsigned_count + 1))
       if [ "$seen_signed" -eq 1 ]; then
-        fail "entry $idx is unsigned but follows a signed entry: rewriting a signed entry as an unsigned one needs no private key, so this is tampering"
+        fail "entry $idx is unsigned but follows a signed entry: rewriting a signed entry as an unsigned one needs no private key, so the package fails"
       fi
       continue
     fi
@@ -1167,9 +1235,10 @@ else
     fi
   done <"$MANIFEST_FILE"
   [ -n "$run_key" ] && key_run_note "$run_key" "$run_from" $((position - 1)) "$run_signed"
+  note "${KEY_COMPARISON}"
   note "$signed_count signed entr(ies) verified"
   if [ "$unsigned_count" -gt 0 ]; then
-    note "$unsigned_count pre-signing entr(ies) carry no signature - covered by ${stepRef(3, 4, 6)}"
+    note "$unsigned_count entr(ies) carry no signature, so ${stepRef(2)} does not cover them"
   fi
 fi
 
@@ -1192,8 +1261,12 @@ manifest_nul=$(nul_line "$MANIFEST_FILE")
   fail "entry at position $manifest_nul: Invalid JSON, it holds a NUL byte"
 while IFS= read -r line || [ -n "$line" ]; do
   [ -n "$line" ] || continue
-  bom_led "$line" &&
+  # A line of JSON whitespace holds no value to misspell; its index fails below.
+  if bom_led "$line"; then
     fail "entry at position $expect: Invalid JSON, it begins with a byte-order mark"
+  elif [ -n "$(printf '%s' "$line" | tr -d ' \\t\\r')" ] && loose_json "$line"; then
+    fail "entry at position $expect: Invalid JSON, it holds a value spelled outside the JSON grammar, or more than one value"
+  fi
   idx=$(field "$line" '.index')
   [ "$idx" = "$expect" ] ||
     fail "entry at position $expect declares index $idx, so the chain is not contiguous"
@@ -1226,7 +1299,15 @@ if [ -f "$EXPORT_ENTRY_FILE" ]; then
   verify_line_signature "$export_entry" "$SIGNING_KEY_FILE" || entry_ok=0
   [ "$(recompute_entry_hash "$export_entry")" = "$(field "$export_entry" '.entryHash')" ] || entry_ok=0
   [ "$(field "$export_entry" '.prevHash')" = "$head_hash" ] || entry_ok=0
-  if [ "$entry_ok" -eq 0 ]; then
+  # The checks above read the record through jq, which accepts what the
+  # Birdbrain verifier's JSON.parse rejects, as loose_json describes. They
+  # also ignore jq's exit status, and loose_json_file checks spelling, not
+  # structure, so a stray }, ] or , after the record reaches the jq parse.
+  if loose_json_file "$EXPORT_ENTRY_FILE"; then
+    fail "$EXPORT_ENTRY_FILE is not valid JSON: it holds a value spelled outside the JSON grammar, or more than one value, so its declared scope cannot be trusted"
+  elif ! jq empty "$EXPORT_ENTRY_FILE" 2>/dev/null; then
+    fail "$EXPORT_ENTRY_FILE is not valid JSON: jq cannot parse it, so its declared scope cannot be trusted"
+  elif [ "$entry_ok" -eq 0 ]; then
     fail "$EXPORT_ENTRY_FILE does not verify against the enclosed key and the chain head, so its declared scope cannot be trusted"
   elif [ "$(field "$export_entry" '.scope // empty')" = 'selection' ]; then
     selection=$(field "$export_entry" '.captureIds[]')
@@ -1239,10 +1320,10 @@ if [ -f "$EXPORT_ENTRY_FILE" ]; then
   fi
 else
   # #853: absent is not automatically old, and it must not be silent either.
-  # evidence.json names the era this package was sealed in, and every package
-  # at or above version ${EXPORT_ENTRY_REQUIRED_SCHEMA_VERSION} was sealed with an export entry - so at that
-  # version an absent file is a removed one, which is what the binary verifier
-  # enclosed beside this script also concludes. The index is unsigned (${ROOT.verifyRunbook}
+  # evidence.json names the era this package was sealed in, and Birdbrain seals
+  # every package at or above version ${EXPORT_ENTRY_REQUIRED_SCHEMA_VERSION} with an export entry - so when the
+  # index states such a version, an absent file means a removed file or a
+  # changed index, and the Birdbrain verifier fails it too. The index is unsigned (${ROOT.verifyRunbook}
   # trust model), so a version edited downward still reaches the lenient branch;
   # reporting whose claim the era is, is what this step can do, not settling it.
   # jq compares the number, not its text: 2.0 and 2e0 are version 2 to the
@@ -1251,8 +1332,8 @@ else
   # An unreadable era is a FAIL, not a note. The binary verifier rejects an
   # index whose schemaVersion is absent, a string, fractional or non-positive
   # before it ever reaches this question, so noting it here would let the two
-  # verifiers in one zip disagree: this script would print PASS over a package
-  # the binary FAILs. Leniency needs a stated era to rest on; with none, the
+  # verifiers disagree: this script would print PASS over a package the binary
+  # FAILs. Leniency needs a stated era to rest on; with none, the
   # export-entry requirement cannot be settled either way.
   era=''
   [ -f "$EVIDENCE_INDEX_FILE" ] && era=$(jq -r '.schemaVersion
@@ -1261,13 +1342,13 @@ else
     "$EVIDENCE_INDEX_FILE" 2>/dev/null)
   case "$era" in
   'sealed '*)
-    fail "$EXPORT_ENTRY_FILE is missing: $EVIDENCE_INDEX_FILE states schema version \${era#sealed }, and every package at or above version ${EXPORT_ENTRY_REQUIRED_SCHEMA_VERSION} was sealed with a signed export entry, so the file was removed rather than never written"
+    fail "$EXPORT_ENTRY_FILE is missing: $EVIDENCE_INDEX_FILE states schema version \${era#sealed }, and Birdbrain seals every package at or above version ${EXPORT_ENTRY_REQUIRED_SCHEMA_VERSION} with a signed export entry, so either the file was removed or the index was changed"
     ;;
   'pre '*)
     note "no $EXPORT_ENTRY_FILE and $EVIDENCE_INDEX_FILE states schema version \${era#pre }. Packages at version \${era#pre } were written both before export entries and after, so this script cannot tell which this package is: an old one, or one whose entry was removed. Its scope is not signed"
     ;;
   *)
-    fail "$EXPORT_ENTRY_FILE is missing and $EVIDENCE_INDEX_FILE states no readable schema version - absent, not a number, or not a positive whole number - so the era that would excuse the absence cannot be read, and the Birdbrain verifier enclosed beside this script rejects such an index outright"
+    fail "$EXPORT_ENTRY_FILE is missing and $EVIDENCE_INDEX_FILE states no readable schema version - absent, not a number, or not a positive whole number - so the era that would excuse the absence cannot be read, and the Birdbrain verifier rejects such an index outright"
     ;;
   esac
 fi
@@ -1279,7 +1360,29 @@ deleted=$(jq -r 'select(.type == "deletion") | .captureId' "$manifest_entries")
   --slurpfile r "$tmp/remote.jsonl" '${JQ_DELETED}')
 jq -c 'select(.type == "capture")' "$case_entries" >"$tmp/captures.jsonl"
 
+# The screenshot's rule for the Transaction Record and the PDF, as the Birdbrain
+# verifier applies it: capture $1's entry $2 anchors a file by the sha256 in its
+# field $3, at the path helper $4 gives that digest. Returns 0 when the file is
+# there and hashes to it, 1 after a FAIL, and 2 when the entry carries no such
+# hash, which that verifier reports as a SKIP.
+bind_content_address() {
+  bca_hash=$(field "$2" ".$3 // empty")
+  [ -n "$bca_hash" ] || return 2
+  bca_file=$($4 "$bca_hash")
+  if [ ! -f "$bca_file" ]; then
+    fail "capture $1: $bca_file is missing but its signed entry carries a $3"
+    return 1
+  fi
+  if [ "$(sha256_of "$bca_file")" != "$bca_hash" ]; then
+    fail "capture $1: $bca_file does not match its own content address"
+    return 1
+  fi
+  return 0
+}
+
 bound=0
+records_bound=0
+pdfs_bound=0
 captures_total=0
 captures_outside=0
 while IFS= read -r line; do
@@ -1312,11 +1415,16 @@ while IFS= read -r line; do
       fail "capture $id: $shot_file does not match its own content address"
     fi
   fi
+  bind_content_address "$id" "$line" transactionRecordHash transaction_record_path &&
+    records_bound=$((records_bound + 1))
+  bind_content_address "$id" "$line" pdfHash pdf_path &&
+    pdfs_bound=$((pdfs_bound + 1))
 done <"$tmp/captures.jsonl"
 if [ "$captures_outside" -gt 0 ]; then
   note "$captures_outside of $captures_total capture(s) are outside the signed export selection and expected absent - the omission is declared in a signed entry, not inferred (re-run with -v to list them)"
 fi
 note "$bound capture(s) bound to the signed chain"
+note "$records_bound Transaction Record(s) and $pdfs_bound PDF(s) bound to the signed chain"
 
 # Exhibits of every other kind (ADR-0023). The signed entry carries the path the
 # Case store holds the bytes at; the package holds them at the part of that path
@@ -1550,7 +1658,7 @@ receipt_token_filter='${VERIFY_RECIPES.receiptTokenFilter}'
 jq -r '.chain as $c | .e | '"$receipt_token_filter"' | "\\(.index) \\(.captureContentHash) \\(.tsaToken) \\($c)"' \\
   "$tmp/receipt-chains.jsonl" >"$tmp/receipt-tokens.txt"
 jq -r '.chain as $c | .e
-  | select(.type == "timestamp" and .subject == "entry" and (.tsaToken | type) != "string")
+  | select(.type == "timestamp" and .subject == "entry" and (has("tsaToken") | not))
   | "\\(.index) \\(.captureContentHash) - \\($c)"' \\
   "$tmp/receipt-chains.jsonl" >>"$tmp/receipt-tokens.txt"
 
@@ -1572,6 +1680,18 @@ while IFS=' ' read -r stamp_idx imprint encoded chain; do
   printf '%s %s %s %s %s\\n' "$stamp_idx" "$merge_idx" "$imprint" "$encoded" "$chain" >>"$tmp/required-receipts.txt"
   receipt_tokens=$((receipt_tokens + 1))
 done <"$tmp/receipt-tokens.txt"
+
+# A timestamp entry whose tsaToken is present and not a string is malformed, and
+# the Birdbrain verifier rejects the chain that holds it (#1725). The token
+# walks above skip it, so it fails here, over the chains the receipt walk
+# reads, whatever the deletions or the selection.
+malformed_token_filter='${VERIFY_RECIPES.malformedTokenFilter}'
+jq -r '.chain as $c | .e | '"$malformed_token_filter"' | "\\(.index) \\($c)"' \\
+  "$tmp/receipt-chains.jsonl" >"$tmp/malformed-tokens.txt"
+while IFS=' ' read -r stamp_idx chain; do
+  [ -n "$stamp_idx" ] || continue
+  fail "timestamp entry $stamp_idx\${chain:+ of $chain}: its tsaToken is present but is not a string, so the entry is malformed"
+done <"$tmp/malformed-tokens.txt"
 
 # sha256 of every enclosed token file. A signed entry is matched to a file by
 # its bytes, because nothing signed the file's name.
@@ -1750,5 +1870,8 @@ else
   printf 'That is an integrity and internal-consistency result only. The signed chain carries no\\n'
   printf 'RFC 3161 token, so this package makes no trusted-time claim for you to check.\\n'
 fi
+printf 'The signatures show which key signed each signed entry, not who held the key.\\n'
+printf 'No check here binds ${ROOT.report}, ${ROOT.certification} or any ${ROOT.notes} beyond\\n'
+printf 'the unsigned index.\\n'
 exit 0
 `

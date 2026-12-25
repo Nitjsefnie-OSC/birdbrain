@@ -1,13 +1,13 @@
 ---
 name: pr-sweep
-description: Maintainer-present sweep of every open PR — pre-pass each, dispatch fixes, merge the approved ones including evidence-affecting, until main holds every mergeable PR.
+description: Maintainer-present sweep of every open PR — pre-pass each, dispatch fixes, merge the approved ones, until main holds every mergeable PR.
 disable-model-invocation: true
 ---
 
 # pr-sweep
 
 The maintainer is in the session and has asked for the whole open-PR queue to land. Their
-presence is the human review that ADR-0005 reserves evidence-affecting merges for, so
+presence is the human review that ADR-0048 reserves release-credential changes for, so
 `merge.sh` runs under `gh` and merges them. That authority is the maintainer's, which is why
 this skill is user-invoked: the dispatch routine and any unattended job keep the
 `dispatch` skill's rules.
@@ -32,20 +32,63 @@ Classify each PR into exactly one lane:
 - **fix**: red CI, `CONFLICTING`, or a request-changes verdict. A dependabot PR goes here
   when red; fixes push to its existing branch.
 
-Done with this step when every open PR sits in a lane.
+Then check for other writers: a cloud Claude session pushes under the maintainer's login and
+may not appear in `ListAgents`. Read each PR's commits with
+`gh api repos/thebristolsound/birdbrain/pulls/<n>/commits --paginate` and record its head sha.
+Mark the PR **held** when that read fails or returns no commits, when the newest commit is
+authored `Claude <noreply@anthropic.com>`, or when a commit not authored by `dependabot[bot]`
+has a commit date in the last two hours. Ask the maintainer whether another session is still
+working each held PR. A held PR keeps its lane but gets no fixer, conflict push or merge until
+they answer.
+
+Read `~/.local/state/birdbrain/pr-sweep-parked`, the list of PRs a sweep parked ("Parking",
+below), one number per line; no file means none. A listed PR that is still a draft is one you
+parked, so it counts as such after a session restart too. Drop the line of any other.
+
+Done with this step when every open PR sits in a lane and the list holds only parked drafts.
 
 ## 2. Run the lanes
 
 The machine has 4 cores and every agent runs tests: keep **three agents in flight**, and
-refill a slot the moment one returns. Order the review lane smallest diff first; hold a
-conflicted PR until the clean ones ahead of it have merged, so it is resolved once.
+refill a slot the moment one returns. Order the review lane smallest diff first; keep a
+conflicted PR back until the clean ones ahead of it have merged, so it is resolved once.
 
-- **review**: post `agent/pre-pass` `pending` on the head sha, then spawn
+Spawn every agent with `model: opus`; without it an agent runs on this thread's model. Every
+round gets a new agent, whose prompt names the earlier round by comment id and sha: resuming
+the last round's agent sends its whole transcript again.
+
+- **review**: post `agent/pre-pass` `pending` on the head
+  (`.claude/skills/pr-sweep/scripts/post-status.sh <n> pending 'Reviewer pre-pass running.'`),
+  then spawn
   `birdbrain-reviewer` with the review prompt in [prompts.md](prompts.md).
-- **fix**: spawn `birdbrain-implementer` with the fix prompt in [prompts.md](prompts.md). When
-  it returns, post its replies and body, then send the PR back to **review** as a delta round
-  against the previous reviewed sha.
+- **fix**: re-read the head as "Before every write" below states, park the PR as "Parking"
+  states, then spawn `birdbrain-implementer` with the fix prompt in [prompts.md](prompts.md). If
+  it returns having pushed nothing because the head moved, post nothing from it and hold the PR.
+  Otherwise post its replies and body, record its new head, and send the PR back to
+  **review** as a delta round against the previous reviewed sha.
 - **merge**: section 4.
+
+**Parking.** The review fleet reads every push to a non-draft PR that the maintainer or the
+machine account opened from this repository, and skips drafts, so a parked PR gets one fleet
+review per batch of fixes. Park only a PR the fleet reads, that is not held, and whose head you
+just re-read: add its number to `~/.local/state/birdbrain/pr-sweep-parked`, then run
+`gh pr ready <n> --undo`. Leave a PR that was already a draft as it is. Mark each PR you parked
+ready again (`gh pr ready <n>`, then drop its line) at the first of these:
+
+- **`agent-authored` or `agent-pr`**: after the delta review approves. CI runs on its drafts.
+- **Any other PR**: when the fixer has returned and its body is posted. CI skips its drafts, so
+  the delta review has no required checks to read until then.
+- **Any PR you hold after parking it**: at once, so the other writer's pushes are read again.
+
+The fleet reads the new head once the PR is ready. A `review/fleet` failure there sends the PR
+back to **fix**, whatever the delta review said.
+
+A PR the sweep parked is ready again, or named as a draft in the report, before the sweep ends.
+
+Before every write to a PR branch (parking it, spawning a fixer, pushing a conflict resolution,
+merging), re-read the remote head and compare it with the head you recorded at the survey,
+from an agent's return or from your own push. When dependabot alone moved it, record the new
+head and go on. A failed read, or any other change, holds the PR: ask the maintainer.
 
 Pass each agent the PR number, head sha, labels, and any other worktree holding the branch
 (`git worktree list`) so it stays out of it. Relay review feedback by pointer: the agent
@@ -54,14 +97,19 @@ re-reads the review surface itself.
 ## 3. Act on a verdict
 
 Run `.claude/skills/post-comment/scripts/check.sh` on the verdict file, post it with `agh`,
-then set the status (`success` or `failure`, description ≤140 chars naming what is wrong,
-`target_url` the comment).
+then set the status (`.claude/skills/pr-sweep/scripts/post-status.sh <n> success|failure
+'<what is wrong, ≤140 chars>' <comment url>`).
 
 - **Approve**: apply any `## Summary` corrections the reviewer gave before merging, because
   the Summary becomes the squash commit body on `main`. Then merge.
 - **Blockers only in the body, sha unchanged**: fix the body yourself (`gh pr edit
   --body-file`, after `post-pr-body` check), post a short follow-up comment saying so, and
   set `success` on the same sha. No new code round.
+- **No Summary and no Verification** (a dependabot or human body): write the body in the
+  `post-pr-body` layout yourself (the Merge risk notice, Summary, Proof, Screenshots, Blast
+  radius and Changes) and append the block
+  `.claude/skills/post-pr-body/scripts/verification-from-ci.sh <n>` prints from the
+  required checks at head. No local preflight: CI already ran that loop at this sha.
 - **Code blockers**: post `failure` and move the PR to **fix**.
 
 An agent that surfaces a product question does not block the merge. Put the question to the
@@ -69,9 +117,36 @@ maintainer in plain words and keep going.
 
 ## 4. Merge
 
-Before each merge: required checks green at head (`gh pr checks <n> --required`), `mergeable`
-settled to `MERGEABLE` (it reads `UNKNOWN` for a few seconds after any merge; poll), and a
-`success` pre-pass on head. Then `merge.sh <n>`.
+Before merging a PR the fleet reads, wait for `review/fleet` at its head, because merge-gate is
+red until then. Run this as a background command and refill agent slots while it runs:
+
+```shell
+timeout 5400 bash -c 'until s=$(gh api "repos/thebristolsound/birdbrain/commits/$1/status?per_page=100" --jq "[.statuses[]|select(.context==\"review/fleet\")][0].state") && [[ $s =~ ^(success|failure|error)$ ]]; do sleep 60; done; echo "$s"' -- <head sha>
+```
+
+`success` goes on; `failure` or `error` sends the PR back to **fix**. Exit 124 means the fleet
+never reported, so put the status description (the daily cap can hold a head) to the maintainer.
+
+Every PR also needs the second-family review (ADR-0067). `merge-gate` stays pending, never red,
+while Codex has not read the head or has a P0 or P1 thread open, so read its reason before you
+watch anything: `node .github/scripts/merge/gate.mjs thebristolsound/birdbrain <n>`. Clear a reason that names the
+review or a thread by "The second-family review" in `docs/agents/background-jobs.md`.
+
+Then start `timeout 5400 gh pr checks <n> --required --watch --interval 60` as a background command
+the same way. When it exits green, or 124 with merge-gate alone pending (`--wait` below has it judged again), confirm
+`mergeable` settled to `MERGEABLE` (it reads `UNKNOWN` for a few seconds after any merge; poll)
+and a `success` pre-pass on head.
+
+A PR that changes a release-credential file and was not opened under the maintainer's account
+also needs the sign-off merge-gate reads (ADR-0048; the evidence label needs none since
+ADR-0064): apply the label at the reviewed head with `BIRDBRAIN_MAINTAINER_LABEL_OK=1 gh pr edit <n> --add-label approved`. An
+approving review is refused on the maintainer's own PRs, and the prefix is the label hook's
+path for a session the maintainer invoked.
+
+Then `merge.sh <n> --admin --wait`. The sweep carries the maintainer's authority, so the
+bypass needs no further ask (the plain call is refused by the base branch policy; see the
+`merge-pr` skill), and `--wait` carries the merge-gate re-run that the label or a body edit
+left stale through to the merge in one call.
 
 After every merge, re-read `mergeable` on the rest. A PR that turned `CONFLICTING`:
 
@@ -103,16 +178,19 @@ The sweep is done when both hold:
 
 - `gh pr list --state open` is empty, or every PR left is named in the report with the
   blocker that keeps it off `main`.
-- `main`'s CI run at the final merge commit is green (`gh run watch`). Runs cancelled by a
-  newer push are not failures.
+- `main`'s CI run at the final merge commit is green (`gh run watch`), watched once, there;
+  the runs at intermediate merges are not waited on. Runs cancelled by a newer push are not
+  failures.
 
 Report: what merged, blockers caught and fixed before merge, bodies corrected, issues filed,
 and each open question for the maintainer restated in full.
 
 ## Gotchas
 
-- `gh pr checks <n> --required --watch --interval 60` in a background shell is the CI wait;
-  CI does not run at all on a conflicting PR.
+- CI does not run at all on a conflicting PR.
+- The top layer of a comment or body is plain language: the checks reject "pre-pass",
+  "linter", ADR numbers and inline code there. Write "review", "style check", and the
+  decision in words.
 - A session restart kills background agents. Check each PR's remote head, then resume each
   agent by id with `SendMessage` rather than respawning it.
 - `git branch -D` is blocked by a hook; delete temp branches with `-d` after their commits

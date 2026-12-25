@@ -1,9 +1,19 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { spawnSync } from 'child_process'
-import { readFileSync } from 'fs'
-import { resolve } from 'path'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join, resolve } from 'path'
 import { HAS_JQ } from './helpers/jq'
 import { type GhStub, makeGhStub } from './helpers/ghStub'
+
+import {
+  reviewIdentity,
+  newGeneration,
+  generationUrl
+  // @ts-expect-error - trusted workflow script has no declarations
+} from '../.github/scripts/review-fleet/generation.mjs'
+// @ts-expect-error - trusted workflow script has no declarations
+import { renderState } from '../.github/scripts/review-fleet/fleet.mjs'
 
 const ROOT = resolve(__dirname, '..')
 const SCRIPT = resolve(ROOT, '.claude', 'skills', 'merge-pr', 'scripts', 'merge.sh')
@@ -33,7 +43,12 @@ const run = (name: string, conclusion: string) => ({
 const routes = (
   rules: unknown,
   checkRuns: ReturnType<typeof run>[],
-  { author = 'someone-else', prePass = [] as { by: string; state: string }[] } = {}
+  {
+    author = 'someone-else',
+    prePass = [] as { by: string; state: string }[],
+    gate = [] as { by: string; state: string }[],
+    body = BODY
+  } = {}
 ) => ({
   user: { login: 'maintainer' },
   [`${API}/pulls/7`]: {
@@ -42,7 +57,7 @@ const routes = (
     draft: false,
     merged: false,
     title: 'feat(x): a thing',
-    body: BODY,
+    body,
     labels: [],
     head: { ref: 'feature', sha: SHA, repo: { full_name: 'o/r' } },
     base: { ref: 'main', repo: { full_name: 'o/r' } }
@@ -52,14 +67,24 @@ const routes = (
     total_count: checkRuns.length,
     check_runs: checkRuns
   },
-  [`${API}/commits/${SHA}/status?per_page=100`]: { statuses: [] },
+  // The combined status keeps the newest of each context and names no creator.
+  [`${API}/commits/${SHA}/status?per_page=100`]: {
+    statuses: gate.slice(0, 1).map(({ state }) => ({ context: 'merge-gate', state }))
+  },
   // Newest first, as the statuses list endpoint returns them.
-  [`${API}/commits/${SHA}/statuses?per_page=100`]: prePass.map(({ by, state }) => ({
-    context: 'agent/pre-pass',
-    state,
-    creator: { login: by }
-  })),
-  [`${API}/issues/829/labels`]: []
+  [`${API}/commits/${SHA}/statuses?per_page=100`]: [
+    ...gate.map(({ by, state }, i) => ({
+      id: 100 - i,
+      context: 'merge-gate',
+      state,
+      creator: { login: by }
+    })),
+    ...prePass.map(({ by, state }) => ({
+      context: 'agent/pre-pass',
+      state,
+      creator: { login: by }
+    }))
+  ]
 })
 
 let stub: GhStub | undefined
@@ -87,6 +112,87 @@ const dryRun = (r: ReturnType<typeof routes>) => invoke(r, ['--dry-run'])
 
 describe.skipIf(!HAS_JQ)('merge.sh gates on the required checks of main', () => {
   const green = ['lint', 'typecheck', 'test'].map((name) => run(name, 'success'))
+
+  it('refuses a fleet merge when the linked contract changed after the stored green gate', () => {
+    const r = routes(requiredRules(['test', 'merge-gate']), [run('test', 'success')], {
+      gate: [{ by: 'github-actions[bot]', state: 'success' }],
+      body: BODY.replaceAll('#829', '#2')
+    })
+    const p = {
+      ...r[`${API}/pulls/7`],
+      number: 7,
+      auto_merge: null,
+      user: { login: 'thebristolsound' },
+      labels: [{ name: 'review:fleet' }],
+      base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'o/r' } }
+    }
+    const source = { title: 'Contract', body: 'Original acceptance', comments: 0 }
+    const identity = reviewIdentity(p, 'o/r', {
+      read: () => source,
+      list: () => [],
+      trusted: ['thebristolsound', 'birdbrain-agent']
+    })
+    const review = newGeneration(identity, {
+      runId: '123',
+      runAttempt: 1,
+      runUrl: 'https://github.com/o/r/actions/runs/123'
+    })
+    const generation = {
+      context: 'review/fleet',
+      state: 'success',
+      creator: { login: 'birdbrain-agent' },
+      target_url: generationUrl(review, 10)
+    }
+    Object.assign(r, {
+      user: { login: 'thebristolsound' },
+      graphql: {
+        data: {
+          repository: {
+            pullRequest: {
+              reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
+            }
+          }
+        }
+      },
+      [`${API}/pulls/7`]: p,
+      'repos/o/r/pulls/7': [p],
+      'repos/o/r/pulls/7/files?per_page=100': [],
+      'repos/o/r/pulls/7/reviews?per_page=100': [],
+      'repos/o/r/pulls/7/commits?per_page=100': [{ sha: SHA }],
+      'repos/o/r/issues/7/events?per_page=100': [],
+      'repos/o/r/issues/7/comments?per_page=100': [
+        {
+          id: 10,
+          user: { login: 'birdbrain-agent' },
+          body: renderState(
+            { v: 1, sha: SHA, startedAt: '2026-12-02T00:00:00Z', review },
+            { status: 'success', description: 'checked' }
+          )
+        }
+      ],
+      'repos/o/r/issues/2': [{ ...source, body: 'Changed acceptance after the green review' }],
+      [`repos/o/r/compare/${'b'.repeat(40)}...${SHA}?per_page=1`]: [
+        { merge_base_commit: { sha: 'b'.repeat(40) } }
+      ],
+      [`repos/o/r/commits/${SHA}/statuses?per_page=100`]: [generation]
+    })
+    const result = invoke(r, [])
+    expect(result.status).toBe(1)
+    expect(result.stdout, result.stderr).toContain('review/fleet is stale')
+    expect(result.stderr).toContain('fresh fleet merge gate refused; no merge was queued')
+    expect(
+      result.calls.some((call) => call.includes('/merge') || call.startsWith('pr merge'))
+    ).toBe(false)
+  })
+
+  it('refuses a fleet merge from the machine account before reading checks', () => {
+    const r = routes(requiredRules(['test']), green)
+    Object.assign(r[`${API}/pulls/7`], { labels: [{ name: 'review:fleet' }] })
+    const result = invoke(r, [])
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('only thebristolsound may merge a fleet PR')
+    expect(result.calls.some((call) => call.includes('/check-runs'))).toBe(false)
+  })
 
   it('proceeds past a failing non-required check and prints it as a warning', () => {
     const result = dryRun(
@@ -199,5 +305,99 @@ describe.skipIf(!HAS_JQ)('merge.sh takes the admin bypass only when asked', () =
     const reruns = gate.calls.filter((call) => call.startsWith('run rerun'))
     expect(reruns).toEqual(['run rerun 4242', 'run rerun 4343'])
     expect(mergeCall(gate.calls)).toBeUndefined()
+  })
+
+  const gateRules = requiredRules(['lint', 'merge-gate'])
+  const BOT = 'github-actions[bot]'
+  const asked = `workflow run merge-gate-status.yml -f sha=${SHA}`
+
+  it('merges on a merge-gate status the workflow token posted', () => {
+    const gate = invoke(routes(gateRules, green, { gate: [{ by: BOT, state: 'success' }] }), [])
+    expect(mergeCall(gate.calls)).toBeDefined()
+    expect(gate.calls).not.toContain(asked)
+  })
+
+  it('refuses a merge-gate status anyone else posted, even with --admin', () => {
+    for (const by of ['birdbrain-agent', 'maintainer']) {
+      const gate = invoke(routes(gateRules, green, { gate: [{ by, state: 'success' }] }), [
+        '--admin'
+      ])
+      expect(gate.status).toBe(1)
+      expect(gate.stderr).toContain('required checks not green at head: merge-gate=missing')
+      expect(mergeCall(gate.calls)).toBeUndefined()
+      stub?.cleanup()
+    }
+  })
+
+  it('reads the newest workflow-token verdict, not an older one', () => {
+    const r = routes(gateRules, green, {
+      gate: [
+        { by: 'birdbrain-agent', state: 'success' },
+        { by: BOT, state: 'pending' },
+        { by: BOT, state: 'success' }
+      ]
+    })
+    const gate = invoke(r, [])
+    expect(gate.stderr).toContain('merge-gate=pending')
+    expect(mergeCall(gate.calls)).toBeUndefined()
+  })
+
+  it('merges on a newest success over the placeholder posted before it', () => {
+    const gate = invoke(
+      routes(gateRules, green, {
+        gate: [
+          { by: BOT, state: 'success' },
+          { by: BOT, state: 'pending' }
+        ]
+      }),
+      []
+    )
+    expect(mergeCall(gate.calls)).toBeDefined()
+  })
+
+  it('asks for a fresh verdict when the status is what is not green', () => {
+    const gate = invoke(routes(gateRules, green, { gate: [{ by: BOT, state: 'pending' }] }), [])
+    expect(gate.status).toBe(1)
+    expect(gate.calls).toContain(asked)
+    expect(gate.calls.some((call) => call.startsWith('run rerun'))).toBe(false)
+  })
+
+  it('prints no reason from the status, which can hold file names the PR chose', () => {
+    const r = routes(gateRules, green, { gate: [{ by: BOT, state: 'pending' }] })
+    const statuses = r[`${API}/commits/${SHA}/statuses?per_page=100`] as Record<string, unknown>[]
+    statuses[0].description = 'Blocked: changes .github/workflows/run-with-admin.yml'
+    const gate = invoke(r, [])
+    expect(gate.stderr).toContain('merge-gate=pending')
+    expect(gate.stdout + gate.stderr).not.toContain('run-with-admin')
+  })
+
+  it('refuses when who posted the status cannot be read', () => {
+    const r: Record<string, unknown> = routes(gateRules, green)
+    r[`${API}/commits/${SHA}/statuses?per_page=100`] = null
+    const gate = invoke(r as ReturnType<typeof routes>, ['--admin'])
+    expect(gate.status).toBe(1)
+    expect(gate.stderr).toContain('cannot read who posted the merge-gate status')
+  })
+})
+
+describe.skipIf(!HAS_JQ)('merge.sh accepts only uploaded screenshots', () => {
+  const green = ['lint', 'typecheck', 'test'].map((name) => run(name, 'success'))
+  let dir: string | undefined
+
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true })
+    dir = undefined
+  })
+
+  it('refuses a body whose after screenshot is a readable local file', () => {
+    // A readable PNG passes the check without --posted, so only that flag can refuse it.
+    dir = mkdtempSync(join(tmpdir(), 'merge-shot-'))
+    const png = join(dir, 'after.png')
+    writeFileSync(png, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    const body = BODY.replace('https://github.com/user-attachments/assets/4f5a6b7c-after', png)
+    const result = dryRun(routes(requiredRules(['lint', 'typecheck', 'test']), green, { body }))
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('upload the screenshot')
+    expect(result.stderr).toContain('the body does not pass post-pr-body')
   })
 })

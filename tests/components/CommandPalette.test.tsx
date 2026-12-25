@@ -8,10 +8,11 @@ import { fakeBridge } from '../renderer/fakeBridge'
 import { stubMatchMedia } from './matchMediaStub'
 
 const navigate = vi.hoisted(() => vi.fn())
+const route = vi.hoisted(() => ({ caseId: undefined as string | undefined }))
 
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => navigate,
-  useParams: () => ({ caseId: undefined })
+  useParams: () => ({ caseId: route.caseId })
 }))
 
 import { CommandPalette } from '@renderer/components/layout/CommandPalette'
@@ -48,7 +49,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
-  useAppStore.setState({ commandPaletteOpen: false })
+  route.caseId = undefined
+  useAppStore.setState({ commandPaletteOpen: false, startDialogCaseId: null })
 })
 
 describe('the command palette panel', () => {
@@ -151,6 +153,299 @@ describe('the command palette focus', () => {
   })
 })
 
+// The sharing row belongs to the open Case; CaseSettingsEntryPoints.test.tsx
+// covers it. With none open there is nothing to share.
+describe('the sharing row', () => {
+  it('is absent while no Case is open', () => {
+    useAppStore.setState({ commandPaletteOpen: true })
+    render(<CommandPalette />, { wrapper: Wrapper })
+    expect(screen.getByTestId('palette-join-shared-case')).toBeTruthy()
+    expect(screen.queryByTestId('palette-share-case')).toBeNull()
+  })
+})
+
+// Q8: Launch browser joins the action rows, for the Case on screen, as the sharing row does.
+describe('the launch browser row', () => {
+  it('is absent while no Case is open', () => {
+    useAppStore.setState({ commandPaletteOpen: true })
+    render(<CommandPalette />, { wrapper: Wrapper })
+    expect(screen.queryByTestId('palette-launch-browser')).toBeNull()
+  })
+
+  it('opens the start dialog for the open Case', async () => {
+    route.caseId = 'a'
+    fakeBridge({
+      cases: { list: vi.fn(async () => [makeCase('a', 'Alpha')]) },
+      captures: { countsByCase: vi.fn(async () => ({})) },
+      sharing: { isAvailable: vi.fn(async () => false) }
+    })
+    useAppStore.setState({ commandPaletteOpen: true })
+    render(<CommandPalette />, { wrapper: Wrapper })
+    const row = await screen.findByTestId('palette-launch-browser')
+    expect(row.textContent).toBe('Launch browser')
+    expect(
+      row.compareDocumentPosition(screen.getByTestId('palette-join-shared-case')) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+
+    fireEvent.click(row)
+    expect(useAppStore.getState().startDialogCaseId).toBe('a')
+    expect(useAppStore.getState().commandPaletteOpen).toBe(false)
+  })
+
+  // The start dialog records whatever holds focus as its opener, and the row unmounts with the
+  // palette, so the palette's own opener is handed over.
+  it("hands the palette's opener to the start dialog", () => {
+    route.caseId = 'a'
+    render(
+      <>
+        <button data-testid="opener">Notes</button>
+        <CommandPalette />
+      </>,
+      { wrapper: Wrapper }
+    )
+    const opener = screen.getByTestId('opener')
+    opener.focus()
+    act(() => useAppStore.setState({ commandPaletteOpen: true }))
+    let focusedAtOpen: Element | null = null
+    const unsubscribe = useAppStore.subscribe(({ startDialogCaseId }) => {
+      if (startDialogCaseId) focusedAtOpen = document.activeElement
+    })
+    fireEvent.click(screen.getByTestId('palette-launch-browser'))
+    unsubscribe()
+    expect(focusedAtOpen).toBe(opener)
+  })
+})
+
+// The rows under the Case list share its highlight: ArrowDown walks past the
+// last Case into them and Enter runs the highlighted one. Before, the arrow
+// keys stopped at the last Case and only a click or Tab reached an action.
+describe('the action rows', () => {
+  function highlighted(): string | null {
+    return document.querySelector('[role="dialog"] button.bg-accent-subtle')?.textContent ?? null
+  }
+
+  async function openWithCases() {
+    fakeBridge({
+      cases: { list: vi.fn(async () => [makeCase('a', 'Alpha'), makeCase('b', 'Bravo')]) },
+      captures: { countsByCase: vi.fn(async () => ({})) }
+    })
+    useAppStore.setState({ commandPaletteOpen: true })
+    render(<CommandPalette />, { wrapper: Wrapper })
+    await screen.findByText('Bravo')
+    return screen.getByPlaceholderText('Switch case...')
+  }
+
+  it('take the highlight after the last Case, and Enter runs the highlighted one', async () => {
+    const input = await openWithCases()
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(highlighted()).toContain('Bravo')
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(highlighted()).toBe('Create new case')
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(highlighted()).toBe('Join a shared Case…')
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(navigate).toHaveBeenCalledWith({ to: '/cases/new', search: { join: true } })
+    expect(useAppStore.getState().commandPaletteOpen).toBe(false)
+  })
+
+  it('stop at the last row, and ArrowUp climbs back into the Cases', async () => {
+    const input = await openWithCases()
+
+    for (let i = 0; i < 10; i++) fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(highlighted()).toBe('Report a problem')
+    for (let i = 0; i < 4; i++) fireEvent.keyDown(input, { key: 'ArrowUp' })
+    expect(highlighted()).toContain('Bravo')
+  })
+
+  it('highlight Create new case when nothing matches, so Enter still creates', async () => {
+    const input = await openWithCases()
+
+    fireEvent.change(input, { target: { value: 'zzz' } })
+    expect(screen.getByText(/No cases match/)).toBeTruthy()
+    expect(highlighted()).toBe('Create new case')
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(navigate).toHaveBeenCalledWith({ to: '/cases/new' })
+    expect(useAppStore.getState().commandPaletteOpen).toBe(false)
+  })
+
+  it('follow the pointer like the Cases do', async () => {
+    await openWithCases()
+
+    fireEvent.mouseEnter(screen.getByTestId('palette-replay-tour'))
+    expect(highlighted()).toBe('Replay walkthrough')
+  })
+})
+
+// The Case list scrolls once it holds more rows than fit. The arrow keys scroll it to the
+// highlighted row; the pointer is already over its row, so hovering scrolls nothing (#2019).
+describe('the Case list scroll', () => {
+  const scrolled: Element[] = []
+  const scrollIntoView = vi.fn(function (this: Element) {
+    scrolled.push(this)
+  })
+
+  beforeEach(() => {
+    scrolled.length = 0
+    scrollIntoView.mockClear()
+    // jsdom has no layout, so it has no scrollIntoView to spy on.
+    Element.prototype.scrollIntoView = scrollIntoView
+  })
+
+  afterEach(() => {
+    delete (Element.prototype as Partial<Element>).scrollIntoView
+  })
+
+  function caseRow(name: string): HTMLButtonElement {
+    return screen.getByText(name).closest('button') as HTMLButtonElement
+  }
+
+  async function openWithTenCases() {
+    const cases = Array.from({ length: 10 }, (_, i) =>
+      makeCase(`c${i + 1}`, `Case ${String(i + 1).padStart(2, '0')}`)
+    )
+    fakeBridge({
+      cases: { list: vi.fn(async () => cases) },
+      captures: { countsByCase: vi.fn(async () => ({})) }
+    })
+    useAppStore.setState({ commandPaletteOpen: true })
+    render(<CommandPalette />, { wrapper: Wrapper })
+    await screen.findByText('Case 10')
+    return screen.getByPlaceholderText('Switch case...')
+  }
+
+  it('scrolls the row ArrowDown highlights into view by the least amount', async () => {
+    const input = await openWithTenCases()
+
+    for (let i = 0; i < 9; i++) fireEvent.keyDown(input, { key: 'ArrowDown' })
+
+    expect(scrolled).toHaveLength(9)
+    expect(scrolled.at(-1)).toBe(caseRow('Case 10'))
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: 'nearest' })
+  })
+
+  it('scrolls the row ArrowUp highlights into view', async () => {
+    const input = await openWithTenCases()
+    for (let i = 0; i < 9; i++) fireEvent.keyDown(input, { key: 'ArrowDown' })
+    scrolled.length = 0
+
+    fireEvent.keyDown(input, { key: 'ArrowUp' })
+
+    expect(scrolled).toEqual([caseRow('Case 09')])
+  })
+
+  it('scrolls nothing for the action rows, which sit outside the list', async () => {
+    const input = await openWithTenCases()
+    for (let i = 0; i < 9; i++) fireEvent.keyDown(input, { key: 'ArrowDown' })
+    scrolled.length = 0
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+
+    expect(document.querySelector('[role="dialog"] button.bg-accent-subtle')?.textContent).toBe(
+      'Create new case'
+    )
+    expect(scrolled).toEqual([])
+  })
+
+  it('does not scroll when the pointer moves the highlight', async () => {
+    await openWithTenCases()
+
+    fireEvent.mouseMove(caseRow('Case 08'))
+
+    expect(caseRow('Case 08').className).toContain('bg-accent-subtle')
+    expect(scrollIntoView).not.toHaveBeenCalled()
+  })
+
+  // ArrowUp on the first row moves nothing, so the hover after it must not take a scroll.
+  it('does not scroll on a hover after an arrow key that moved nothing', async () => {
+    const input = await openWithTenCases()
+    fireEvent.keyDown(input, { key: 'ArrowUp' })
+
+    fireEvent.mouseMove(caseRow('Case 08'))
+
+    expect(scrollIntoView).not.toHaveBeenCalled()
+  })
+
+  // Pins the one-shot reset: a flag left set would scroll on every later hover.
+  it('does not scroll on a hover after an arrow key that moved the highlight', async () => {
+    const input = await openWithTenCases()
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    scrollIntoView.mockClear()
+
+    fireEvent.mouseMove(caseRow('Case 08'))
+
+    expect(caseRow('Case 08').className).toContain('bg-accent-subtle')
+    expect(scrollIntoView).not.toHaveBeenCalled()
+  })
+
+  // Chromium fires mouseenter, and no mousemove, on the row a scroll slides under a pointer
+  // that has not moved, whether the arrow keys or the wheel scrolled the list.
+  describe('a row arriving under a resting pointer', () => {
+    it('takes the highlight when no arrow key has moved it', async () => {
+      await openWithTenCases()
+
+      fireEvent.mouseEnter(caseRow('Case 08'))
+
+      expect(caseRow('Case 08').className).toContain('bg-accent-subtle')
+    })
+
+    it('leaves the highlight on the row the arrow keys scrolled to', async () => {
+      const input = await openWithTenCases()
+      for (let i = 0; i < 9; i++) fireEvent.keyDown(input, { key: 'ArrowDown' })
+
+      fireEvent.mouseEnter(caseRow('Case 08'))
+
+      expect(caseRow('Case 10').className).toContain('bg-accent-subtle')
+    })
+
+    it('takes the highlight after a wheel scroll, as the arrow keys no longer hold it', async () => {
+      const input = await openWithTenCases()
+      for (let i = 0; i < 9; i++) fireEvent.keyDown(input, { key: 'ArrowDown' })
+
+      fireEvent.wheel(caseRow('Case 05'))
+      fireEvent.mouseEnter(caseRow('Case 08'))
+
+      expect(caseRow('Case 08').className).toContain('bg-accent-subtle')
+    })
+
+    it('takes the highlight once the pointer has moved since the arrow keys', async () => {
+      const input = await openWithTenCases()
+      for (let i = 0; i < 9; i++) fireEvent.keyDown(input, { key: 'ArrowDown' })
+
+      fireEvent.mouseMove(caseRow('Case 05'))
+      fireEvent.mouseEnter(caseRow('Case 08'))
+
+      expect(caseRow('Case 08').className).toContain('bg-accent-subtle')
+    })
+
+    it('takes the highlight after the palette closes and opens again', async () => {
+      const input = await openWithTenCases()
+      fireEvent.keyDown(input, { key: 'ArrowDown' })
+
+      act(() => useAppStore.setState({ commandPaletteOpen: false }))
+      act(() => useAppStore.setState({ commandPaletteOpen: true }))
+      await screen.findByText('Case 08')
+      fireEvent.mouseEnter(caseRow('Case 08'))
+
+      expect(caseRow('Case 08').className).toContain('bg-accent-subtle')
+    })
+  })
+
+  it('goes back to the top when the query changes', async () => {
+    const input = await openWithTenCases()
+    const list = screen.getByTestId('palette-case-list')
+    list.scrollTop = 120
+
+    fireEvent.change(input, { target: { value: 'Case' } })
+
+    expect(list.scrollTop).toBe(0)
+    expect(caseRow('Case 01').className).toContain('bg-accent-subtle')
+  })
+})
+
 describe('the case result row', () => {
   // getByText matches the whole normalized text of the node, so '1 capture'
   // does not match a row reading '1 captures' — which is what pins #471.
@@ -171,5 +466,34 @@ describe('the case result row', () => {
     expect(await screen.findByText('1 capture')).toBeTruthy()
     expect(screen.getByText('2 captures')).toBeTruthy()
     expect(screen.getByText('0 captures')).toBeTruthy()
+  })
+
+  // The palette reads the clock once a minute, so a Case created since the
+  // last tick is newer than `now`. The age is the list view's ladder, which
+  // floors anything under a minute to "now" rather than printing "-1m".
+  it('reads "now" for a Case created after the clock last ticked', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-29T12:00:00.000Z'))
+    try {
+      fakeBridge({
+        cases: {
+          list: vi.fn(async () => [
+            { ...makeCase('fresh', 'Fresh'), createdAt: '2026-10-29T12:00:20.000Z' },
+            { ...makeCase('older', 'Older'), createdAt: '2026-10-29T11:55:00.000Z' }
+          ])
+        },
+        captures: { countsByCase: vi.fn(async () => ({})) }
+      })
+      useAppStore.setState({ commandPaletteOpen: true })
+      render(<CommandPalette />, { wrapper: Wrapper })
+
+      const fresh = (await screen.findByText('Fresh')).closest('button') as HTMLButtonElement
+      const older = screen.getByText('Older').closest('button') as HTMLButtonElement
+      expect(fresh.textContent).toContain('now')
+      expect(fresh.textContent).not.toContain('-1m')
+      expect(older.textContent).toContain('5m')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

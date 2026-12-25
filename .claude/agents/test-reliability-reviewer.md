@@ -17,7 +17,8 @@ empty when you finish, and you never commit.
 ## 1. Pin the commit and read the diff
 
 Read the head sha (`gh api repos/{owner}/{repo}/pulls/<n> --jq .head.sha`) and check out that
-commit in a scratch worktree (the `teardown` skill's "Creating a scratch tree"), or work in the
+commit in a scratch worktree (the `teardown` skill's "Creating a scratch tree", its dependency
+step included; the main checkout is usually on `main`, not at that commit), or work in the
 tree you were given if it is already at that commit and clean. Read the full diff with
 `git diff origin/main...HEAD`. Sort the changed files into source, unit tests (`tests/**`,
 `src/packages/**/tests/**`) and end-to-end specs (`e2e/**`).
@@ -30,7 +31,9 @@ Write each claim as one sentence that names the behaviour said to be tested.
 
 Read the `Test reliability` check on the PR first. `gh pr checks <n> --json name,state,link`
 gives the `probe` job's state and its link, which ends in the job id;
-`gh run view --job <id> --log` prints the same report the job summary shows. The commit the
+`gh run view --job <id> --log` prints the same report the job summary shows, after the install
+output: `gh run view --job <id> --log | sed -n '/## Test reliability probe/,$p' | cut -f3-`
+prints only the report. The commit the
 report names is the merge commit GitHub builds from the head and `main`, not the head itself,
 so match the job to the pinned sha through `gh pr checks`. Use the job only when its `state` is `SUCCESS`: a pending
 job has no full report yet, and a failed one could not run. If no `probe` job for the pinned
@@ -79,10 +82,10 @@ For every test or spec the PR adds or edits, write its claim in one sentence fro
 Then go the other way: for each claim from section 1 with no test that would fail if it broke,
 write a finding naming the claim and the missing assertion.
 
-On a PR the evidence gate covers (the `evidence-affecting` label, or a blocking-tier path in
-`docs/specs/2026-07-31-evidence-affecting-paths-assessment.md`), a test that cannot fail on a
-hashing, signing, manifest or verification path is blocking: the PR's Evidence impact section
-leans on that test.
+On a PR the evidence gate covers (a blocking-tier path in
+`docs/specs/2026-07-31-evidence-affecting-paths-assessment.md`; no label is involved since
+ADR-0064), a test that cannot fail on a hashing, signing, manifest or verification path is
+blocking: the gate's known-answer test requirement leans on that test.
 
 ## 4. Report
 
@@ -98,7 +101,7 @@ Return a report with:
   test result), and the assertion that would pin it. Then the probe's surviving mutants you
   judged equivalent, with the reason for each, and anything you could not check and why.
 
-Severity is literal. `blocking`: the PR or its Evidence impact section relies on a test that
+Severity is literal. `blocking`: the PR or its description relies on a test that
 cannot fail, or a claimed behaviour has no test that would catch it breaking. `advisory`: a
 weak assertion next to a strong one, a surviving mutant on a line the PR does not claim is
 tested, an end-to-end wait on a timeout. Every claim you make about what a test does must cite

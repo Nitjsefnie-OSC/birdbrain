@@ -130,6 +130,17 @@ describe('dbAdmin', () => {
     it('throws for an invalid table name', () => {
       expect(() => getTableColumns('evil_table')).toThrow('not allowed')
     })
+
+    // #1069. Settings > Database shows the row controls on a table that has a column
+    // outside its key, so these two columns are what put them on selector_matches.
+    it('reports the two provenance columns of selector_matches as outside its key', () => {
+      expect(getTableColumns('selector_matches').map(({ name, pk }) => [name, pk])).toEqual([
+        ['selector_id', true],
+        ['capture_id', true],
+        ['matched_at', false],
+        ['match_origin', false]
+      ])
+    })
   })
 
   describe('getTableRows', () => {
@@ -646,6 +657,36 @@ describe('dbAdmin', () => {
       expect(result).toBe(false)
     })
 
+    // #1069. The hatch checks neither value, which is why the archive import does.
+    it('writes a selector match time and origin as typed', () => {
+      const c = createCase({ name: 'C' })
+      const capture = insertCapture({
+        caseId: c.id,
+        url: 'https://a',
+        title: 'A',
+        hash: 'h1',
+        timestamp: '2026-01-01T00:00:00.000Z'
+      })
+      const db = getDb()
+      db.prepare(
+        "INSERT INTO selectors (id, case_id, pattern, created_at) VALUES ('sel-1', ?, 'x', 'now')"
+      ).run(c.id)
+      db.prepare(
+        `INSERT INTO selector_matches (selector_id, capture_id, matched_at, match_origin)
+         VALUES ('sel-1', ?, '2026-04-06T09:30:00.000Z', 'create')`
+      ).run(capture.id)
+
+      const pk = { selector_id: 'sel-1', capture_id: capture.id }
+      expect(
+        updateRow('selector_matches', pk, { matched_at: 'yesterday', match_origin: 'me' })
+      ).toBe(true)
+
+      expect(db.prepare('SELECT matched_at, match_origin FROM selector_matches').get()).toEqual({
+        matched_at: 'yesterday',
+        match_origin: 'me'
+      })
+    })
+
     it('returns false when no fields are provided', () => {
       createRow('tags', { id: 'tag-1', name: 'Old', color: '#000' })
       const result = updateRow('tags', { id: 'tag-1' }, {})
@@ -703,6 +744,18 @@ describe('dbAdmin', () => {
       const result = vacuumDb(':memory:')
       expect(result).toHaveProperty('freedBytes')
       expect(typeof result.freedBytes).toBe('number')
+    })
+
+    // Statistics written here were current only until the tables next grew, and the
+    // planner went on trusting them.
+    it('writes no planner statistics', () => {
+      createCase({ name: 'Test' })
+
+      vacuumDb(':memory:')
+
+      expect(
+        getDb().prepare("SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_stat%'").all()
+      ).toEqual([])
     })
   })
 
@@ -776,6 +829,76 @@ describe('dbAdmin', () => {
         expect(findOrphans().fileOrphans).toEqual([stray])
       } finally {
         rmSync(tempDir, { recursive: true, force: true })
+      }
+    })
+  })
+
+  // The capture engine's two files: a stray is reported, and a missing one never
+  // reports its Capture (open question F of the capture engine first-slice plan).
+  describe('findOrphans and the Transaction Record and PDF', () => {
+    let tempDir: string
+    let caseId: string
+
+    beforeEach(() => {
+      tempDir = mkdtempSync(join(tmpdir(), 'bb-db-admin-engine-'))
+      initStorage(tempDir)
+      caseId = createCase({ name: 'Engine', description: '' }).id
+      ensureCaseDir(caseId)
+    })
+
+    afterEach(() => {
+      rmSync(tempDir, { recursive: true, force: true })
+    })
+
+    function seedCapture(id: string, files: Array<'warc.gz' | 'pdf'>): string {
+      const mhtml = defaultCaptureStore.artifactPaths(caseId, id, 'mhtml')
+      insertCapture({
+        id,
+        caseId,
+        url: `https://example.com/${id}`,
+        title: id,
+        hash: 'h',
+        timestamp: '2026-10-18T12:00:00.000Z',
+        format: 'mhtml',
+        mhtmlPath: mhtml.rel
+      })
+      writeFileSync(mhtml.abs, 'mhtml')
+      for (const type of files) {
+        writeFileSync(defaultCaptureStore.artifactPaths(caseId, id, type).abs, type)
+      }
+      return id
+    }
+
+    it("reports a stray .warc.gz and .pdf, and never a live Capture's", () => {
+      seedCapture('live', ['warc.gz', 'pdf'])
+      const strays = ['ghost-capture.warc.gz', 'ghost-capture.pdf'].map((name) => {
+        writeFileSync(join(tempDir, caseId, name), 'stray')
+        return join(caseId, name)
+      })
+
+      const report = findOrphans()
+
+      expect(report.dbOrphans).toEqual([])
+      expect([...report.fileOrphans].sort()).toEqual([...strays].sort())
+    })
+
+    it('leaves a Capture whose Transaction Record or PDF is missing out of the report', () => {
+      const noRecord = seedCapture('no-record', ['pdf'])
+      const noPdf = seedCapture('no-pdf', ['warc.gz'])
+
+      const report = findOrphans()
+      expect(report).toEqual({ dbOrphans: [], fileOrphans: [] })
+      expect(cleanOrphans(report)).toEqual({ dbRecordsRemoved: 0, filesRemoved: 0 })
+
+      expect(getCapture(noRecord)).toBeDefined()
+      expect(getCapture(noPdf)).toBeDefined()
+      for (const [id, type] of [
+        [noRecord, 'mhtml'],
+        [noRecord, 'pdf'],
+        [noPdf, 'mhtml'],
+        [noPdf, 'warc.gz']
+      ] as const) {
+        expect(existsSync(defaultCaptureStore.artifactPaths(caseId, id, type).abs)).toBe(true)
       }
     })
   })

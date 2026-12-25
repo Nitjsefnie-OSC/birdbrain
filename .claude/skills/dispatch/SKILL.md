@@ -1,13 +1,14 @@
 ---
 name: dispatch
-description: Run one cycle of the birdbrain dispatch routine — check the two agent-PR slots (ADR-0045), then address review feedback, auto-merge a finished non-evidence PR, dispatch the lowest-numbered `queued` ready-for-agent issue, or exit. Reviewer pre-pass on every agent push. Manual trigger (#308); scheduled fires run it from `.github/workflows/dispatch.yml` (ADR-0026).
+description: Run one cycle of the birdbrain dispatch routine — check the two agent-PR slots (ADR-0045), then address review feedback, auto-merge a finished agent PR, dispatch the lowest-numbered `queued` ready-for-agent issue, or exit. Reviewer pre-pass on every agent push. Manual trigger (#308); scheduled fires run it from `.github/workflows/dispatch.yml` (ADR-0026).
 ---
 
 # Dispatch — one cycle
 
 You are the dispatch routine for birdbrain's autonomous agent pipeline
 (ADR-0005, `docs/adr/0005-unattended-agents-on-the-evidence-path.md`, as amended by ADR-0014,
-`docs/adr/0014-tier-the-evidence-backstop-and-widen-the-dispatch-slot.md`). One invocation runs
+`docs/adr/0014-tier-the-evidence-backstop-and-widen-the-dispatch-slot.md`, and ADR-0064,
+`docs/adr/0064-the-evidence-label-gates-nothing.md`). One invocation runs
 exactly one cycle of the state machine below, then reports and stops. Repo:
 `thebristolsound/birdbrain`.
 
@@ -89,14 +90,14 @@ agh() { GH_TOKEN="$BIRDBRAIN_AGENT_GH_TOKEN" gh "$@"; }
   identity whatever credential is offered (#960), so a web cycle fails the identity check and
   stops here. Scheduled fires run on GitHub Actions instead.
 
-`.claude/hooks/session-start.sh` installs `gh` and pins Node 20, but **only on the web** — it
+`.claude/hooks/session-start.sh` installs `gh` and pins Node 24, but **only on the web** — it
 exits immediately unless `CLAUDE_CODE_REMOTE=true`, by design. So:
 
-- **On the web**, if `gh` is missing or `node` reports v22, the hook did not run and everything
+- **On the web**, if `gh` is missing or `node` reports anything but v24, the hook did not run and everything
   below is unreliable.
-- **Locally**, nothing pins Node for a non-interactive shell: `.mise.toml` pins 20 but mise
-  does not auto-activate, so `node -v` commonly reports 24, which silently breaks Electron.
-  Check it, and if it is not 20.x, instruct the implementer to prefix every verification
+- **Locally**, nothing pins Node for a non-interactive shell: `.mise.toml` pins 24 but mise
+  does not auto-activate, so `node -v` commonly reports mise's global default instead.
+  Check it, and if it is not 24.x, instruct the implementer to prefix every verification
   command with `mise exec --` (`mise exec -- pnpm lint`, and so on).
 
 ## Session rules
@@ -118,9 +119,9 @@ exits immediately unless `CLAUDE_CODE_REMOTE=true`, by design. So:
   his spend rulings (#1310) decide whose comments, labels and pushes this routine acts on:
   - **Comments and reviews on a PR:** the maintainer (the repository owner), the machine
     account, and, on a PR the machine account opened, the named review bots
-    `coderabbitai[bot]`, `chatgpt-codex-connector[bot]`, `Copilot` and
-    `copilot-pull-request-reviewer[bot]`. `.github/scripts/dispatch/pregate.sh` holds the same
-    list, and `.github/workflows/claude.yml` a third copy under GraphQL names; change all three.
+    `chatgpt-codex-connector[bot]`, `Copilot` and `copilot-pull-request-reviewer[bot]`.
+    `.github/scripts/dispatch/pregate.sh` holds the same list, and
+    `.github/workflows/claude.yml` a third copy under GraphQL names; change all three.
   - **Comments on an issue:** the maintainer and the machine account. Only their comments raise
     or answer a question (section 3), and only theirs hold, release or withdraw a claim
     (sections 1 to 3).
@@ -133,18 +134,15 @@ exits immediately unless `CLAUDE_CODE_REMOTE=true`, by design. So:
 
     | Label | An add counts from | A removal counts from |
     |---|---|---|
-    | `agent-pr`, `agent-wip`, `evidence-affecting`, `process` | maintainer, machine account | maintainer, machine account |
+    | `agent-pr`, `agent-wip`, `process` | maintainer, machine account | maintainer, machine account |
     | `awaiting-maintainer` | maintainer, machine account | maintainer |
     | `ready-for-agent` | maintainer | maintainer, machine account |
     | `queued` | maintainer | maintainer |
 
     `label_trust` in `.github/scripts/dispatch/pregate.sh` is the same table; change both.
     Before every cycle the pre-gate puts each label back to its trusted state in shell, so such
-    a change on an item it reads costs no session; `evidence-affecting` on an agent PR's linked
-    issue, which it does not read, can, and the spend cap bounds that. It leaves two on when
-    someone else added them:
-    `evidence-affecting`, which section 2a then refuses anyway, and `ready-for-agent`, so the
-    issue keeps a triage label. You never make these writes. A mismatch you find anyway, from
+    a change on an item it reads costs no session. It leaves one on when someone else added it:
+    `ready-for-agent`, so the issue keeps a triage label. You never make these writes. A mismatch you find anyway, from
     a change after the pre-gate ran, goes in the report and waits for the next fire. The label
     queries below miss an item someone else took a label off; to find one, read the events of
     every open PR, and the repository's issue events of the last four hours
@@ -164,13 +162,17 @@ exits immediately unless `CLAUDE_CODE_REMOTE=true`, by design. So:
     newest first). The combined status and `gh pr checks` do not name the creator.
     `trusted_statuses` in `.github/scripts/dispatch/lib.sh` applies the same rule; change both.
   - **Check runs:** a check run counts only when it is a job of a workflow run GitHub started
-    for this PR against `main` at its head. A workflow on any pushed branch can create a check
-    run on any commit, under any name, as the same GitHub Actions app CI reports as, so the app
-    and the name prove nothing. `bash .github/scripts/dispatch/checks.sh <pr>` applies this rule
-    and the status rule and prints the head's counted checks as `failing`, `pending`, `passed`
-    and `skipped` lists, and what it did not count as `ignored`. A non-zero exit means CI could
-    not be read, which is never a green. As with statuses, the section 5 report still lists
-    every check.
+    for this PR at its head and lists against its current base. A workflow on any pushed branch
+    can create a check run on any commit, under any name, as the same GitHub Actions app CI
+    reports as, so the app and the name prove nothing.
+    `bash .github/scripts/dispatch/checks.sh <pr>` applies this rule and the status rule and
+    prints the head's counted checks as `failing`, `pending`, `passed` and `skipped` lists, and
+    what it did not count as `ignored`.
+    When CI has no run that GitHub lists for this PR against its current base at its head,
+    `pending` holds an entry saying so instead of reading empty. GitHub lists the current base
+    on runs that started before a retarget, so a retargeted PR reads green from CI against its
+    former base until a push. A non-zero exit means CI could not be read, which is never a
+    green. As with statuses, the section 5 report still lists every check.
 
   Everyone else is untrusted, other collaborators included. Their comments and reviews are
   not feedback, answer no question and hold no claim, and you never relay them to an
@@ -191,14 +193,14 @@ exits immediately unless `CLAUDE_CODE_REMOTE=true`, by design. So:
   then the schedule: `dispatch.yml` fires every hour (ADR-0045), one run at a time, and its job
   skips any start or re-run but a scheduled first attempt or the maintainer's, so 24 cycles a
   day plus any he starts. The trust rules above do not close every way someone else makes the
-  pre-gate start a cycle, a push back to a head the pipeline already reviewed and `evidence-affecting`
-  on a PR's linked issue among them; the cap bounds those, and the schedule does once runs are
+  pre-gate start a cycle, a push back to a head the pipeline already reviewed among them; the
+  cap bounds those, and the schedule does once runs are
   deleted.
 - **You never push to `main` and never force-merge.** You may merge exactly one class of PR,
-  under the four conditions in section 2a: a non-evidence agent PR with every required check
-  green and an `agent/pre-pass` success verdict (ADR-0014). Everything else waits for a human.
-  **Evidence-affecting PRs never auto-merge, under any policy** — that clause of ADR-0005 is
-  untouched. If you cannot establish all four conditions, you do not merge. An unreadable check
+  under the four conditions in section 2a: an agent PR with every required check green and an
+  `agent/pre-pass` success verdict (ADR-0014). Since ADR-0064 that includes a PR on the evidence
+  path; the `evidence-affecting` label gates nothing. Everything else waits for a human. If you
+  cannot establish all four conditions, you do not merge. An unreadable check
   state counts against the merge, never for it.
 - **One writer per branch (ADR-0006).** During a cycle only the implementer pushes to the
   working branch — you never do. The implementer fetches before pushing and pushes only if the
@@ -229,11 +231,15 @@ exits immediately unless `CLAUDE_CODE_REMOTE=true`, by design. So:
   kinds (cycle claim and release, pre-pass verdict, review reply, give-up, anything else),
   their line caps, and the rule that a comment names only what you did and saw. Every kind
   has two layers: a plain-language top layer with no paths, commit ids, code spans or
-  repository terms, and the detail collapsed in `<details>` blocks, the way CodeRabbit nests
-  its review. Write the comment to a file, run
+  repository terms, and the detail collapsed in `<details>` blocks. Write the comment to a
+  file, run
   `.claude/skills/post-comment/scripts/check.sh <file>`, then post it with `--body-file` or
-  `--input`; never `--body`. The same skill's template is the one the reviewer's verdict and
-  the implementer's replies are written against.
+  `--input`; never `--body`. Build each comment or payload file in one `Bash` call and post
+  it in the next, and give each write its own call with no `pulls/<n>` read beside it: both
+  posting hooks run before the command does and lint every file a command with a write in it
+  names, so a file the same command builds is missing, and a comment that shares a command
+  with a `pulls/<n>` read or write is linted as a PR body. The same skill's template is the
+  one the reviewer's verdict and the implementer's replies are written against.
 
 ## 1. Slot check
 
@@ -304,32 +310,62 @@ comments. Classify:
 
 - **Mergeable without a human** — see section 2a. Merge it, release the slot, and carry on to the
   next PR.
-- **Awaiting review** — no actionable feedback newer than the head commit, and section 2a does not
-  apply. Report "#N awaiting human review" and move to the next PR. Do not nudge, rebase, or
-  re-run anything. Never the class of a PR the maintainer has just woken, which is owed a
-  write ("Park a PR for the maintainer").
-- **Feedback to address** — review threads or PR comments newer than the head commit, from a
+- **Awaiting review** — no actionable feedback newer than the cutoff "Feedback to address" gives
+  (the description's answered-through line, or the head commit when it has none), and section 2a
+  does not apply. Feedback newer than that line is never this class, even when a later push
+  made it older than the head: no round read it. Report "#N awaiting human review" and move to
+  the next PR. Do not nudge, rebase, or re-run anything. Never the class of a PR the maintainer
+  has just woken, which is owed a write ("Park a PR for the maintainer").
+- **Feedback to address** — review threads or PR comments newer than the description's
+  answered-through line (below), or than the head commit when it has none (on a PR the
+  maintainer has just woken, newer than the pipeline's last comment), from a
   trusted author other than the agent pipeline itself (the maintainer, or a named review bot
   on a PR the pipeline opened: "Session rules"), that no branch commit or agent reply has
   dispositioned yet. Untrusted activity never puts a PR in this class: classify the PR as if
   it were absent and name it in the report. Agent PRs are authored by the machine account
   (ADR-0027), so the maintainer can post a formal `CHANGES_REQUESTED` review; treat one
   exactly as you treat a comment of his asking for changes, and vice versa — the form does
-  not change the handling.
+  not change the handling. A `review/fleet` failure at the head that is newer than that
+  line, or than the head commit when there is none, is feedback too: its findings are in the fleet's
+  state comment for that head.
   Dispatch `birdbrain-implementer` with the PR number, its linked
-  issue, and the re-enumeration instruction; it applies or rejects-with-reason each item per
-  its contract, then pushes. It **must not** post its replies — the REST comment endpoints do
-  technically work from a subagent, and the part-two ledger (finding 2) recorded exactly that
+  issue, and the re-enumeration instruction; it sorts each item by the table in
+  `.claude/skills/ship-unit/SKILL.md`, "Sorting a finding" (ADR-0060), and pushes only when a
+  must-fix item needs it. A round with no must-fix item returns dispositions and no commit. A
+  round that disputes a must-fix item, or answers a `review/fleet` failure only in the
+  description, leaves a gate red that no push of its own will clear: post its replies and rows,
+  then park the PR for the maintainer ("Park a PR for the maintainer"), naming the disputed rows.
+  It **must not** post its replies — the REST comment endpoints do technically work from a
+  subagent, and the part-two ledger (finding 2) recorded exactly that
   happening — it returns them as text keyed to the comment or thread ids they answer, and
   **you** post them via the write path (locally `gh api .../issues/<n>/comments -X POST
   --input <file>`, or `.../pulls/<n>/comments/<id>/replies` for an inline thread; on the web
-  `mcp__github__add_issue_comment` or `add_reply_to_pull_request_comment`). Each reply is in the
-  `post-comment` reply shape, `Applied.` with the commit collapsed in a `<details>` block or
-  `Not applied: <one plain sentence>`, and `.claude/skills/post-comment/scripts/check.sh <file>` runs on each file before it is
-  posted. Your read of that text before posting is the editorial pass; a subagent that posts directly has bypassed it,
+  `mcp__github__add_issue_comment` or `add_reply_to_pull_request_comment`). A reply on an
+  inline thread is in the `post-comment` review-reply shape, `Applied.` with the commit
+  collapsed in a `<details>` block, `Applied in the description.` for a finding a body edit
+  fixed, or `Not applied: <one plain sentence>`. After the reply to a Codex P0 or P1 thread, resolve
+  the thread: `merge-gate` holds the PR while it is open (ADR-0067). A pre-pass verdict
+  has no thread, so the replies to its findings go in one PR comment, the `post-comment`
+  keyed-replies shape: a numbered plain line per finding, and inside the `<details>` block
+  one entry per finding headed `**<verdict comment id>-finding-<n>**` (`finding-<n>-and-<m>`
+  when one reply answers two) with its review reply under it. `scripts/review-outcomes.mjs`
+  joins a reply to its finding by that key. `.claude/skills/post-comment/scripts/check.sh
+  <file>` runs on each file before it is posted. Your read of that text before posting is the editorial pass; a subagent that posts directly has bypassed it,
   which is a reportable contract violation even when the content was fine — and it lands under
-  the wrong identity, since only the dispatcher holds the machine token. Then run the
-  reviewer pre-pass (section 4).
+  the wrong identity, since only the dispatcher holds the machine token. From the same
+  dispositions, update the description's `## Review findings` section in the `post-pr-body`
+  shape. Start from the live description, and carry its rows into any body the implementer
+  returned: add a row for each finding this round answered, replace the row of a finding
+  answered again, keep every earlier row, and recount. End the section with one line
+  `<!-- review findings answered through <time> -->`, replacing any earlier one, where `<time>`
+  is the UTC time, to the second, at which the implementer says it started reading the review
+  surface, so anything posted while it read counts as newer. The
+  pre-gate starts the next cycle only for activity, or a `review/fleet` failure, newer than that
+  time. Feedback the round read is not started again; feedback posted while it ran is, and so
+  is a review bot's reaction to the round's own thread replies, which arrives after the time
+  ("Do not re-trigger a review bot with a reply storm", below). Run that skill's `scripts/check.sh` on the body
+  file and write it with the REST body write. A body edit starts no review fleet round.
+  Then run the reviewer pre-pass (section 4).
 (Closed and merged PRs never reach this section — an open-PR query cannot return them; their
 hygiene checks run from section 1's empty-queue branch.)
 
@@ -350,7 +386,7 @@ either: GitHub serialises the merge, a second merge call against an already-merg
 rather than repeating it, and neither a reviewer nor an implementer is spawned.
 
 **The claim lives on the linked issue, not on the PR.** Two reasons, both load-bearing. A comment
-on the PR lands in the timeline a human reads and can wake CodeRabbit, which is what section 4's
+on the PR lands in the timeline a human reads and can wake a review bot, which is what section 4's
 reply storm rule exists to prevent. And a commit status is not an option at all: a status binds to
 a sha, and the claimed cycle's central act is a push that moves the sha, so the claim would
 evaporate in exactly the post-push, pre-verdict window where the race bites hardest.
@@ -380,7 +416,8 @@ design avoids.
    note that you cleared it and carry on. The 4-hour basis is section 1's, unchanged.
 1. Post the claim comment on the linked issue via the write path (locally
    `agh issue comment <n> --body-file <file>`), first line exactly `Cycle claim: PR #<pr>`, then which of
-   the two actions you are claiming. **The comment is the claim** (ADR-0006): its server-assigned
+   the two actions you are claiming, then the run line ("Name this run", after this list).
+   **The comment is the claim** (ADR-0006): its server-assigned
    `created_at` is the claim's timestamp and its comment `id` the final tie-break. That first line
    is what separates it from a section 3 dispatch claim, which can sit on the same issue and means
    something else.
@@ -393,6 +430,14 @@ design avoids.
    after them, the earliest `created_at` wins; a same-second tie breaks to the lower comment `id`.
    If you lost, post a one-line withdrawal and move to the next PR without spawning anything.
 
+**Name this run in every claim and every pending you post.** Cycles on two hosts can overlap and
+all write as the machine account, so a write's account and time do not say whose it is. When
+`DISPATCH_RUN_ID` is set, a cycle claim and a section 3 dispatch claim each carry the line
+`<!-- dispatch run: <id> -->`, with that id, and section 4's `pending` command adds the id itself.
+The cleanup step that follows a scheduled cycle undoes only writes that name its run, so a write
+without the id stays until a peer ages it out. When the variable is unset, you were started by
+hand and no cleanup follows: leave the line out.
+
 **Release at end of cycle**, before you write the section 5 report: post a one-line comment on the
 same issue whose first line is `Cycle release: PR #<pr>`. Release on every exit path that took a
 claim, including the give-up path and a pre-pass ending `request changes`. An unreleased claim
@@ -401,8 +446,8 @@ costs a peer four hours.
 **A seeded `agent/pre-pass` pending is never a claim.** `pre-pass-gate.yml` posts one on every
 agent PR at open, so its presence says only that the workflow ran. Neither is the `pending` a
 dispatcher posts before spawning the reviewer, even though the creator differs: every dispatcher
-writes as the same machine account (ADR-0027), so no session can tell its own status from a
-peer's. Read the claim comment. It is the only claim.
+writes as the same machine account (ADR-0027), and a status of one started by hand names no run,
+so no session can tell every status from a peer's. Read the claim comment. It is the only claim.
 
 ### Park a PR for the maintainer
 
@@ -456,7 +501,8 @@ parked.
 
 ## 2a. Auto-merge — the one merge you may perform
 
-ADR-0014 lets a non-evidence agent PR merge without a human. **All four conditions must hold, and
+ADR-0014 lets an agent PR merge without a human, and ADR-0064 removed the exception for one on
+the evidence path. **All four conditions must hold, and
 each must be established by a command whose exit status you checked.** An unreadable answer counts
 against the merge.
 
@@ -468,44 +514,44 @@ not in the set this section iterates, and they merge by human hand. If you find 
    ("Session rules"): each required check must be in `passed` or `skipped` and in neither
    `failing` nor `pending`. A check that never reported is not a green either. `merge-gate`
    is the one required check the script leaves out (section 4, "Wait for CI first"): it is
-   green once condition 2 holds, and `merge.sh` re-runs it when the verdict came after its
-   last run.
+   green once conditions 2 and 4 hold, and `merge.sh` has it judged again when the verdict came after
+   its last run.
 2. **`agent/pre-pass` reports `success`.** The context must exist on *this* head sha, from a
    creator "Session rules" counts. A verdict posted against an earlier sha says nothing about
    the current one; section 4's pin-the-sha rule is the same rule.
-3. **The PR is not evidence-affecting.** Neither it nor its linked issue carries
-   `evidence-affecting`, either in its trusted state ("Session rules") or as the label stands,
-   and its diff hits no **blocking**-tier entry in
-   `docs/specs/2026-07-31-evidence-affecting-paths-assessment.md`. An advisory-tier hit does not
-   block the merge; it wants a one-line disposition in your report.
-4. **It is not a draft.** Since ADR-0025 the approve verdict in section 4 marks the PR ready, so
+3. **It is not a draft.** Since ADR-0025 the approve verdict in section 4 marks the PR ready, so
    a draft here means that step was skipped; `merge.sh` marks it ready again as a safeguard.
+4. **The second-family review is in.** Codex, or a `review/second-family` status, has read this
+   head, and no Codex P0 or P1 thread is open (ADR-0067). `merge-gate` checks this and its reason
+   names what is missing. A review that has not arrived holds the merge, and the pre-gate asks
+   Codex again by itself, once per head. After that the PR needs a local review or the maintainer
+   (`docs/agents/background-jobs.md`, "The second-family review").
 
-Read the label with a direct label read, and its trusted state from the events, never from the
-search index: the label-filtered issue search lags by seconds and is not authoritative for a
-decision.
-
-```shell
-gh api repos/thebristolsound/birdbrain/issues/<n>/labels --jq '[.[].name]'
-gh api --paginate "repos/thebristolsound/birdbrain/issues/<n>/events?per_page=100"
-```
+A blocking-tier hit in `docs/specs/2026-07-31-evidence-affecting-paths-assessment.md` does not
+block the merge by itself: the pre-pass already read it under the evidence gate, and its
+`success` is condition 2. An advisory-tier hit wants a one-line disposition in your report.
 
 If all four hold, merge through the `merge-pr` skill, which marks the PR ready, composes the
 squash subject (`<PR title> (#<n>)`) and body (the PR's `## Summary`), merges against the head
 sha you reviewed, and reads back the merge commit, branch deletion and issue closure:
 
 ```shell
-.claude/skills/merge-pr/scripts/merge.sh <n> --cli agh
+. ~/.config/birdbrain-agent/env && BIRDBRAIN_AGENT_GH_TOKEN="$BIRDBRAIN_AGENT_GH_TOKEN" \
+  BIRDBRAIN_AGENT_GH_LOGIN="$BIRDBRAIN_AGENT_GH_LOGIN" \
+  .claude/skills/merge-pr/scripts/merge.sh <n> --cli agh --wait 8
 ```
 
-It re-checks conditions 3 and 4 mechanically and refuses an evidence-affecting PR under `agh`;
-conditions 1 and 2 remain yours. Never call `pr merge` directly.
+The script reads both variables from its environment, and the env file exports neither, so pass
+them on that one command as shown. `--wait 8` waits for the `merge-gate` runs the script
+re-runs or the status it asks for, inside the Bash tool's ten-minute cap; without it the script reads the result from before the
+verdict and refuses.
+
+It re-checks condition 3 mechanically; conditions 1, 2 and 4 remain yours. Never call `pr merge` directly.
 
 Note the merge in the end-of-cycle report with the four conditions as you found them. If any
 does not hold, do not merge, and say which one failed.
 
-**Evidence-affecting PRs never take this path.** Neither does any PR whose final pre-pass verdict
-was `request changes`, even if a later push turned CI green: that needs a fresh `success` verdict
+No PR whose final pre-pass verdict was `request changes` takes this path, even if a later push turned CI green: that needs a fresh `success` verdict
 on the current sha, or a human and an ADR-0007 override record.
 
 ## 3. Room in the queue — dispatch the oldest eligible issue
@@ -613,8 +659,9 @@ gh api --paginate "repos/thebristolsound/birdbrain/issues/<n>/timeline?per_page=
    eligible issue.
    Older → note it as stale and continue.
 1. Post a claim comment on the chosen issue via the write path (locally
-   `agh issue comment <n> --body-file <file>`) — e.g. "Dispatch slot claimed for this issue; a cycle
-   is starting." **The comment is the claim** (ADR-0006): its server-assigned `created_at` is
+   `agh issue comment <n> --body-file <file>`), first line exactly
+   `Dispatch slot claimed for this issue; a cycle is starting.`, then the run line (section 2,
+   "Name this run"). **The comment is the claim** (ADR-0006): its server-assigned `created_at` is
    the claim's timestamp and its comment `id` the final tie-break.
 2. Apply the `agent-wip` label via the write path. The label is the claim's discoverable
    index, not the claim itself.
@@ -635,11 +682,15 @@ Only after the claim settles in your favour, dispatch `birdbrain-implementer` wi
 number and worktree isolation. **Say in the prompt that it is dispatched.** Its PR-opening
 contract branches on that word and fails closed to hand-off without it, so an implementer told
 nothing will return handoff data rather than open its own PR — correct, but it will also flag
-the mode as unstated in its report.
+the mode as unstated in its report. **Name a path under `/tmp/` for every file it hands back**
+(the PR body, replies, screenshots), in a fix round too. The worktree isolation guard refuses a
+`Write` to `.dispatch/`, which sits in the shared checkout. In a fix round, add that an earlier
+worktree may still hold the head branch, so `git checkout -B <branch>` can fail: check out
+`origin/<branch>` under a local name and push with `HEAD:refs/heads/<branch>`.
 
 The implementer owns everything downstream of intake: the ready-for-agent bar check, the
-implementation, the verify loop, and the evidence gate (label determination, Evidence impact
-section, known-answer test).
+implementation, the verify loop, and the evidence gate (known-answer test or written
+justification, backward verification).
 
 **You open the PR, not the implementer, and you open it as the machine account.** This is a
 control, not merely a capability limit: PR opening and labelling stay with the dispatcher so
@@ -649,12 +700,14 @@ token so one identity authors every agent PR (ADR-0027). (On the web it is also 
 `docs/agents/github-access.md`.) The implementer pushes its branch — over the git credential
 the checkout carries: the maintainer's SSH login in a local session, the machine account over
 HTTPS on the Actions host (ADR-0026) — and returns the PR
-title, head sha, a path to the PR body it wrote, and the labels it determined are required.
+title, head sha, a path to the PR body it wrote, any screenshot paths, and the labels it
+determined are required.
 **You** open the **draft** PR against `main` and apply the labels via the write path:
 
 - Locally: `agh pr create --draft --base main --head <branch> --title <title> --body-file
-  <path> --label agent-authored --label agent-pr` — **through `agh`, never bare `gh`**, and
-  **apply the labels in the create call, not afterwards.** The `pre-pass-gate` workflow reads
+  <path> --label agent-authored --label agent-pr`. Run it **through `agh`, never bare `gh`**,
+  and **apply the labels in the create call, not afterwards.** Never pass `--attach` to it:
+  screenshots go up after the PR exists, by the route below. The `pre-pass-gate` workflow reads
   labels on the `opened` event; a PR opened unlabelled seeds `agent/pre-pass=success` and
   would then have to be upgraded to `pending`, which is a write that can race the
   dispatcher's own verdict on the same sha.
@@ -681,8 +734,7 @@ Confirm the PR landed **and who authored it**:
 report the machine login — a PR showing the maintainer's login is a contract violation: say so
 in the report and stop, do not label it `agent-pr`. Then confirm the labels with
 `gh api repos/thebristolsound/birdbrain/issues/<n>/labels --jq '[.[].name]'`: the set must
-contain `agent-authored` and `agent-pr`, plus `evidence-affecting` if the implementer reported
-the gate fired. A non-zero exit is not an empty set — do not read a failed call as "no
+contain `agent-authored` and `agent-pr`. A non-zero exit is not an empty set — do not read a failed call as "no
 labels". Re-apply anything missing and read again; if the second read still falls short,
 report the PR number and what it is missing, and **do not release the claim** — an unlabelled
 PR holding an unreleased slot is recoverable, an unlabelled PR with the slot already vacated
@@ -690,12 +742,20 @@ is the wave 1 failure. **Then release the claim**: remove `agent-wip` from the i
 `agent-pr` label on the PR is the slot marker from here on. A claim that outlives its
 PR-open is the leftover state section 1 has to clean up.
 
+**Screenshots go up once the PR exists.** When the implementer returned screenshot paths, run
+step 3 of `post-pr-body`'s "Screenshots for visual changes" through `agh` (`agh pr comment`
+with `--attach`, then the REST body write). Before opening, run that skill's
+`scripts/check.sh <body-file>`; a visual change without captured PNGs returns to
+the implementer. If an upload fails, leave the PR in draft and report the command and error
+as a blocker, following step 4. Keep capture and upload with the implementer and dispatcher.
+A fix round that returns new paths gets the same steps. The body is ready for review when
+every required image is an uploaded GitHub attachment.
+
 `agent-authored` goes on every agent PR — it records that an agent wrote the diff, and both
 `pre-pass-gate.yml` and `ci.yml`'s draft exemption key on it (#561). `agent-pr` goes on every
 PR you open, because everything you open is taking the slot; it is the off-slot work you did
-not dispatch that carries `agent-authored` alone. Add `evidence-affecting` when the
-implementer reports the gate fired. If the implementer's label determination looks wrong, say
-so in your report — do not silently substitute your own judgement for its stated reasoning.
+not dispatch that carries `agent-authored` alone. Never add `evidence-affecting`: it gates
+nothing (ADR-0064).
 
 **The give-up path needs you too.** The implementer cannot comment or relabel, so it returns
 its blockers as text and stops. Via the write path, you post them to the issue in the
@@ -752,7 +812,7 @@ Post `pending` **before** you spawn the reviewer, and the verdict **after**:
 ```shell
 agh api "repos/thebristolsound/birdbrain/statuses/<head-sha>" \
   -f state=pending -f context='agent/pre-pass' \
-  -f description='Reviewer pre-pass running.'
+  -f description="Reviewer pre-pass running.${DISPATCH_RUN_ID:+ Run $DISPATCH_RUN_ID.}"
 ```
 
 then one of, once the reviewer returns:
@@ -776,9 +836,8 @@ Three rules that matter more than the mechanics:
   minutes because nothing indicated whether more was coming.
 - **`pending` means work is genuinely in flight.** Do not post it speculatively and do not
   leave it up after you stop.
-- **The pre-pass is the only draft-phase reporter (ADR-0025).** CodeRabbit reviews once the PR
-  is marked ready, which the approve verdict below does, so it reports after you and to the
-  human. Do not wait for it, do not count it, and put no reporter tally on the verdict line.
+- **The pre-pass is the only draft-phase reporter (ADR-0025).** Put no reporter tally on the
+  verdict line.
 
 `.github/workflows/pre-pass-gate.yml` seeds the status so non-agent PRs pass automatically and
 agent PRs start `pending`. It never overwrites a verdict you posted.
@@ -798,10 +857,12 @@ returns within the wait plus one read, under the Bash tool's ten-minute cap; exi
 checks are still pending, so run it again. Do not write your own poll loop. Once its `pending`
 list is empty, branch on its `failing` list, which counts only the checks "Session rules"
 counts. A check it lists as `ignored` neither holds the poll nor makes CI red; name it in the
-report. `merge-gate` lands there (ADR-0041): its rule reads the verdict this step precedes,
-so it is red on every agent PR until the pre-pass posts `success`, and the script leaves it out
-for that reason. So does `probe` (`test-reliability.yml`), which is advisory: the test pass
-below runs the probe itself when that job did not succeed. A non-zero exit is not a green: do
+report. The `merge-gate` status (ADR-0041) is in no list: its rule reads the verdict this step
+precedes, so it stays pending on every agent PR until the pre-pass posts `success`, and after that until
+Codex has read the head (section 2a, condition 4). A branch cut
+before 2026-12-02 still runs the old `merge-gate` job, and the script leaves that out for the same
+reason. `probe`
+(`test-reliability.yml`) lands under `ignored` too and is advisory: the test pass below runs the probe itself when that job did not succeed. A non-zero exit is not a green: do
 not run the pre-pass, and report the exit.
 
 - **CI red** → do **not** run the pre-pass. Hand the failure straight to
@@ -920,13 +981,13 @@ If it errors, times out or returns no report, post the reviewer's verdict alone,
 `Test pass: not run` line inside the collapsed block naming what happened, and name it in the
 section 5 report. A missing test pass does not hold the verdict.
 
-### Do not re-trigger CodeRabbit with a reply storm
+### Do not re-trigger a review bot with a reply storm
 
-Post the implementer's inline replies **after** the pre-pass report, in one batch, and expect
-CodeRabbit to react to them. On #423 six inline replies at 23:57:33–38 produced seven
-CodeRabbit reviews in the following 34 seconds — reacting to the replies, not to code — and
-some became findings the next round had to disposition. That PR also tripped CodeRabbit's
-"Review rate limited". Batching costs nothing and keeps the next round's surface honest.
+Post the implementer's inline replies **after** the pre-pass report, in one batch. A review bot
+can react to replies as it does to code. On #423 six inline replies at 23:57:33–38 produced
+seven reviews in the following 34 seconds from CodeRabbit, a bot since removed from this
+repository, and some became findings the next round had to disposition. Batching costs nothing
+and keeps the next round's surface honest.
 
 ### Watch the latency curve
 
@@ -974,12 +1035,20 @@ Post the status alongside it, per "The verdict is a commit status" above — sam
 round, both or neither.
 
 - **approve for human review** → mark the PR ready for review via the write path
-  (`agh pr ready <n>`), evidence-affecting or not (ADR-0025). Ready means a human should now
-  look, and it is what wakes CodeRabbit. An evidence-affecting PR then waits for the human back
-  gate; a non-evidence PR proceeds to section 2a. Report and stop.
+  (`agh pr ready <n>`) (ADR-0025). Ready means a human should now
+  look. Then add the verdict's non-blocking findings to the
+  description's `## Review findings` section as rows, sorted by the table in
+  `.claude/skills/ship-unit/SKILL.md`, "Sorting a finding", with the REST body write; an
+  approving verdict starts no fix round, so none of them is taken. Leave the answered-through
+  line as it is: review-bot feedback on the PR that no round has answered stays newer than it,
+  so the pre-gate starts a cycle for it. A body write that fails is
+  named in the report and never undoes the ready step. The PR then proceeds to section 2a.
+  Report and stop.
 - **request changes** → hand the PR back to `birdbrain-implementer` (pointer, not paraphrase)
-  for **one** fix round, then re-run the pre-pass. If the second pre-pass still requests
-  changes, stop there: report "pre-pass unresolved after one fix round — needs human
+  for **one** fix round, post its replies and update the Review findings section from its
+  dispositions as section 2 says, then re-run the pre-pass. If the second pre-pass still requests
+  changes, stop there: add the second verdict's findings to the Review findings section as
+  rows sorted by the table (a must-fix finding left unfixed is a `needs its own push` row), report "pre-pass unresolved after one fix round — needs human
   attention", leave both pre-pass comments in place, and park the PR (section 2, "Park a PR
   for the maintainer"). Never loop further unattended.
 

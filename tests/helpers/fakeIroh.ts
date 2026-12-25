@@ -110,8 +110,12 @@ class FakeSend {
 
 class FakeRecv {
   private held: number[] = []
-  constructor(private readonly from: Queue<number[]>) {}
+  constructor(
+    private readonly from: Queue<number[]>,
+    private readonly connection: FakeConnection
+  ) {}
   async read(sizeLimit: number): Promise<number[]> {
+    if (this.connection.lostWith !== null) throw new Error(this.connection.lostWith)
     if (this.held.length === 0) this.held = (await this.from.next()) ?? []
     const piece = this.held.slice(0, sizeLimit)
     this.held = this.held.slice(sizeLimit)
@@ -133,6 +137,8 @@ class FakeConnection {
   readonly incomingStreams = new Queue<FakeBiStream>()
   peer!: FakeConnection
   closed = false
+  // The binding's text for why the connection was lost; set, every read on it rejects.
+  lostWith: string | null = null
   watchPaths = aborts('Connection.watchPaths')
   watchPathEvents = aborts('Connection.watchPathEvents')
 
@@ -146,8 +152,10 @@ class FakeConnection {
     if (this.closed) throw new Error('connection lost')
     const outbound = new Queue<number[]>()
     const inbound = new Queue<number[]>()
-    this.peer.incomingStreams.push(new FakeBiStream(new FakeSend(inbound), new FakeRecv(outbound)))
-    return new FakeBiStream(new FakeSend(outbound), new FakeRecv(inbound))
+    this.peer.incomingStreams.push(
+      new FakeBiStream(new FakeSend(inbound), new FakeRecv(outbound, this.peer))
+    )
+    return new FakeBiStream(new FakeSend(outbound), new FakeRecv(inbound, this))
   }
 
   async acceptBi(): Promise<FakeBiStream> {
@@ -161,6 +169,10 @@ class FakeConnection {
       side.closed = true
       side.incomingStreams.close()
     }
+  }
+
+  lose(message: string): void {
+    for (const side of [this, this.peer]) side.lostWith = message
   }
 }
 
@@ -181,6 +193,8 @@ export class FakeIrohNetwork {
   onlineFails = false
   // When true, the next `acceptNext()` throws, as when the endpoint's driver stops.
   acceptFails = false
+  // The binding's text for why the next handshakes fail on the listener's side.
+  handshakeFailsWith: string | null = null
   // Incoming connections the listener refused.
   refused = 0
   // Every connection either side made, so a test can see them closed.
@@ -283,7 +297,12 @@ class FakeEndpoint {
     far.peer = near
     this.net.connections.push(near, far)
     target.incoming.push({
-      accept: async () => ({ connect: async () => far }),
+      accept: async () => ({
+        connect: async () => {
+          if (this.net.handshakeFailsWith !== null) throw new Error(this.net.handshakeFailsWith)
+          return far
+        }
+      }),
       refuse: async () => {
         this.net.refused += 1
         near.close()

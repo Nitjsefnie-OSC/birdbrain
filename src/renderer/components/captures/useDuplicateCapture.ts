@@ -1,6 +1,7 @@
 import { useCallback } from 'react'
 import type { Capture } from '@shared/types'
 import type { DuplicateCaptureResult } from '@shared/ipc'
+import { NO_OPERATOR_NAME } from '@shared/constants'
 import { useCapturesMutations } from '@renderer/lib/api/captures'
 import { notify } from '@renderer/lib/notify'
 
@@ -15,13 +16,27 @@ export function duplicateRefusalMessage(
     case 'not_found':
       return 'That capture is no longer in this case'
     case 'operator_name_required':
-      return 'Set an operator name in Settings before duplicating a capture'
+      return NO_OPERATOR_NAME
     case 'copy_mismatch':
       return 'The capture changed while it was being copied — nothing was added'
     case 'not_verified':
-      return result.detail === 'legacy'
-        ? 'Legacy HTML captures have no manifest entry, so they cannot be duplicated'
-        : 'Only a capture that currently verifies can be duplicated'
+      if (result.detail === 'legacy') {
+        return 'Legacy HTML captures have no manifest entry, so they cannot be duplicated'
+      }
+      // Main sends these two details only after the capture verified (#1954, #2097).
+      if (result.detail === 'entry-unreadable') {
+        return (
+          'This capture cannot be duplicated because its manifest entry cannot be read; ' +
+          'its verification is not affected'
+        )
+      }
+      if (result.detail === 'entry-mismatch') {
+        return (
+          'This capture cannot be duplicated because it cannot be matched to its manifest ' +
+          'entry; its verification is not affected'
+        )
+      }
+      return 'Only a capture that currently verifies can be duplicated'
   }
 }
 

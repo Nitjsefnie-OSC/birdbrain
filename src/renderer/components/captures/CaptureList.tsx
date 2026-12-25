@@ -2,7 +2,10 @@ import { useState, useRef, useEffect, useMemo } from 'react'
 import { ArrowUpDown, Filter, Crosshair, X, Check } from 'lucide-react'
 import { useQuery, useQueries } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'motion/react'
-import { capturesQueryOptions, captureMatchingSelectorsQueryOptions } from '@renderer/lib/queries'
+import {
+  capturesQueryOptions,
+  captureMatchingSelectorsQueryOptions
+} from '@renderer/lib/api/captures'
 import { tagsQueryOptions, tagUsageCountsForCaseQueryOptions } from '@renderer/lib/api/tags'
 import { Button, Skeleton } from '@renderer/components/ui'
 import { presets, STAGGER_INTERVAL, STAGGER_VISIBLE_CAP } from '@renderer/lib/motion'
@@ -13,6 +16,7 @@ import { useCaptureSharing } from '@renderer/components/sharing/useCaptureSharin
 import { CaptureListEmptyState } from '@renderer/components/captures/CaptureListEmptyState'
 import { CaptureMenu } from '@renderer/components/captures/CaptureMenu'
 import { CaptureSelectionBar } from '@renderer/components/captures/CaptureSelectionBar'
+import { RecaptureWithPersonaDialog } from '@renderer/components/captures/RecaptureWithPersonaDialog'
 import { useCaptureSelection } from '@renderer/components/captures/useCaptureSelection'
 import { useCaptureContextMenu } from '@renderer/components/captures/useCaptureContextMenu'
 import { EntityContextMenu } from '@renderer/components/contextmenu/EntityContextMenu'
@@ -84,6 +88,7 @@ export function CaptureList({
   )
   const selectedCaptureId = useAppStore((s) => s.selectedCaptureId)
   const filteredCaptureIds = useAppStore((s) => s.filteredCaptureIds)
+  const activeSelectorFilters = useAppStore((s) => s.activeSelectorFilters)
   const tagFilteredCaptureIds = useAppStore((s) => s.tagFilteredCaptureIds)
   const { favorites, toggleFavorite } = useFavorites(caseId)
   // Rows carry relative times; one interval here keeps every row current
@@ -179,6 +184,10 @@ export function CaptureList({
     clearSelection
   } = useCaptureSelection(displayedIds)
 
+  // The row menu's "Recapture with Persona…" opens the dialog mounted below: the hook only
+  // builds the menu's target. The ids outlive the close, so the closing dialog keeps its text.
+  const [personaTarget, setPersonaTarget] = useState({ ids: [] as string[], open: false })
+
   const buildMenuTarget = useCaptureContextMenu({
     caseId,
     visibleSelectedIds,
@@ -188,7 +197,8 @@ export function CaptureList({
     onToggleFavorite: (id) => void toggleFavorite(id).catch(() => undefined),
     onDeleteSelection,
     onOpenExternal,
-    onQuoteIntoNote
+    onQuoteIntoNote,
+    onRecaptureWithPersona: (ids) => setPersonaTarget({ ids, open: true })
   })
 
   if (isLoading) {
@@ -294,7 +304,7 @@ export function CaptureList({
                   <Filter className="h-3 w-3" />
                   Filter
                   {activeFilterCount > 0 && (
-                    <span className="ml-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-accent text-[9px] font-medium text-white">
+                    <span className="ml-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-accent-fill text-[9px] font-medium text-white">
                       {activeFilterCount}
                     </span>
                   )}
@@ -483,6 +493,7 @@ export function CaptureList({
                   isFavorite={favorites.has(cap.id)}
                   onToggleFavorite={() => toggleFavorite(cap.id)}
                   matchingSelectors={matchingSelectorsMap.get(cap.id)}
+                  filterSelectorIds={activeSelectorFilters}
                 />
               </EntityContextMenu>
             </motion.div>
@@ -501,6 +512,12 @@ export function CaptureList({
       <ListColumnFooter>
         Showing {displayedCaptures.length} of {captures.length} captures
       </ListColumnFooter>
+      <RecaptureWithPersonaDialog
+        caseId={caseId}
+        captureIds={personaTarget.ids}
+        open={personaTarget.open}
+        onOpenChange={(open) => setPersonaTarget(({ ids }) => ({ ids, open }))}
+      />
     </aside>
   )
 }

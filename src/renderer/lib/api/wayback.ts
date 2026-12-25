@@ -1,13 +1,39 @@
 import { queryOptions, useMutation, useQueryClient } from '@tanstack/react-query'
 import type { PinWaybackSnapshotParams } from '@shared/ipc'
+import type { WaybackLookupResult } from '@shared/types'
 import { queryKeys } from '@renderer/lib/api/keys'
+import { confirmContact, requireContact } from '@renderer/lib/vpnWarning'
+import { birdbrain } from '@renderer/lib/birdbrain'
 
 // `enabled: false` — the lookup is user-initiated (it discloses the URL to
-// archive.org). The Wayback panel triggers it with refetch() on button click.
+// archive.org). The Wayback panel triggers it with refetch() on button click,
+// and it passes the VPN warning first (ADR-0032). A lookup stopped there sends
+// nothing and keeps the result already shown, or none, rather than failing.
 export const waybackLookupQueryOptions = (captureId: string) =>
   queryOptions({
     queryKey: queryKeys.waybackLookup(captureId),
-    queryFn: () => window.birdbrain.wayback.lookup(captureId),
+    queryFn: async ({ client, queryKey }): Promise<WaybackLookupResult | null> => {
+      if (!(await confirmContact({ captureId }, 'site'))) {
+        return client.getQueryData<WaybackLookupResult | null>(queryKey) ?? null
+      }
+      return birdbrain.wayback.lookup(captureId)
+    },
+    enabled: false,
+    staleTime: 5 * 60 * 1000
+  })
+
+// One link of a stored page (#1737), keyed by that page's Capture and the address. Also
+// user-initiated: the link menu fills the cache with fetchQuery, and the Links tab's cell
+// only reads it. The answer lives here and nowhere else, so a restart drops it. It passes
+// the VPN warning first. A stop there rejects rather than resolving, because fetchQuery
+// would serve a resolved value for five minutes without asking the warning again.
+export const waybackLinkLookupQueryOptions = (captureId: string, url: string) =>
+  queryOptions({
+    queryKey: queryKeys.waybackLinkLookup(captureId, url),
+    queryFn: async () => {
+      await requireContact({ captureId }, 'site')
+      return birdbrain.wayback.lookupLink({ captureId, url })
+    },
     enabled: false,
     staleTime: 5 * 60 * 1000
   })
@@ -15,7 +41,7 @@ export const waybackLookupQueryOptions = (captureId: string) =>
 export const waybackPinsQueryOptions = (captureId: string) =>
   queryOptions({
     queryKey: queryKeys.waybackPins(captureId),
-    queryFn: () => window.birdbrain.wayback.list(captureId),
+    queryFn: () => birdbrain.wayback.list(captureId),
     enabled: !!captureId
   })
 
@@ -25,7 +51,7 @@ export const waybackPinsQueryOptions = (captureId: string) =>
 export const waybackCasePinsQueryOptions = (caseId: string) =>
   queryOptions({
     queryKey: queryKeys.waybackCasePins(caseId),
-    queryFn: () => window.birdbrain.wayback.listForCase(caseId),
+    queryFn: () => birdbrain.wayback.listForCase(caseId),
     enabled: !!caseId
   })
 
@@ -39,13 +65,13 @@ export function useWaybackMutations(captureId: string) {
   }
 
   const pin = useMutation({
-    mutationFn: (params: PinWaybackSnapshotParams) => window.birdbrain.wayback.pin(params),
+    mutationFn: (params: PinWaybackSnapshotParams) => birdbrain.wayback.pin(params),
     onSuccess: invalidate,
     meta: { action: 'pin wayback snapshot' }
   })
 
   const unpin = useMutation({
-    mutationFn: (refId: string) => window.birdbrain.wayback.unpin(refId),
+    mutationFn: (refId: string) => birdbrain.wayback.unpin(refId),
     onSuccess: invalidate,
     meta: { action: 'unpin wayback snapshot' }
   })

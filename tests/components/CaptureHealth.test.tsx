@@ -6,8 +6,8 @@ import type { ReactNode } from 'react'
 import type { Capture, CaptureEvent } from '@shared/types'
 import { useAppStore } from '@renderer/stores/appStore'
 import { notify } from '@renderer/lib/notify'
-import { CaptureHealth } from '@renderer/components/status/CaptureHealth'
-import { fakeBridge } from '../renderer/fakeBridge'
+import { CaptureLog, useSelfTest } from '@renderer/components/status/CaptureHealth'
+import { fakeBridge, quietVpnWarning } from '../renderer/fakeBridge'
 
 const navigate = vi.hoisted(() => vi.fn())
 vi.mock('@tanstack/react-router', () => ({ useNavigate: () => navigate }))
@@ -35,7 +35,6 @@ const storedEvent: CaptureEvent = {
 }
 
 async function openEvent(event: CaptureEvent = storedEvent) {
-  openPopover()
   const rowText = event.url.length > 40 ? event.url.slice(0, 40) + '...' : event.url
   fireEvent.contextMenu(screen.getByText(rowText))
   return screen.findByRole('menu')
@@ -46,11 +45,11 @@ function renderHealth() {
   function Wrapper({ children }: { children: ReactNode }) {
     return <QueryClientProvider client={client}>{children}</QueryClientProvider>
   }
-  return render(<CaptureHealth />, { wrapper: Wrapper })
-}
-
-function openPopover() {
-  fireEvent.click(screen.getByTitle('Capture pipeline health'))
+  // The status group owns the self-test state; this stands in for it.
+  function Log() {
+    return <CaptureLog selfTest={useSelfTest()} />
+  }
+  return render(<Log />, { wrapper: Wrapper })
 }
 
 beforeEach(() => {
@@ -70,22 +69,11 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('CaptureHealth', () => {
-  it('does not read the recapture queue while the popover is closed', async () => {
-    const queueStatus = vi.fn(async () => ({ pending: 0, inFlight: 0 }))
-    fakeBridge({ recapture: { queueStatus } })
-
-    renderHealth()
-
-    await waitFor(() => expect(screen.getByTitle('Capture pipeline health')).toBeDefined())
-    expect(queueStatus).not.toHaveBeenCalled()
-  })
-
-  it('shows pending background captures once the popover is open', async () => {
+describe('CaptureLog', () => {
+  it('shows pending background captures', async () => {
     fakeBridge({ recapture: { queueStatus: vi.fn(async () => ({ pending: 2, inFlight: 1 })) } })
 
     renderHealth()
-    openPopover()
 
     expect(await screen.findByTestId('recapture-pending-badge')).toBeDefined()
     expect(screen.getByTestId('recapture-pending-badge').textContent).toContain(
@@ -100,10 +88,9 @@ describe('CaptureHealth', () => {
     })
 
     renderHealth()
-    openPopover()
-    fireEvent.click(screen.getByText('Test Pipeline'))
+    fireEvent.click(screen.getByText('Test pipeline'))
 
-    expect(await screen.findByText('Pipeline OK — verified in 42ms')).toBeDefined()
+    expect(await screen.findByText('Pipeline passed in 42ms')).toBeDefined()
   })
 
   it('surfaces a rejected http test as a failure rather than swallowing it', async () => {
@@ -113,10 +100,10 @@ describe('CaptureHealth', () => {
     })
 
     renderHealth()
-    openPopover()
     fireEvent.click(screen.getByText('Test HTTP'))
 
-    expect(await screen.findByText(/Pipeline FAILED/)).toBeDefined()
+    expect(await screen.findByText(/^HTTP failed: /)).toBeDefined()
+    expect(screen.getByRole('status').textContent).toMatch(/^HTTP failed: /)
   })
 })
 
@@ -141,11 +128,11 @@ describe('pipeline event colors', () => {
         }),
         event('failed', { error: 'server refused' }),
         event('skipped', { skipReason: 'ignored host' }),
-        event('received')
+        event('received'),
+        event('queued')
       ]
     })
     renderHealth()
-    openPopover()
 
     const iconClass = (type: string) =>
       screen
@@ -157,6 +144,9 @@ describe('pipeline event colors', () => {
     expect(iconClass('failed')).toContain('text-danger-fg')
     expect(iconClass('skipped')).toContain('text-warning-fg')
     expect(iconClass('received')).toContain('text-accent')
+    // A job waiting its turn: no spinner, as nothing is running for it yet.
+    expect(iconClass('queued')).toContain('text-text-muted')
+    expect(iconClass('queued')).not.toContain('animate-spin')
     expect(screen.getByText('server refused').className).toBe('text-danger-fg')
     expect(screen.getByText('ignored host').className).toBe('text-text-secondary')
     expect(screen.getByText('Page looks like a login wall').className).toBe('text-warning-fg')
@@ -179,7 +169,8 @@ describe('pipeline event context menu', () => {
     })
     fakeBridge({
       captures: { get },
-      recapture: { enqueueCaptures, queueStatus: vi.fn(async () => ({ pending: 0, inFlight: 0 })) }
+      recapture: { enqueueCaptures, queueStatus: vi.fn(async () => ({ pending: 0, inFlight: 0 })) },
+      egress: quietVpnWarning()
     })
     useAppStore.setState({ captureEvents: [storedEvent] })
   })
@@ -199,7 +190,7 @@ describe('pipeline event context menu', () => {
     expect(get).toHaveBeenCalledWith('saved-capture')
   })
 
-  it('copies the full event URL and keeps the parent popover open when selecting a portal item', async () => {
+  it('copies the full event URL and keeps the log on screen when a portal item is chosen', async () => {
     const event = { ...storedEvent, url: 'https://example.org/a/very/long/path/that/is/truncated' }
     useAppStore.setState({ captureEvents: [event] })
     renderHealth()
@@ -208,7 +199,7 @@ describe('pipeline event context menu', () => {
     fireEvent.mouseDown(item)
     fireEvent.click(item)
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(event.url))
-    expect(screen.getByText('Capture Pipeline')).toBeDefined()
+    expect(screen.getByText('Capture log')).toBeDefined()
     expect(get).not.toHaveBeenCalled()
   })
 

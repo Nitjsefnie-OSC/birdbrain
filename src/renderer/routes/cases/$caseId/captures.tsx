@@ -1,29 +1,34 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams } from '@tanstack/react-router'
 import { Camera } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { Group, Panel, Separator, useDefaultLayout } from 'react-resizable-panels'
-import {
-  capturesQueryOptions,
-  settingsQueryOptions,
-  useCapturesMutations,
-  useSettingsMutations
-} from '@renderer/lib/queries'
+import { capturesQueryOptions, useCapturesMutations } from '@renderer/lib/api/captures'
+import { settingsQueryOptions, useSettingsMutations } from '@renderer/lib/api/settings'
 import { CaptureList } from '@renderer/components/captures/CaptureList'
 import { CaptureViewer } from '@renderer/components/captures/CaptureViewer'
 import { CaptureDetailsPanel } from '@renderer/components/captures/CaptureDetailsPanel'
 import { CaptureDetailsRail } from '@renderer/components/captures/CaptureDetailsRail'
+import {
+  CaptureRightPanel,
+  CaptureRightStrip,
+  type RightPanelTab
+} from '@renderer/components/captures/CaptureRightPanel'
 import { ListColumnRail } from '@renderer/components/layout/ListColumn'
 import { SEPARATOR_CLASS } from '@renderer/components/layout/listColumnSize'
 import { WaybackPanel } from '@renderer/components/captures/WaybackPanel'
 import {
   capturePanelIds,
   visibleCaptureColumns,
+  detailsFoldRoomPx,
+  viewerMinPx,
   DETAILS_PANEL,
   LIST_PANEL,
   PANEL_GROUP_ID,
+  SIDE_RAIL_PX,
   VIEWER_PANEL
 } from '@renderer/components/captures/captureColumns'
+import { useHostedCaptureSessionPanel } from '@renderer/components/launchedBrowser/CaptureSessionDock'
 import { useCaptureView } from '@renderer/components/captures/useCaptureView'
 import { useListColumnCollapsed } from '@renderer/hooks/useListColumnCollapsed'
 import { useListColumnWidth } from '@renderer/hooks/useListColumnWidth'
@@ -41,17 +46,39 @@ import {
   DialogFooter
 } from '@renderer/components/ui'
 import { useAppStore } from '@renderer/stores/appStore'
-import { useViewportWidth } from '@renderer/hooks/useViewportWidth'
+import { useLayersStore } from '@renderer/components/captures/annotation/layersStore'
+import { useViewWidth } from '@renderer/components/investigate/useViewWidth'
 import { openCaptureExternal } from '@renderer/lib/api/system'
 import { notify } from '@renderer/lib/notify'
+import { NO_OPERATOR_NAME } from '@shared/constants'
 import type { BatchDeleteOutcome, BatchDeleteResult } from '@shared/ipc'
+import type { Capture } from '@shared/types'
 
-const COLLAPSE_THRESHOLD = 1100
+// How a refusal names a Capture: its title, and its Exhibit Number when it has one.
+function captureName(capture: Capture | undefined): string {
+  if (!capture) return 'A capture'
+  const citation = capture.exhibitCitation ? ` (Exhibit ${capture.exhibitCitation})` : ''
+  return `"${capture.title || capture.url}"${citation}`
+}
+
+// Why a delete keeps Captures whose ids no signed record of the case confirms (ADR-0059).
+function unconfirmedIdReason(count: number): string {
+  return count === 1
+    ? "the case's signed records do not confirm which entry it is, so its deletion cannot be signed"
+    : "the case's signed records do not confirm which entries they are, so their deletions " +
+        'cannot be signed'
+}
 
 // Prefix-commit result, stated without an atomicity claim (batch-ops brief):
 // committed entries, the single rolled-back failure and its stage, the ids
 // never attempted, and rejected ids shown but excluded from retry.
-function BatchDeleteSummary({ result }: { result: BatchDeleteResult }) {
+function BatchDeleteSummary({
+  result,
+  captures
+}: {
+  result: BatchDeleteResult
+  captures: Capture[]
+}) {
   const rolledBack = result.outcomes.find(
     (o): o is Extract<BatchDeleteOutcome, { status: 'rolled_back' }> => o.status === 'rolled_back'
   )
@@ -65,13 +92,23 @@ function BatchDeleteSummary({ result }: { result: BatchDeleteResult }) {
   const rejectedNotAuthor = result.outcomes.filter(
     (o) => o.status === 'rejected' && o.reason === 'not_author'
   ).length
+  const rejectedNoOperator = result.outcomes.filter(
+    (o) => o.status === 'rejected' && o.reason === 'operator_name_required'
+  ).length
+  const unconfirmed = result.outcomes.flatMap((o) =>
+    o.status === 'rejected' && o.reason === 'unconfirmed_id'
+      ? [captureName(captures.find(({ id }) => id === o.captureId))]
+      : []
+  )
   const { committedEntries } = result.manifest
   const clean =
     !rolledBack &&
     notAttempted === 0 &&
     rejectedGone === 0 &&
     rejectedDuplicate === 0 &&
-    rejectedNotAuthor === 0
+    rejectedNotAuthor === 0 &&
+    rejectedNoOperator === 0 &&
+    unconfirmed.length === 0
   return (
     <>
       {clean && <span>All selected captures were removed from this machine.</span>}
@@ -115,6 +152,18 @@ function BatchDeleteSummary({ result }: { result: BatchDeleteResult }) {
           {rejectedNotAuthor === 1 ? 'it' : 'them'}.
         </span>
       )}
+      {rejectedNoOperator > 0 && (
+        <span className="mt-1.5 block">
+          {rejectedNoOperator} {rejectedNoOperator === 1 ? 'was' : 'were'} kept:{' '}
+          {NO_OPERATOR_NAME.replace(/^No /, 'no ')}
+        </span>
+      )}
+      {unconfirmed.length > 0 && (
+        <span className="mt-1.5 block" data-testid="batch-delete-unconfirmed">
+          {unconfirmed.join(', ')} {unconfirmed.length === 1 ? 'was' : 'were'} kept:{' '}
+          {unconfirmedIdReason(unconfirmed.length)}.
+        </span>
+      )}
     </>
   )
 }
@@ -133,9 +182,25 @@ export function CapturesRoute() {
   const { remove: removeCapture, removeMany } = useCapturesMutations(caseId)
   const deselectCaptures = useAppStore((s) => s.deselectCaptures)
   const activeViewerTab = useAppStore((s) => s.activeViewerTab)
-  const viewportWidth = useViewportWidth()
+  const rootRef = useRef<HTMLDivElement>(null)
+  const screenWidth = useViewWidth(rootRef, window.innerWidth - SIDE_RAIL_PX)
+  // The Capture Session panel is a tab of this screen's right panel, not a rail beside it.
+  const sessionView = useHostedCaptureSessionPanel()
+  const sessionPanel = sessionView !== null
   const { view, setView } = useCaptureView()
   const { collapsed: listCollapsed, setCollapsed: setListCollapsed } = useListColumnCollapsed()
+  // Annotating folds the list to its rail without touching the saved choice, so leaving brings
+  // it back at the width it had. Expanding the rail while annotating unfolds it for that sitting.
+  const annotating = useAppStore((s) => s.annotating)
+  const [listOpenedWhileAnnotating, setListOpenedWhileAnnotating] = useState(false)
+  const [wasAnnotating, setWasAnnotating] = useState(annotating)
+  if (annotating !== wasAnnotating) {
+    setWasAnnotating(annotating)
+    setListOpenedWhileAnnotating(false)
+  }
+  const listFolded = listCollapsed || (annotating && !listOpenedWhileAnnotating)
+  // Leaving the screen ends annotating, so the next visit opens for reading.
+  useEffect(() => () => useAppStore.getState().setAnnotating(false), [])
 
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   // The capture the note composer is open for, rather than a bare boolean: a
@@ -154,18 +219,33 @@ export function CapturesRoute() {
   // overlay so custody/tags/notes stay reachable on narrow windows. Not
   // Wayback: it is a viewer tab now, and the overlay is dropped while it is up.
   const [forcedPanelOpen, setForcedPanelOpen] = useState(false)
+  const [rightTab, setRightTab] = useState<RightPanelTab>(selectedCaptureId ? 'details' : 'session')
+  // The Operator's fold of the panel while it holds the Capture Session tab. It is not the saved
+  // preference, which is for the details alone.
+  const [sessionCollapsed, setSessionCollapsed] = useState(false)
 
-  // Sync forced flag from viewport width.
-  useEffect(() => {
-    setPanelCollapsedForced(viewportWidth < COLLAPSE_THRESHOLD)
-  }, [viewportWidth, setPanelCollapsedForced])
+  // A starting Capture Session shows its tab, in an open panel.
+  const [hadSessionPanel, setHadSessionPanel] = useState(sessionPanel)
+  if (sessionPanel !== hadSessionPanel) {
+    setHadSessionPanel(sessionPanel)
+    if (sessionPanel) {
+      setRightTab('session')
+      setSessionCollapsed(false)
+    }
+  }
+  // Selecting a Capture shows its details.
+  const [shownCaptureId, setShownCaptureId] = useState(selectedCaptureId)
+  if (selectedCaptureId !== shownCaptureId) {
+    setShownCaptureId(selectedCaptureId)
+    if (selectedCaptureId) setRightTab('details')
+  }
 
+  // Sync forced flag from the screen's width.
   useEffect(() => {
-    if (!panelCollapsedForced) setForcedPanelOpen(false)
-  }, [panelCollapsedForced])
+    setPanelCollapsedForced(screenWidth < detailsFoldRoomPx(sessionPanel))
+  }, [screenWidth, sessionPanel, setPanelCollapsedForced])
 
   const userPref = settings?.detailsPanelCollapsed ?? false
-  const panelDisplayedCollapsed = panelCollapsedForced || userPref
 
   const selectedCapture = useMemo(
     () => captures.find((c) => c.id === selectedCaptureId) ?? null,
@@ -195,21 +275,41 @@ export function CapturesRoute() {
   // with no list to pick a row from.
   const waybackActive = activeViewerTab === 'wayback' && selectedCapture !== null
 
+  // Folded by the layout, not by the Operator: the strip then opens the panel as an overlay.
+  // The Wayback tab takes the width, and a panel that holds the Capture Session keeps its strip
+  // there.
+  const foldedForWayback = waybackActive && sessionPanel
+  const panelFolded = panelCollapsedForced || foldedForWayback
+  const panelDisplayedCollapsed = panelFolded || (sessionPanel ? sessionCollapsed : userPref)
+
+  useEffect(() => {
+    if (!panelFolded) setForcedPanelOpen(false)
+  }, [panelFolded])
+
+  // An overlay left up from before would cover the compare panes; the strip opens it again.
+  const [wasFoldedForWayback, setWasFoldedForWayback] = useState(foldedForWayback)
+  if (foldedForWayback !== wasFoldedForWayback) {
+    setWasFoldedForWayback(foldedForWayback)
+    if (foldedForWayback) setForcedPanelOpen(false)
+  }
+
   const columns = useMemo(
     () =>
       visibleCaptureColumns({
         waybackActive,
-        listCollapsed,
+        listCollapsed: listFolded,
         detailsCollapsed: panelDisplayedCollapsed,
         hasSelection: selectedCapture !== null,
-        forcedPanelOpen: panelCollapsedForced && forcedPanelOpen
+        sessionPanel,
+        forcedPanelOpen: panelFolded && forcedPanelOpen
       }),
     [
       waybackActive,
-      listCollapsed,
+      listFolded,
       panelDisplayedCollapsed,
       selectedCapture,
-      panelCollapsedForced,
+      sessionPanel,
+      panelFolded,
       forcedPanelOpen
     ]
   )
@@ -233,11 +333,45 @@ export function CapturesRoute() {
     updateSettings.mutate({ detailsPanelCollapsed: !userPref })
   }
 
+  function collapsePanel() {
+    if (sessionPanel) setSessionCollapsed(true)
+    else toggleUserPref()
+  }
+
+  function expandPanel(tab: RightPanelTab) {
+    setRightTab(tab)
+    if (panelFolded) setForcedPanelOpen(true)
+    else if (sessionPanel) setSessionCollapsed(false)
+    else toggleUserPref()
+  }
+
+  // Open Layers, in the message a try at changing another member's annotation raises, shows the
+  // details with their Layers tab, opening a folded panel (#2547).
+  const openLayersSeq = useLayersStore((s) => s.openSeq)
+  const handledLayersSeq = useRef(openLayersSeq)
+  useEffect(() => {
+    if (openLayersSeq === handledLayersSeq.current) return
+    handledLayersSeq.current = openLayersSeq
+    if (panelDisplayedCollapsed) expandPanel('details')
+    else setRightTab('details')
+    // Only a new press acts; the panel it reads is the one current then.
+  }, [openLayersSeq])
+
   async function handleDelete() {
     if (!selectedCaptureId) return
     const id = selectedCaptureId
-    await removeCapture.mutateAsync(id)
+    const result = await removeCapture.mutateAsync(id)
     setShowDeleteConfirm(false)
+    if (!result.deleted && result.reason === 'operator_name_required') {
+      notify.warn(NO_OPERATOR_NAME)
+      return
+    }
+    if (!result.deleted && result.reason === 'unconfirmed_id') {
+      notify.warn(
+        `${captureName(captures.find((c) => c.id === id))} was kept: ${unconfirmedIdReason(1)}`
+      )
+      return
+    }
     const remaining = captures.filter((c) => c.id !== id)
     if (remaining.length > 0) {
       selectCapture(remaining[0].id)
@@ -302,15 +436,48 @@ export function CapturesRoute() {
     [captures, addNoteCaptureId]
   )
 
+  // The one right panel, docked in its column or over the screen from the folded strip.
+  function rightPanel(form: 'rail' | 'overlay') {
+    const collapse = form === 'overlay' ? () => setForcedPanelOpen(false) : collapsePanel
+    return (
+      <CaptureRightPanel
+        session={sessionView}
+        form={form}
+        tab={rightTab}
+        onTabChange={setRightTab}
+        onCollapse={collapse}
+        details={
+          selectedCapture && (
+            <CaptureDetailsPanel
+              capture={selectedCapture}
+              caseId={caseId}
+              onCollapse={collapse}
+              onOpenExternal={() => void handleOpenExternal(selectedCapture.url)}
+              onCopyUrl={handleCopyUrl}
+              onCopyHash={handleCopyHash}
+              onDuplicate={handleDuplicate}
+              isDuplicating={isDuplicating}
+              onDelete={() => setShowDeleteConfirm(true)}
+              onOpenAddNote={() => setAddNoteCaptureId(selectedCapture.id)}
+            />
+          )
+        }
+      />
+    )
+  }
+
   return (
-    <div className="relative flex h-full flex-1 overflow-hidden">
+    <div ref={rootRef} className="relative flex h-full flex-1 overflow-hidden">
       {columns.list === 'rail' && (
         <ListColumnRail
           noun="capture"
           icon={Camera}
           testId="capture-list-rail"
           count={captures.length}
-          onExpand={() => setListCollapsed(false)}
+          onExpand={() => {
+            setListCollapsed(false)
+            if (annotating) setListOpenedWhileAnnotating(true)
+          }}
           onPrev={goPrev}
           onNext={goNext}
           canGoPrev={currentIndex > 0}
@@ -357,13 +524,13 @@ export function CapturesRoute() {
         )}
         <Panel
           id={VIEWER_PANEL.id}
-          minSize={VIEWER_PANEL.minSize}
+          minSize={viewerMinPx(sessionPanel && columns.details === 'panel')}
           className="flex min-w-0"
           style={{ overflow: 'hidden' }}
         >
           <CaptureViewer />
         </Panel>
-        {columns.details === 'panel' && selectedCapture && (
+        {columns.details === 'panel' && (
           <>
             <Separator id="capture-details-separator" className={SEPARATOR_CLASS} />
             <Panel
@@ -378,18 +545,7 @@ export function CapturesRoute() {
                 data-testid="capture-details-aside"
                 className="flex min-w-0 flex-1 flex-col overflow-hidden border-l border-border bg-surface"
               >
-                <CaptureDetailsPanel
-                  capture={selectedCapture}
-                  caseId={caseId}
-                  onCollapse={toggleUserPref}
-                  onOpenExternal={() => void handleOpenExternal(selectedCapture.url)}
-                  onCopyUrl={handleCopyUrl}
-                  onCopyHash={handleCopyHash}
-                  onDuplicate={handleDuplicate}
-                  isDuplicating={isDuplicating}
-                  onDelete={() => setShowDeleteConfirm(true)}
-                  onOpenAddNote={() => setAddNoteCaptureId(selectedCapture.id)}
-                />
+                {rightPanel('rail')}
               </aside>
             </Panel>
           </>
@@ -404,39 +560,27 @@ export function CapturesRoute() {
           onClose={() => useAppStore.getState().setActiveViewerTab('screenshot')}
         />
       )}
-      {columns.details === 'rail' && selectedCapture && (
-        <aside
-          data-testid="capture-details-aside"
-          className="w-10 shrink-0 overflow-hidden border-l border-border bg-surface"
-        >
-          <CaptureDetailsRail
-            capture={selectedCapture}
-            caseId={caseId}
-            forced={panelCollapsedForced}
-            onExpand={panelCollapsedForced ? () => setForcedPanelOpen(true) : toggleUserPref}
-            onOpenExternal={() => void handleOpenExternal(selectedCapture.url)}
-          />
-        </aside>
+      {columns.details === 'rail' && (
+        <CaptureRightStrip session={sessionView} onExpandSession={() => expandPanel('session')}>
+          {selectedCapture && (
+            <CaptureDetailsRail
+              capture={selectedCapture}
+              caseId={caseId}
+              forced={panelFolded}
+              onExpand={() => expandPanel('details')}
+              onOpenExternal={() => void handleOpenExternal(selectedCapture.url)}
+            />
+          )}
+        </CaptureRightStrip>
       )}
 
-      {/* Overlay details panel for viewports too narrow for the docked panel */}
-      {columns.detailsOverlay && selectedCapture && (
+      {/* The right panel as an overlay, where the layout leaves no room to dock it */}
+      {columns.detailsOverlay && (
         <div
           data-testid="capture-details-overlay"
           className="absolute right-0 top-0 z-40 h-full w-[400px] border-l border-border bg-surface shadow-xl"
         >
-          <CaptureDetailsPanel
-            capture={selectedCapture}
-            caseId={caseId}
-            onCollapse={() => setForcedPanelOpen(false)}
-            onOpenExternal={() => void handleOpenExternal(selectedCapture.url)}
-            onCopyUrl={handleCopyUrl}
-            onCopyHash={handleCopyHash}
-            onDuplicate={handleDuplicate}
-            isDuplicating={isDuplicating}
-            onDelete={() => setShowDeleteConfirm(true)}
-            onOpenAddNote={() => setAddNoteCaptureId(selectedCapture.id)}
-          />
+          {rightPanel('overlay')}
         </div>
       )}
 
@@ -529,7 +673,7 @@ export function CapturesRoute() {
                   Deleted {batchDelete.result.deletedIds.length} of {batchDelete.requested}
                 </DialogTitle>
                 <DialogDescription className="text-xs">
-                  <BatchDeleteSummary result={batchDelete.result} />
+                  <BatchDeleteSummary result={batchDelete.result} captures={captures} />
                 </DialogDescription>
               </DialogHeader>
               <DialogFooter className="mt-4">

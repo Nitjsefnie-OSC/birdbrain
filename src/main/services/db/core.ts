@@ -3,7 +3,7 @@ import { runMigrations } from '@main/services/db/migrations'
 import { createPreMigrationSnapshot } from '@main/services/db/dbSnapshots'
 
 let db: Database.Database | null = null
-export const LATEST_SCHEMA_VERSION = 42
+export const LATEST_SCHEMA_VERSION = 49
 
 /**
  * Snapshot the database if — and only if — migrations are about to change it.
@@ -37,17 +37,46 @@ function isEmptySchema(conn: Database.Database): boolean {
   return row.count === 0
 }
 
-async function openMigrated(
-  dbPath: string,
-  options?: Database.Options
-): Promise<Database.Database> {
+// Nothing here keeps planner statistics current, so any a database carries describe it
+// at the size it was when ANALYZE last ran, and the planner trusts them: a search
+// planned for a three-row table did not return in 25 seconds over twelve thousand rows,
+// holding the main process. Returns whether it removed any. A database whose statistics
+// tables are empty or absent is only read.
+function discardPlannerStatistics(conn: Database.Database): boolean {
+  const tables = conn
+    .prepare("SELECT name FROM sqlite_master WHERE name IN ('sqlite_stat1', 'sqlite_stat4')")
+    .pluck()
+    .all() as string[]
+  const holding = tables.filter(
+    (table) => conn.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined
+  )
+  for (const table of holding) conn.exec(`DELETE FROM ${table}`)
+  return holding.length > 0
+}
+
+function connect(dbPath: string, options?: Database.Options): Database.Database {
   const conn = new Database(dbPath, options)
   conn.pragma('journal_mode = WAL')
   conn.pragma('foreign_keys = ON')
   conn.pragma('busy_timeout = 5000')
+  return conn
+}
+
+async function openMigrated(
+  dbPath: string,
+  options?: Database.Options
+): Promise<Database.Database> {
+  let conn = connect(dbPath, options)
   try {
     await snapshotBeforeMigrations(conn, dbPath)
     runMigrations(conn)
+    // The connection that removed the statistics had loaded them, and keeps the row
+    // estimates even after `ANALYZE sqlite_schema`. One opened afterwards never reads
+    // them. An in-memory database is new, so it holds none to remove.
+    if (discardPlannerStatistics(conn)) {
+      conn.close()
+      conn = connect(dbPath, options)
+    }
   } catch (err) {
     conn.close()
     throw err
@@ -108,6 +137,12 @@ export function getDb(): Database.Database {
   return db
 }
 
+// False between a restore's close and its re-open, and after a restore that left the file
+// unreadable, when the app runs on with no database until another restore.
+export function isDatabaseOpen(): boolean {
+  return db !== null
+}
+
 export function closeDatabase(): void {
   if (db) {
     db.close()
@@ -127,6 +162,8 @@ export function withTransaction<T>(fn: () => T): T {
 // touch the filesystem: the staged-sidecar read arrives as `getText`.
 export interface ImportCtx {
   newCaseId: string
+  // Returns an id the archive does not carry unchanged: the collision remap covers only the
+  // archive's own rows, so a reference through it can name a row of another Case (#883).
   mapId: (id: string) => string
   mapTag: (id: string) => string
   getText: (oldId: string, newId: string) => string
@@ -164,6 +201,7 @@ export const ID_PROBE_TABLES = [
   'extracted_data',
   'capture_archive_refs',
   'annotation_pins',
+  'exhibit_annotation_pins',
   // The investigation records (migration 40). The run child tables are keyed
   // by their run and follow its remap; `case_revisions` and `case_change_log`
   // never travel in an archive.
@@ -180,6 +218,15 @@ export const ID_PROBE_TABLES = [
   'investigation_runs'
 ] as const
 
+// The two tables of pins, on Captures and on image Exhibits (#2552). The editor names a pin by id
+// alone, so an id is held in one of them at most: the import remap and the receive step each look
+// for it in both (#2577).
+export const PIN_TABLES = ['annotation_pins', 'exhibit_annotation_pins'] as const
+
+export function isPinTable(table: string): table is (typeof PIN_TABLES)[number] {
+  return (PIN_TABLES as readonly string[]).includes(table)
+}
+
 // Id-existence probe for the archive import's collision remap. The id of a
 // Capture deleted from a Shared Case counts as held (#1877): another member's
 // rows kept on it still name it, so an imported Capture must not take it.
@@ -187,7 +234,9 @@ export function hasRowWithId(table: string, id: string): boolean {
   if (!(ID_PROBE_TABLES as readonly string[]).includes(table)) {
     throw new Error(`hasRowWithId: table "${table}" is not permitted`)
   }
-  if (getDb().prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(id) !== undefined) return true
+  const probed = isPinTable(table) ? PIN_TABLES : [table]
+  if (probed.some((t) => getDb().prepare(`SELECT 1 FROM ${t} WHERE id = ?`).get(id) !== undefined))
+    return true
   return (
     (table === 'captures' || table === 'exhibits') &&
     getDb().prepare('SELECT 1 FROM deleted_captures WHERE id = ?').get(id) !== undefined

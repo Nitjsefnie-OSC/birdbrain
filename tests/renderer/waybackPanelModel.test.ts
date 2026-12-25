@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import type { WaybackSnapshot } from '@shared/types'
 import { formatSnapshotDelta, snapshotDeltaMs } from '@shared/wayback'
 import {
+  blockedRequestsLabel,
   buildWaybackList,
   calendarHint,
   footerLine,
@@ -9,6 +10,7 @@ import {
   formatRangeLabel,
   formatUtcDate,
   formatUtcTime,
+  formatUtcTimestamp,
   monthGrid,
   monthLabel,
   nextMonth,
@@ -76,6 +78,15 @@ describe('UTC formatting', () => {
   it('prints nothing for an unparseable timestamp', () => {
     expect(formatUtcDate('nope')).toBe('')
     expect(formatUtcTime('nope')).toBe('')
+  })
+
+  it('joins date and time with the zone named, the form every capture time takes', () => {
+    expect(formatUtcTimestamp('2026-02-02T16:09:51.000Z')).toBe('Feb 2, 2026 16:09:51 UTC')
+  })
+
+  // A record row that vanished, or read "Invalid Date", would hide what is actually stored.
+  it('returns an unparseable timestamp as stored rather than nothing', () => {
+    expect(formatUtcTimestamp('nope')).toBe('nope')
   })
 
   it('labels months and steps between them across year boundaries', () => {
@@ -273,11 +284,41 @@ describe('summary and footer lines', () => {
   it('counts the total, the filtered subset and the lookup age', () => {
     const now = Date.parse('2026-06-16T12:00:00.000Z')
     expect(
-      footerLine({ totalCount: 14, inRangeCount: 4, checkedAt: '2026-06-16T11:58:00.000Z', now })
+      footerLine({
+        totalCount: 14,
+        inRangeCount: 4,
+        checkedAt: '2026-06-16T11:58:00.000Z',
+        now,
+        hasResult: true
+      })
     ).toBe('14 snapshots total · 4 in range · checked 2 min ago')
-    expect(footerLine({ totalCount: 1, inRangeCount: 1, checkedAt: null, now })).toBe(
-      '1 snapshot total · 1 in range'
-    )
+    expect(
+      footerLine({ totalCount: 1, inRangeCount: 1, checkedAt: null, now, hasResult: true })
+    ).toBe('1 snapshot total · 1 in range')
+  })
+
+  it('claims no snapshot count before a lookup (#889)', () => {
+    const line = footerLine({
+      totalCount: 0,
+      inRangeCount: 0,
+      checkedAt: null,
+      now: Date.now(),
+      hasResult: false
+    })
+    expect(line).toBe('Not looked up yet')
+    expect(line).not.toMatch(/\d/)
+  })
+
+  it('reports zero snapshots with the lookup age once a lookup found none', () => {
+    expect(
+      footerLine({
+        totalCount: 0,
+        inRangeCount: 0,
+        checkedAt: '2026-06-16T11:58:00.000Z',
+        now: Date.parse('2026-06-16T12:00:00.000Z'),
+        hasResult: true
+      })
+    ).toBe('0 snapshots total · 0 in range · checked 2 min ago')
   })
 
   it.each([
@@ -334,5 +375,19 @@ describe('monthGrid', () => {
     expect(bare.some((cell) => cell.inRange)).toBe(false)
     expect(bare.some((cell) => cell.isCaptureDay)).toBe(false)
     expect(bare.some((cell) => cell.isEndpoint)).toBe(false)
+  })
+})
+
+// #898, in the words of the accepted drawing.
+describe('blockedRequestsLabel', () => {
+  it('names what Birdbrain blocked, with the real number', () => {
+    expect(blockedRequestsLabel(1, false)).toBe('Birdbrain blocked 1 request')
+    expect(blockedRequestsLabel(3, false)).toBe('Birdbrain blocked 3 requests')
+    expect(blockedRequestsLabel(412, false)).toBe('Birdbrain blocked 412 requests')
+  })
+
+  it('says "so far" while the page is still loading', () => {
+    expect(blockedRequestsLabel(1, true)).toBe('Birdbrain has blocked 1 request so far')
+    expect(blockedRequestsLabel(9, true)).toBe('Birdbrain has blocked 9 requests so far')
   })
 })

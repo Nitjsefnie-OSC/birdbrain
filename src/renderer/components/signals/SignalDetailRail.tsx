@@ -5,6 +5,8 @@ import type { Capture } from '@shared/types'
 import { useAppStore } from '@renderer/stores/appStore'
 import { formatRelativeTime } from '@renderer/lib/formatRelativeTime'
 import { exportSelectorMatches } from '@renderer/lib/api/selectors'
+import { notify } from '@renderer/lib/notify'
+import { ExportIcon } from '@renderer/components/export/exportIcon'
 import { useForegroundMatchPreview } from '@renderer/components/selectors/useForegroundMatchPreview'
 import { ORIGIN_ICON, ORIGIN_LABEL } from '@renderer/components/selectors/selectorOrigin'
 import { useTagsMutations } from '@renderer/lib/api/tags'
@@ -121,8 +123,10 @@ export function SignalDetailRail({
     setExporting(true)
     try {
       await exportSelectorMatches(caseId, signal.id)
-    } catch (err) {
-      console.error('Export selector matches failed:', err)
+    } catch (cause) {
+      // Same reason as the row menu's export in SignalsOverview: the bridge call
+      // is not a mutation, so nothing else reports a failed write.
+      notify.error("Couldn't export the selector's matches", { cause })
     } finally {
       setExporting(false)
     }
@@ -153,7 +157,7 @@ export function SignalDetailRail({
                 onClick={() => onToggleEnabled(signal)}
                 className={[
                   'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors',
-                  signal.enabled ? 'bg-accent' : 'bg-text-faint'
+                  signal.enabled ? 'bg-accent-fill' : 'bg-control'
                 ].join(' ')}
               >
                 <span
@@ -313,8 +317,9 @@ export function SignalDetailRail({
                 ? undefined
                 : 'CSV export is for selectors. Right-click the tag to export its captures.'
             }
-            className="h-7 flex-1 rounded border border-border-strong text-xs font-medium text-text-primary hover:bg-elevated disabled:opacity-50"
+            className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded border border-border-strong text-xs font-medium text-text-primary hover:bg-elevated disabled:opacity-50"
           >
+            <ExportIcon className="h-3 w-3 shrink-0" strokeWidth={1.8} />
             {exporting ? 'Exporting…' : 'Export CSV'}
           </button>
         </div>

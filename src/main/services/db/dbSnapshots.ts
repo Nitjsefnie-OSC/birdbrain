@@ -4,17 +4,21 @@ import {
   copyFileSync,
   existsSync,
   fsyncSync,
+  linkSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { copyFile, open } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import { replaceGenerationsInFile } from '@main/services/db/caseGenerations'
 import { logger } from '@main/services/logger'
-import type { DbSnapshot } from '@shared/ipc'
+import type { DbRecoveryCopyFailure, DbSnapshot } from '@shared/ipc'
 
 // Pre-migration snapshots (#413, decided in #286): a failed migration has to be
 // recoverable, not merely detectable. The copy is taken with better-sqlite3's
@@ -31,6 +35,11 @@ export const SNAPSHOT_DIR_NAME = 'db-snapshots'
 // large case database cannot quietly multiply itself on a tester's disk.
 export const SNAPSHOT_RETENTION = 3
 
+// The copy a restore takes of the database it replaces (#1740) has a slot of
+// its own: the most recent one is kept, it never counts against the update
+// copies above, and they never push it out.
+export const BEFORE_RESTORE_RETENTION = 1
+
 // The staging name a snapshot is written to before it takes its final,
 // listable name. Deliberately not `.db`-terminated, so SNAPSHOT_FILE_RE cannot
 // match it and a file interrupted mid-write is never offered for restore.
@@ -45,12 +54,23 @@ const RESTORE_PARTIAL_SUFFIX = `.restore${PARTIAL_SUFFIX}`
 // it. They belong to the file they were written for and to no other.
 const DB_SIDECAR_SUFFIXES = ['-wal', '-shm'] as const
 
-// `<from>` is the schema the snapshot holds and `<to>` the one the app was
-// about to write, so the name alone says which upgrade it belongs to. The
-// stamp is an ISO instant with `:` and `.` swapped for `-` (both are illegal or
-// hostile in filenames on Windows), which keeps it fixed-width and therefore
-// sortable as a plain string.
-const SNAPSHOT_FILE_RE = /^pre-migration-v(\d+)-to-v(\d+)-(\d{4}-\d{2}-\d{2}T[\d-]+Z)\.db$/
+// What `isIntactDatabase` copies into its replica: the WAL sidecars, and a rollback journal,
+// since a read-only open refuses a file whose journal it would have to roll back.
+const CHECKED_SIDECAR_SUFFIXES = [...DB_SIDECAR_SUFFIXES, '-journal'] as const
+
+// `isIntactDatabase` builds its replica in a folder beside the file it checks, and the
+// folder's name starts with `<file name>.check-`.
+const CHECK_FOLDER_INFIX = '.check-'
+
+// `pre-migration-v<from>-to-v<to>-<stamp>.db`: `<from>` is the schema the
+// snapshot holds and `<to>` the one the app was about to write, so the name
+// alone says which upgrade it belongs to. `before-restore-v<schema>-<stamp>.db`
+// is the database a restore replaced, at the schema it held. The stamp is an
+// ISO instant with `:` and `.` swapped for `-` (both are illegal or hostile in
+// filenames on Windows), which keeps it fixed-width and therefore sortable as a
+// plain string.
+const SNAPSHOT_FILE_RE =
+  /^(?:pre-migration-v(\d+)-to-v(\d+)|before-restore-v(\d+))-(\d{4}-\d{2}-\d{2}T[\d-]+Z)\.db$/
 
 /**
  * Thrown when the pre-migration snapshot could not be taken. Distinct from a
@@ -80,6 +100,10 @@ function snapshotFileName(fromVersion: number, toVersion: number, date: Date): s
   return `pre-migration-v${fromVersion}-to-v${toVersion}-${stampFor(date)}.db`
 }
 
+function beforeRestoreFileName(schemaVersion: number, date: Date): string {
+  return `before-restore-v${schemaVersion}-${stampFor(date)}.db`
+}
+
 /**
  * A snapshot as the main process sees it: the renderer-facing shape plus where
  * the file actually is. `path` stops at this module's callers — `listSnapshots`
@@ -92,7 +116,7 @@ export interface StoredSnapshot extends DbSnapshot {
 function describe(dir: string, fileName: string): StoredSnapshot | null {
   const match = SNAPSHOT_FILE_RE.exec(fileName)
   if (!match) return null
-  const [, fromVersion, toVersion, stamp] = match
+  const [, fromVersion, toVersion, restoredOver, stamp] = match
   const path = join(dir, fileName)
   let sizeBytes: number
   try {
@@ -101,12 +125,25 @@ function describe(dir: string, fileName: string): StoredSnapshot | null {
     // Raced with a delete, or unreadable — either way it is not restorable.
     return null
   }
+  const createdAt = isoFromStamp(stamp)
+  if (restoredOver !== undefined) {
+    return {
+      fileName,
+      path,
+      kind: 'before-restore',
+      fromVersion: Number(restoredOver),
+      toVersion: null,
+      createdAt,
+      sizeBytes
+    }
+  }
   return {
     fileName,
     path,
+    kind: 'pre-migration',
     fromVersion: Number(fromVersion),
     toVersion: Number(toVersion),
-    createdAt: isoFromStamp(stamp),
+    createdAt,
     sizeBytes
   }
 }
@@ -144,8 +181,9 @@ export function listStoredSnapshots(dbPath: string): StoredSnapshot[] {
  */
 export function listSnapshots(dbPath: string): DbSnapshot[] {
   return listStoredSnapshots(dbPath).map(
-    ({ fileName, fromVersion, toVersion, createdAt, sizeBytes }) => ({
+    ({ fileName, kind, fromVersion, toVersion, createdAt, sizeBytes }) => ({
       fileName,
+      kind,
       fromVersion,
       toVersion,
       createdAt,
@@ -174,10 +212,29 @@ export function resolveSnapshot(dbPath: string, fileName: string): StoredSnapsho
  * order: with more distinct versions than `keep`, the oldest groups get
  * nothing, so this bounds the directory rather than guaranteeing a copy of
  * every version ever snapshotted.
+ *
+ * `keep` counts update copies only. Before-restore copies are cut to the
+ * newest BEFORE_RESTORE_RETENTION separately, so neither kind evicts the other.
+ * `savedCopy`, the copy the calling restore just saved, counts as the newest
+ * whatever its stamp says: a clock set back between two restores stamps it
+ * earlier than the copy before it.
  */
-export function pruneSnapshots(dbPath: string, keep: number = SNAPSHOT_RETENTION): number {
+export function pruneSnapshots(
+  dbPath: string,
+  keep: number = SNAPSHOT_RETENTION,
+  savedCopy: string | null = null
+): number {
   const snapshots = listStoredSnapshots(dbPath)
-  const kept = selectRetained(snapshots, Math.max(0, keep))
+  const kept = selectRetained(
+    snapshots.filter(({ kind }) => kind === 'pre-migration'),
+    Math.max(0, keep)
+  )
+  for (const { path } of snapshots
+    .filter(({ kind }) => kind === 'before-restore')
+    .sort((a, b) => Number(b.fileName === savedCopy) - Number(a.fileName === savedCopy))
+    .slice(0, BEFORE_RESTORE_RETENTION)) {
+    kept.add(path)
+  }
   let removed = 0
   for (const snapshot of snapshots) {
     if (kept.has(snapshot.path)) continue
@@ -272,6 +329,22 @@ function assertReadable(path: string, fromVersion: number): void {
 }
 
 /**
+ * Whether `fileName` is a listed snapshot that passes the check a restore runs
+ * before it writes anything. The startup recovery (#1739) asks first, so it
+ * can refuse an unreadable snapshot before it copies or replaces a file.
+ */
+export function isRestorableSnapshot(dbPath: string, fileName: string): boolean {
+  const snapshot = resolveSnapshot(dbPath, fileName)
+  if (!snapshot) return false
+  try {
+    assertReadable(snapshot.path, snapshot.fromVersion)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
  * Whether `dbPath` still holds something SQLite will open as an existing
  * database with a schema in it.
  *
@@ -282,9 +355,18 @@ function assertReadable(path: string, fromVersion: number): void {
  * operator's data (#428). So the emptiness has to be caught before anything
  * migrates the file.
  *
- * Deliberately cheap and deliberately not `integrity_check`: it reads the
- * header and `sqlite_master`, which is what a truncated or non-database file
- * fails, and says nothing about page-level integrity deeper in the file.
+ * Deliberately not `integrity_check`: it reads the header and `sqlite_master`,
+ * which is what a truncated or non-database file fails, and says nothing about
+ * page-level integrity deeper in the file.
+ *
+ * Opened in place, SQLite rewrites the index (`-shm`) and creates the sidecars
+ * it does not find, and the startup recovery keeps its copy of an unreadable
+ * file after this has run (#2403). So the probe opens a replica in a folder of
+ * its own: the file hard-linked, or copied in full where it cannot be linked,
+ * and each sidecar there copied. While no connection in this process has the
+ * file open, that leaves the file and its sidecars as they were. Where the
+ * replica cannot be built, or the files change while it is, the file is opened
+ * in place as it was before #2403.
  */
 export function isIntactDatabase(dbPath: string): boolean {
   let sizeBytes: number
@@ -296,12 +378,47 @@ export function isIntactDatabase(dbPath: string): boolean {
   }
   if (sizeBytes === 0) return false
 
-  // Same bookkeeping as `assertReadable`: only the sidecars this probe brings
-  // into existence are removed again.
-  const ours = DB_SIDECAR_SUFFIXES.filter((suffix) => !existsSync(`${dbPath}${suffix}`))
+  let folder: string | null = null
+  try {
+    let replica: string
+    try {
+      // SQLite reads the sidecars beside the file a symbolic link points at.
+      const source = realpathSync(dbPath)
+      removeCheckFolders(source)
+      const found = stateOf(source)
+      folder = mkdtempSync(`${source}${CHECK_FOLDER_INFIX}`)
+      replica = join(folder, basename(source))
+      try {
+        linkSync(source, replica)
+      } catch {
+        copyFileSync(source, replica)
+      }
+      for (const suffix of CHECKED_SIDECAR_SUFFIXES) {
+        copyIfPresent(`${source}${suffix}`, `${replica}${suffix}`)
+      }
+      // Files copied at different moments can make a database that reads look unreadable.
+      if (stateOf(source) !== found) throw new Error('the database changed while it was copied')
+    } catch (err) {
+      // No answer about the file, such as a full disk or a folder that cannot be written.
+      logger.info('db', 'db.intact_check_in_place', undefined, err)
+      return opensInPlace(dbPath)
+    }
+    return hasSchema(replica)
+  } finally {
+    try {
+      if (folder) rmSync(folder, { recursive: true, force: true })
+    } catch {
+      // A probe that cannot be tidied up says nothing about the file itself,
+      // and this function answers a question, so it must not throw.
+    }
+  }
+}
+
+// Read-only, so nothing reaches a linked file.
+function hasSchema(path: string): boolean {
   let probe: Database.Database | null = null
   try {
-    probe = new Database(dbPath, { readonly: true, fileMustExist: true })
+    probe = new Database(path, { readonly: true, fileMustExist: true })
     const { tables } = probe.prepare(`SELECT count(*) AS tables FROM sqlite_master`).get() as {
       tables: number
     }
@@ -311,11 +428,61 @@ export function isIntactDatabase(dbPath: string): boolean {
   } finally {
     try {
       probe?.close()
+    } catch {
+      // See `isIntactDatabase`.
+    }
+  }
+}
+
+// Same bookkeeping as `assertReadable`: only the sidecars this open brings into
+// existence are removed again.
+function opensInPlace(dbPath: string): boolean {
+  const ours = DB_SIDECAR_SUFFIXES.filter((suffix) => !existsSync(`${dbPath}${suffix}`))
+  try {
+    return hasSchema(dbPath)
+  } finally {
+    try {
       for (const suffix of ours) rmSync(`${dbPath}${suffix}`, { force: true })
     } catch {
-      // A probe that cannot be tidied up says nothing about the file itself,
-      // and this function answers a question, so it must not throw.
+      // See `isIntactDatabase`.
     }
+  }
+}
+
+// The size and modification time of the file and of each sidecar copied with it.
+function stateOf(source: string): string {
+  return ['', ...CHECKED_SIDECAR_SUFFIXES]
+    .map((suffix) => {
+      const stat = statSync(`${source}${suffix}`, { throwIfNoEntry: false })
+      return stat ? `${stat.size}:${stat.mtimeMs}` : 'none'
+    })
+    .join(' ')
+}
+
+function copyIfPresent(from: string, to: string): void {
+  try {
+    copyFileSync(from, to)
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err
+  }
+}
+
+// A check that stopped before it removed its folder leaves it behind, and no
+// other path removes it. Housekeeping: a folder that cannot be removed does not
+// change the answer.
+function removeCheckFolders(source: string): void {
+  const dir = dirname(source)
+  const prefix = `${basename(source)}${CHECK_FOLDER_INFIX}`
+  try {
+    for (const name of readdirSync(dir)) {
+      // Only a name `mkdtempSync` could have given: six letters or digits after the prefix.
+      if (!name.startsWith(prefix) || !/^[A-Za-z0-9]{6}$/.test(name.slice(prefix.length))) {
+        continue
+      }
+      rmSync(join(dir, name), { recursive: true, force: true })
+    }
+  } catch {
+    // See above.
   }
 }
 
@@ -383,6 +550,81 @@ export async function createPreMigrationSnapshot(
 }
 
 /**
+ * Thrown when the copy of the database a restore is about to replace could not
+ * be saved. `failure` is what the result tells the operator; the cause is for
+ * the log.
+ */
+export class BeforeRestoreCopyError extends Error {
+  readonly failure: DbRecoveryCopyFailure
+
+  constructor(failure: DbRecoveryCopyFailure, options?: { cause?: unknown }) {
+    super('Could not save a copy of the database before the restore', options)
+    this.name = 'BeforeRestoreCopyError'
+    this.failure = failure
+  }
+}
+
+// The mapping `UnreadableCopyError` uses for the startup window's copy.
+function copyFailure(err: unknown): DbRecoveryCopyFailure {
+  const code = (err as { code?: unknown } | null)?.code
+  if (code === 'ENOSPC') return 'disk-full'
+  if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') return 'no-permission'
+  return 'unknown'
+}
+
+/**
+ * Copy the database at `dbPath` into the snapshot directory as a before-restore
+ * copy (#1740), read it back, and only then give it its listable name. Prunes
+ * nothing: the caller prunes once the replacement is in place, so a restore
+ * that stops first leaves the previous before-restore copy where it was.
+ *
+ * A plain file copy, not `db.backup()`: it is synchronous, so the caller runs
+ * it after `emptyWalBeforeReplace()` has folded the WAL into the file and
+ * before it closes the connection, with nothing awaited in between. What is
+ * copied is then what the restore replaces.
+ */
+export function createBeforeRestoreCopy(
+  dbPath: string,
+  schemaVersion: number,
+  now: Date = new Date()
+): StoredSnapshot {
+  const dir = snapshotDirFor(dbPath)
+  const fileName = beforeRestoreFileName(schemaVersion, now)
+  const target = join(dir, fileName)
+  // Staged under a name the listing cannot match, as `createPreMigrationSnapshot` stages.
+  const partial = `${target}${PARTIAL_SUFFIX}`
+
+  try {
+    mkdirSync(dir, { recursive: true })
+    copyFileSync(dbPath, partial)
+    const fd = openSync(partial, 'r+')
+    try {
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    assertReadable(partial, schemaVersion)
+    renameSync(partial, target)
+  } catch (err) {
+    try {
+      rmSync(partial, { force: true })
+      rmSync(target, { force: true })
+    } catch {
+      // Nothing to add: the throw below carries the real cause.
+    }
+    throw new BeforeRestoreCopyError(copyFailure(err), { cause: err })
+  }
+
+  const copy = describe(dir, fileName)
+  if (!copy) {
+    throw new BeforeRestoreCopyError('unknown', {
+      cause: new Error(`${fileName} disappeared after it was written`)
+    })
+  }
+  return copy
+}
+
+/**
  * Remove the restore staging file beside `dbPath`, and its sidecars, if any are
  * there.
  *
@@ -412,12 +654,10 @@ function assertNoSidecar(path: string): void {
 }
 
 /**
- * Replace the live database file with a snapshot. Destructive and not
- * reversible: the database at `dbPath` is overwritten, and no copy of it is
- * kept anywhere. The retained snapshots are the safety net, and Settings →
- * Database → Utilities → Backup Database is how an operator keeps the current
- * state before restoring over it. The confirm dialog and the tester guide both
- * say so in as many words.
+ * Replace the live database file with a snapshot. The database at `dbPath` is
+ * overwritten, and this function keeps no copy of it. The Settings restore
+ * saves one first with `createBeforeRestoreCopy` (#1740), a listed snapshot the
+ * operator restores by hand like any other; nothing here rolls back to it.
  *
  * Earlier rounds of #413 kept the replaced database under a `.pre-restore`
  * name with a rollback that tried to undo a part-done swap. Five review rounds
@@ -427,7 +667,7 @@ function assertNoSidecar(path: string): void {
  * worse than no promise. Hence one staged copy, one rename, and no state to
  * get wrong.
  *
- * Irreversible is not the same as unrecoverable, though: the replacement is
+ * A failed restore is not an unrecoverable one, though: the replacement is
  * staged and renamed into place, so a restore that fails leaves `dbPath`
  * holding the previous database file rather than a piece of the snapshot.
  * That is narrower than "unchanged". The sidecars are removed before the
@@ -443,8 +683,17 @@ function assertNoSidecar(path: string): void {
  *
  * The caller owns the connection lifecycle: the database MUST already be
  * closed, and must be re-opened afterwards.
+ *
+ * `beforeReplace` runs once, after the snapshot is staged and before the first
+ * live file is removed or replaced. A caller that has to look at the database
+ * again does it there and stops the restore by throwing: the staged copy is
+ * cleared and the error is rethrown. Without it nothing is asked.
  */
-export function restoreSnapshotFile(dbPath: string, fileName: string): void {
+export function restoreSnapshotFile(
+  dbPath: string,
+  fileName: string,
+  beforeReplace?: () => void
+): void {
   // The enumerated listing is the allowlist — `resolveSnapshot` only matches
   // files it found in the snapshot directory, so an arbitrary path from the
   // renderer never reaches `copyFileSync`.
@@ -507,12 +756,50 @@ export function restoreSnapshotFile(dbPath: string, fileName: string): void {
     // or at the rename leaves that file without whatever committed transactions
     // its WAL still held. Normally there are none, since the caller closes the
     // connection first and a clean close checkpoints and deletes both.
+    beforeReplace?.()
     for (const suffix of DB_SIDECAR_SUFFIXES) rmSync(`${dbPath}${suffix}`, { force: true })
     renameSync(partial, dbPath)
   } catch (err) {
     // The staging file is the whole snapshot again on disk, so leaving it
     // behind doubles the database's footprint for no benefit. Non-throwing, so
     // its own failure cannot replace the error that stopped the restore.
+    clearRestorePartial(dbPath)
+    throw err
+  }
+}
+
+/**
+ * `restoreSnapshotFile`, for the startup recovery window (#2392): the same
+ * steps in the same order, each explained there, with the copy, the flush and
+ * `beforeReplace` awaited so that the window keeps answering while they run.
+ * Nothing is awaited between `beforeReplace` and the replace.
+ */
+export async function restoreSnapshotFileAsync(
+  dbPath: string,
+  fileName: string,
+  beforeReplace?: () => Promise<void>
+): Promise<void> {
+  const snapshot = resolveSnapshot(dbPath, fileName)
+  if (!snapshot) throw new Error(`Snapshot "${fileName}" was not found`)
+  clearRestorePartial(dbPath)
+  assertReadable(snapshot.path, snapshot.fromVersion)
+  const partial = `${dbPath}${RESTORE_PARTIAL_SUFFIX}`
+
+  try {
+    await copyFile(snapshot.path, partial)
+    assertNoSidecar(partial)
+    replaceGenerationsInFile(partial)
+    assertNoSidecar(partial)
+    const handle = await open(partial, 'r+')
+    try {
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+    await beforeReplace?.()
+    for (const suffix of DB_SIDECAR_SUFFIXES) rmSync(`${dbPath}${suffix}`, { force: true })
+    renameSync(partial, dbPath)
+  } catch (err) {
     clearRestorePartial(dbPath)
     throw err
   }

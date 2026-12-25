@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { mkdtempSync, rmSync, existsSync, chmodSync, readFileSync } from 'fs'
+import { mkdtempSync, mkdirSync, rmSync, existsSync, chmodSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { writeFileSync } from 'fs'
@@ -17,9 +17,12 @@ import {
   getDefaultSettings,
   onThemeChange,
   onEgressChange,
-  InvalidSettingsError
+  InvalidSettingsError,
+  recordLaunchedBrowserVersion,
+  setLaunchedBrowserExecutable
 } from '@main/services/settings'
 import { DEFAULT_TSA_URL } from '@shared/constants'
+import { PartialBirdbrainSettingsSchema } from '@shared/schemas'
 import { DEFAULT_UI_DENSITY, UI_DENSITIES, type UiDensity } from '@shared/types'
 
 describe('settings', () => {
@@ -195,6 +198,116 @@ describe('settings', () => {
       updateSettings({ egress: tor })
       expect(listener).toHaveBeenCalledTimes(2)
     })
+  })
+
+  describe('the launched browser settings (#1831)', () => {
+    const chromePath = '/opt/google/chrome/chrome'
+    const chosenPath = '/home/op/chrome-linux64/chrome'
+
+    function stored(): Record<string, unknown> {
+      return JSON.parse(readFileSync(settingsFile, 'utf-8')) as Record<string, unknown>
+    }
+
+    it('defaults to no chosen executable and no versions, also for an older file', () => {
+      expect(getSettings()).toMatchObject({
+        launchedBrowserExecutable: '',
+        launchedBrowserVersions: {}
+      })
+      writeFileSync(settingsFile, JSON.stringify({ operatorName: 'Matt' }), 'utf-8')
+      expect(getSettings()).toMatchObject({
+        operatorName: 'Matt',
+        launchedBrowserExecutable: '',
+        launchedBrowserVersions: {}
+      })
+      expect(loggerWarn).not.toHaveBeenCalled()
+    })
+
+    it('stores the chosen executable and the version each browser reported last', () => {
+      setLaunchedBrowserExecutable(chosenPath)
+      recordLaunchedBrowserVersion(chromePath, '149.0.7827.55')
+      recordLaunchedBrowserVersion(chosenPath, '150.0.7871.181')
+      recordLaunchedBrowserVersion(chromePath, '151.0.7900.10')
+      const versions = { [chromePath]: '151.0.7900.10', [chosenPath]: '150.0.7871.181' }
+      expect(getSettings()).toMatchObject({
+        launchedBrowserExecutable: chosenPath,
+        launchedBrowserVersions: versions
+      })
+      expect(stored()).toMatchObject({
+        launchedBrowserExecutable: chosenPath,
+        launchedBrowserVersions: versions
+      })
+      setLaunchedBrowserExecutable('')
+      expect(getSettings().launchedBrowserExecutable).toBe('')
+    })
+
+    it('keeps both through an update that does not name them', () => {
+      setLaunchedBrowserExecutable(chosenPath)
+      recordLaunchedBrowserVersion(chromePath, '149.0.7827.55')
+      updateSettings({ operatorName: 'Matt' })
+      expect(getSettings()).toMatchObject({
+        operatorName: 'Matt',
+        launchedBrowserExecutable: chosenPath,
+        launchedBrowserVersions: { [chromePath]: '149.0.7827.55' }
+      })
+    })
+
+    it('reads stored values that do not parse as none, keeping every other setting', () => {
+      writeFileSync(
+        settingsFile,
+        JSON.stringify({
+          operatorName: 'Matt',
+          tsaEnabled: false,
+          launchedBrowserExecutable: 42,
+          launchedBrowserVersions: { [chromePath]: 149 }
+        }),
+        'utf-8'
+      )
+      expect(getSettings()).toMatchObject({
+        operatorName: 'Matt',
+        tsaEnabled: false,
+        launchedBrowserExecutable: '',
+        launchedBrowserVersions: {}
+      })
+      expect(loggerWarn).not.toHaveBeenCalled()
+    })
+
+    // Main spawns the chosen executable, so only a main-process caller may set it.
+    it('does not let a settings edit write either key', () => {
+      setLaunchedBrowserExecutable(chosenPath)
+      recordLaunchedBrowserVersion(chromePath, '149.0.7827.55')
+      updateSettings({
+        operatorName: 'Matt',
+        launchedBrowserExecutable: '/tmp/not-a-browser',
+        launchedBrowserVersions: { '/tmp/not-a-browser': '999.0.0.0' }
+      })
+      expect(getSettings()).toMatchObject({
+        operatorName: 'Matt',
+        launchedBrowserExecutable: chosenPath,
+        launchedBrowserVersions: { [chromePath]: '149.0.7827.55' }
+      })
+      expect(stored().launchedBrowserExecutable).toBe(chosenPath)
+    })
+
+    it.skipIf(process.getuid?.() === 0)(
+      'holds a launch version for the session when the file cannot be read',
+      () => {
+        updateSettings({ operatorName: 'Matt' })
+        chmodSync(settingsFile, 0o000)
+        try {
+          recordLaunchedBrowserVersion(chromePath, '149.0.7827.55')
+          expect(getSettings().launchedBrowserVersions).toEqual({ [chromePath]: '149.0.7827.55' })
+          expect(loggerWarn).toHaveBeenCalledWith(
+            'settings',
+            'settings.unreadable_write_refused',
+            undefined,
+            expect.anything()
+          )
+        } finally {
+          chmodSync(settingsFile, 0o600)
+        }
+        expect(stored().launchedBrowserVersions).toEqual({})
+      }
+    )
   })
 
   it('returns default settings when no file exists', () => {
@@ -476,6 +589,22 @@ describe('settings', () => {
         }
       )
 
+      // The fail-closed notice's label (notify.ts) states the Egress clause conditionally,
+      // because the warning comes back after the operator has chosen one.
+      it('logs the fail-closed warning again after an Egress is chosen, timestamping still off', () => {
+        // A directory at the settings path fails every read, with no chmod for root to bypass.
+        mkdirSync(settingsFile)
+        updateSettings({ egress: { kind: 'direct' } })
+        loggerWarn.mockClear()
+        expect(getSettings()).toMatchObject({ tsaEnabled: false, egress: { kind: 'direct' } })
+        expect(loggerWarn).toHaveBeenCalledWith(
+          'settings',
+          'settings.unreadable_timestamping_fail_closed',
+          undefined,
+          expect.anything()
+        )
+      })
+
       it.skipIf(process.getuid?.() === 0)(
         'keeps a held opt-out after the file becomes readable again',
         () => {
@@ -510,6 +639,113 @@ describe('settings', () => {
     updateSettings({ ignoredUrlPatterns: ['*.google.com', '*.bing.com'] })
     const settings = getSettings()
     expect(settings.ignoredUrlPatterns).toEqual(['*.google.com', '*.bing.com'])
+  })
+
+  // #724. Known answers for the global list's edit seam: the grammar
+  // validateIgnorePattern applies to the per-case list, plus surrounding
+  // whitespace, which validateIgnorePattern trims and matchIgnoredUrl does not.
+  describe('a new ignored URL pattern the matcher cannot use', () => {
+    it.each([
+      ['an uncompilable regex', '/[/', 'ignoredUrlPatterns.1: Invalid regular expression'],
+      ['a URL path read as a regex with bad flags', '/some/path', 'ignoredUrlPatterns.1: '],
+      ['an empty pattern', '', 'ignoredUrlPatterns.1: Pattern is empty'],
+      [
+        'a regex with a trailing space',
+        '/example/ ',
+        'ignoredUrlPatterns.1: Pattern has leading or trailing whitespace'
+      ],
+      [
+        'a substring with a leading space',
+        ' example.com',
+        'ignoredUrlPatterns.1: Pattern has leading or trailing whitespace'
+      ]
+    ])('refuses %s and keeps the stored list', (_name, pattern, message) => {
+      updateSettings({ ignoredUrlPatterns: ['a.com'] })
+      const before = readFileSync(settingsFile, 'utf-8')
+      expect(() => updateSettings({ ignoredUrlPatterns: ['a.com', pattern] })).toThrow(message)
+      expect(() => updateSettings({ ignoredUrlPatterns: ['a.com', pattern] })).toThrow(
+        InvalidSettingsError
+      )
+      expect(readFileSync(settingsFile, 'utf-8')).toBe(before)
+    })
+
+    it.each(['facebook.com', '*.bank.com*', 'exa?ple.com', '/^https:/i', '/(a+)+$/'])(
+      'accepts %j as before',
+      (pattern) => {
+        updateSettings({ ignoredUrlPatterns: [pattern] })
+        expect(getSettings().ignoredUrlPatterns).toEqual([pattern])
+      }
+    )
+
+    it('keeps one stored before the check, and still saves other settings', () => {
+      writeFileSync(settingsFile, JSON.stringify({ ignoredUrlPatterns: ['a.com', '/[/'] }))
+      expect(getSettings().ignoredUrlPatterns).toEqual(['a.com', '/[/'])
+      updateSettings({ theme: 'light' })
+      expect(getSettings()).toMatchObject({ theme: 'light', ignoredUrlPatterns: ['a.com', '/[/'] })
+    })
+
+    it('saves a new pattern alongside one stored before the check', () => {
+      writeFileSync(settingsFile, JSON.stringify({ ignoredUrlPatterns: ['/[/'] }))
+      updateSettings({ ignoredUrlPatterns: ['/[/', 'b.com'] })
+      expect(getSettings().ignoredUrlPatterns).toEqual(['/[/', 'b.com'])
+    })
+
+    // Every removal leaves the others stored, so each save still holds unusable ones.
+    it('removes several stored before the check one at a time', () => {
+      const stored = ['/admin/users', '/[/', '/example/ ']
+      writeFileSync(settingsFile, JSON.stringify({ ignoredUrlPatterns: stored }))
+      for (let left = stored.length - 1; left >= 0; left--) {
+        updateSettings({ ignoredUrlPatterns: stored.slice(0, left) })
+        expect(getSettings().ignoredUrlPatterns).toEqual(stored.slice(0, left))
+      }
+    })
+
+    it('refuses one stored before the check once it has been removed', () => {
+      writeFileSync(settingsFile, JSON.stringify({ ignoredUrlPatterns: ['a.com', '/[/'] }))
+      updateSettings({ ignoredUrlPatterns: ['a.com'] })
+      expect(() => updateSettings({ ignoredUrlPatterns: ['a.com', '/[/'] })).toThrow(
+        'ignoredUrlPatterns.1: Invalid regular expression'
+      )
+      expect(getSettings().ignoredUrlPatterns).toEqual(['a.com'])
+    })
+
+    // The exemption is per stored entry, so a second copy of a stored one is a new pattern.
+    it('refuses a second copy of one stored before the check', () => {
+      writeFileSync(settingsFile, JSON.stringify({ ignoredUrlPatterns: ['/[/'] }))
+      expect(() => updateSettings({ ignoredUrlPatterns: ['/[/', '/[/'] })).toThrow(
+        'ignoredUrlPatterns.1: Invalid regular expression'
+      )
+      expect(getSettings().ignoredUrlPatterns).toEqual(['/[/'])
+    })
+
+    it('keeps two copies stored before the check, and refuses a third', () => {
+      const stored = ['/[/', 'a.com', '/[/']
+      writeFileSync(settingsFile, JSON.stringify({ ignoredUrlPatterns: stored }))
+      updateSettings({ ignoredUrlPatterns: [...stored, 'b.com'] })
+      expect(getSettings().ignoredUrlPatterns).toEqual([...stored, 'b.com'])
+      expect(() => updateSettings({ ignoredUrlPatterns: [...stored, 'b.com', '/[/'] })).toThrow(
+        'ignoredUrlPatterns.4: Invalid regular expression'
+      )
+    })
+
+    it('names every new pattern it refuses in one message', () => {
+      updateSettings({ ignoredUrlPatterns: ['a.com'] })
+      expect(() => updateSettings({ ignoredUrlPatterns: ['', 'a.com', ' b.com'] })).toThrow(
+        'Invalid settings: ignoredUrlPatterns.0: Pattern is empty; ' +
+          'ignoredUrlPatterns.2: Pattern has leading or trailing whitespace'
+      )
+    })
+
+    // A file the schema rejects loads as defaults, so nothing in it is exempt.
+    it('exempts nothing held in a file the schema rejects', () => {
+      const contents = JSON.stringify({ ignoredUrlPatterns: ['/[/'], captureScreenshots: 'yes' })
+      writeFileSync(settingsFile, contents)
+      expect(getSettings().ignoredUrlPatterns).toEqual([])
+      expect(() => updateSettings({ ignoredUrlPatterns: ['/[/'] })).toThrow(
+        'ignoredUrlPatterns.0: Invalid regular expression'
+      )
+      expect(readFileSync(settingsFile, 'utf-8')).toBe(contents)
+    })
   })
 
   it('returns empty operatorName by default', () => {
@@ -691,6 +927,47 @@ describe('settings', () => {
       expect(settings.theme).toBe('light')
     })
   })
+
+  describe('the Chain of custody section preference', () => {
+    it('defaults to closed, with no settings file and in the defaults', () => {
+      expect(getDefaultSettings().custodySectionOpen).toBe(false)
+      expect(getSettings().custodySectionOpen).toBe(false)
+    })
+
+    it('is written to the file and read back, and survives an update that does not name it', () => {
+      updateSettings({ custodySectionOpen: true })
+      expect(JSON.parse(readFileSync(settingsFile, 'utf-8')).custodySectionOpen).toBe(true)
+      expect(getSettings().custodySectionOpen).toBe(true)
+
+      updateSettings({ theme: 'light' })
+      expect(getSettings().custodySectionOpen).toBe(true)
+
+      updateSettings({ custodySectionOpen: false })
+      expect(JSON.parse(readFileSync(settingsFile, 'utf-8')).custodySectionOpen).toBe(false)
+      expect(getSettings().custodySectionOpen).toBe(false)
+    })
+
+    it('reads closed from a settings file written before the key existed', () => {
+      writeFileSync(settingsFile, JSON.stringify({ theme: 'light' }), 'utf-8')
+      const settings = getSettings()
+      expect(settings.custodySectionOpen).toBe(false)
+      expect(settings.theme).toBe('light')
+    })
+
+    it('is closed where the schema fills in a key the input left out', () => {
+      expect(PartialBirdbrainSettingsSchema.parse({}).custodySectionOpen).toBe(false)
+      expect(
+        PartialBirdbrainSettingsSchema.parse({ custodySectionOpen: true }).custodySectionOpen
+      ).toBe(true)
+    })
+
+    it('rejects a value that is not a boolean, and stores nothing', () => {
+      expect(() => updateSettings({ custodySectionOpen: 'open' as unknown as boolean })).toThrow(
+        /Invalid settings: custodySectionOpen/
+      )
+      expect(existsSync(settingsFile)).toBe(false)
+    })
+  })
 })
 
 // initSettings mutates the module-level defaults, which is deliberate — it is
@@ -749,6 +1026,59 @@ describe('initSettings and the fresh-install latch', () => {
     expect(seeded).not.toHaveProperty('openRouterApiKey')
     expect(seeded).not.toHaveProperty('defaultModel')
     expect(seeded).not.toHaveProperty('analysisSystemPrompt')
+  })
+
+  // #724: a pattern stored before the edit seam validated is kept, and init
+  // records how many there are, once, without the patterns themselves.
+  it('logs the stored ignored URL patterns validateIgnorePattern refuses', async () => {
+    writeFileSync(
+      join(tempDir, 'settings.json'),
+      JSON.stringify({ ignoredUrlPatterns: ['a.com', '/[/', '/some/path'] }),
+      'utf-8'
+    )
+    loggerWarn.mockClear()
+    const { initSettings, getSettings: read } = await load()
+    initSettings(tempDir)
+    expect(loggerWarn).toHaveBeenCalledTimes(1)
+    expect(loggerWarn).toHaveBeenCalledWith('settings', 'settings.ignore_patterns_invalid', {
+      count: 2
+    })
+    expect(read().ignoredUrlPatterns).toEqual(['a.com', '/[/', '/some/path'])
+  })
+
+  // The matcher does not trim, so a stored pattern with a space at either end excludes
+  // nothing either, and is counted with the ones validateIgnorePattern refuses.
+  it('counts a stored ignored URL pattern with a space at either end', async () => {
+    const stored = ['a.com', '/example/ ', ' example.com', '/[/', '']
+    writeFileSync(
+      join(tempDir, 'settings.json'),
+      JSON.stringify({ ignoredUrlPatterns: stored }),
+      'utf-8'
+    )
+    loggerWarn.mockClear()
+    const { initSettings, getSettings: read } = await load()
+    initSettings(tempDir)
+    expect(loggerWarn).toHaveBeenCalledTimes(1)
+    expect(loggerWarn).toHaveBeenCalledWith('settings', 'settings.ignore_patterns_invalid', {
+      count: 4
+    })
+    expect(read().ignoredUrlPatterns).toEqual(stored)
+  })
+
+  it.each([
+    ['every stored pattern is valid', JSON.stringify({ ignoredUrlPatterns: ['a.com'] })],
+    ['the file will not parse', '{"ignoredUrlPatterns": ['],
+    ['the file fails the schema', JSON.stringify({ ignoredUrlPatterns: 'a.com' })]
+  ])('logs nothing about ignored URL patterns when %s', async (_name, contents) => {
+    writeFileSync(join(tempDir, 'settings.json'), contents, 'utf-8')
+    loggerWarn.mockClear()
+    const { initSettings } = await load()
+    initSettings(tempDir)
+    expect(loggerWarn).not.toHaveBeenCalledWith(
+      'settings',
+      'settings.ignore_patterns_invalid',
+      expect.anything()
+    )
   })
 
   it('does not throw when the settings directory cannot be written', async () => {

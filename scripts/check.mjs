@@ -66,7 +66,16 @@ const DEPENDENCY_METADATA = ['package.json', 'pnpm-lock.yaml']
 const BOUNDARY_CONFIG = ['.dependency-cruiser.cjs', 'tsconfig.boundaries.json', 'tsconfig.json']
 const TEST_ROOTS = ['src/', 'tests/', 'extension/', 'scripts/', 'e2e/']
 const GRAPH_ROOTS = ['src/', 'extension/src/', 'tests/', 'e2e/']
-const WHOLE_SUITE_INPUTS = [/^vitest\.config\.ts$/, /^tests\/setup\//, /^pnpm-lock\.yaml$/]
+// The last three decide which test files a shard holds and how the suite's coverage is counted,
+// which a run of only the tests that import them does not show.
+const WHOLE_SUITE_INPUTS = [
+  /^vitest\.config\.ts$/,
+  /^tests\/setup\//,
+  /^pnpm-lock\.yaml$/,
+  /^scripts\/shard-v8-coverage-provider\.ts$/,
+  /^scripts\/weighted-shard-sequencer\.ts$/,
+  /^scripts\/ci\/shard-plan\.mjs$/
+]
 const isWholeSuiteInput = (path) =>
   WHOLE_SUITE_INPUTS.some((pattern) => pattern.test(path)) ||
   (path.startsWith('tests/') && !CODE_FILE.test(path))
@@ -76,6 +85,7 @@ const isWholeSuiteInput = (path) =>
 const ESLINT = join('node_modules', 'eslint', 'bin', 'eslint.js')
 const TSC = join('node_modules', 'typescript', 'bin', 'tsc')
 const ELECTRON = join('node_modules', 'electron', 'cli.js')
+const SUITE_LOCK = join('scripts', 'test-suite-lock.mjs')
 
 export const LEFT_TO_PREFLIGHT = 'build, extension build, coverage thresholds, diff coverage'
 
@@ -167,7 +177,8 @@ export const planChecks = (changes, { mergeBase, projects }) => {
         ? `whole suite, ${suiteInput} changed`
         : `whole suite, ${deletedCode[0].path} was deleted or renamed`,
       command: 'node',
-      args: [...vitest, 'run'],
+      // A whole-suite run takes the same lock as pnpm test:coverage (docs/agents/testing.md).
+      args: [SUITE_LOCK, process.execPath, ...vitest, 'run'],
       describe: describeVitest
     })
   } else if (testable.length > 0) {
@@ -276,6 +287,18 @@ export const formatSummary = ({ base, mergeBase, changedCount, results }) => {
   return lines.join('\n') + '\n'
 }
 
+// The suite lock's lines reach the console as they arrive, so a run waiting on another worktree
+// says why it is slow; all other output waits for the summary.
+export const LIVE_PREFIX = 'test-suite-lock: '
+export const liveLines = (write) => {
+  let partial = ''
+  return (chunk) => {
+    const lines = (partial + chunk).split('\n')
+    partial = lines.pop()
+    for (const line of lines) if (line.startsWith(LIVE_PREFIX)) write(`${line}\n`)
+  }
+}
+
 const runCheck = (check, { cwd, env }) =>
   new Promise((settle) => {
     const started = Date.now()
@@ -290,8 +313,12 @@ const runCheck = (check, { cwd, env }) =>
       stdio: ['ignore', 'pipe', 'pipe']
     })
     let output = ''
+    const relay = liveLines((line) => process.stderr.write(line))
     child.stdout.on('data', (chunk) => (output += chunk))
-    child.stderr.on('data', (chunk) => (output += chunk))
+    child.stderr.on('data', (chunk) => {
+      output += chunk
+      relay(chunk)
+    })
     const finish = (exitCode) => {
       const ms = Date.now() - started
       const detail = check.describe?.(output)

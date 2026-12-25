@@ -64,7 +64,10 @@ async function endOf(page: Page, url: string): Promise<ActivityEvent> {
   const handle = await page.waitForFunction(
     (target) => {
       const w = window as unknown as { activity: ActivityEvent[] }
-      return w.activity.find((e) => e.url === target && e.type !== 'received') ?? null
+      return (
+        w.activity.find((e) => e.url === target && e.type !== 'queued' && e.type !== 'received') ??
+        null
+      )
     },
     url,
     { timeout: 90000 }
@@ -156,7 +159,9 @@ test.describe('Recapture through the Egress', () => {
       method: 'background',
       egressKind: 'proxy',
       egressLabel: 'E2E SOCKS',
-      schemaVersion: 5
+      // A background entry also carries the capture engine's inventory, a
+      // schema-6 field.
+      schemaVersion: 6
     })
     expect(String(entry.userAgent)).toContain('Electron/')
     // The record names the kind and the label, never where the proxy is.

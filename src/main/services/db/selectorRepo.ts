@@ -1,9 +1,15 @@
 import { v4 as uuid } from 'uuid'
-import type { Selector, ActiveCaseSelectors, SelectorMatchExportRow } from '@shared/types'
-import { isSelectorOrigin } from '@shared/types'
+import type {
+  Selector,
+  ActiveCaseSelectors,
+  MatchOrigin,
+  SelectorMatchExportRow
+} from '@shared/types'
+import { isMatchOrigin, isSelectorOrigin } from '@shared/types'
 import type { CreateSelectorParams, UpdateSelectorParams } from '@shared/ipc'
-import { safeRegexTest } from '@main/services/safeRegex'
+import { selectorMatchesText } from '@main/services/selectorMatch'
 import { getDb, type ImportCtx } from '@main/services/db/core'
+import { importedRowCheck } from '@main/services/db/workingRowRepo'
 
 export function listSelectors(caseId: string): Selector[] {
   const rows = getDb()
@@ -18,7 +24,17 @@ export function getSelector(id: string): Selector | undefined {
   return row ? rowToSelector(row) : undefined
 }
 
+// An empty pattern is a substring of every text, so the Selector would match
+// every capture in the case. The single-create IPC handler refuses one too;
+// this is the backstop for every caller, bulk create included (#877).
+function refuseEmptyPattern(pattern: unknown): void {
+  if (typeof pattern !== 'string' || pattern.trim() === '') {
+    throw new Error('A selector needs a pattern')
+  }
+}
+
 export function createSelector(params: CreateSelectorParams): Selector {
+  refuseEmptyPattern(params.pattern)
   const id = uuid()
   const now = new Date().toISOString()
   getDb()
@@ -50,6 +66,7 @@ function originOrNull(origin: unknown): string | null {
 
 export function bulkCreateSelectors(params: CreateSelectorParams[]): Selector[] {
   if (params.length === 0) return []
+  for (const p of params) refuseEmptyPattern(p.pattern)
   const d = getDb()
   const now = new Date().toISOString()
   const insert = d.prepare(
@@ -139,15 +156,11 @@ export function listActiveSelectors(caseId?: string): ActiveCaseSelectors[] {
 
 // --- Selector Matches ---
 
-// Single source of truth for "does this selector hit this text". Never throws:
-// the regex path delegates to safeRegexTest (which catches invalid patterns and
-// timeouts and returns false); the substring path is plain JS.
-function selectorMatchesText(selector: Selector, text: string): boolean {
-  if (selector.isRegex) {
-    return safeRegexTest(selector.pattern, 'gi', text)
-  }
-  return text.toLowerCase().includes(selector.pattern.toLowerCase())
-}
+// OR IGNORE keeps a row that already exists as it was: a later pass that finds
+// the same match again leaves the first matched_at and match_origin in place,
+// because the match was first found then (#1069).
+const INSERT_MATCH = `INSERT OR IGNORE INTO selector_matches
+  (selector_id, capture_id, matched_at, match_origin) VALUES (?, ?, ?, ?)`
 
 /**
  * @internal - Used only by selectorLifecycle.runActiveSelectorsForCapture.
@@ -160,15 +173,14 @@ export function matchSelectorsForCapture(
 ): void {
   const selectors = listSelectors(caseId)
   const d = getDb()
-  const insertStmt = d.prepare(
-    'INSERT OR IGNORE INTO selector_matches (selector_id, capture_id) VALUES (?, ?)'
-  )
+  const insertStmt = d.prepare(INSERT_MATCH)
+  const matchedAt = new Date().toISOString()
 
   const run = d.transaction(() => {
     for (const sel of selectors) {
       if (!sel.enabled) continue
       if (selectorMatchesText(sel, textContent)) {
-        insertStmt.run(sel.id, captureId)
+        insertStmt.run(sel.id, captureId, matchedAt, 'capture-time')
       }
     }
   })
@@ -183,20 +195,20 @@ export function matchSelectorsForCapture(
  */
 export function matchSelectorAgainstCaptures(
   selectorId: string,
-  captureTexts: Array<{ captureId: string; text: string }>
+  captureTexts: Array<{ captureId: string; text: string }>,
+  origin: MatchOrigin
 ): void {
   const sel = getSelector(selectorId)
   if (!sel) return
 
   const d = getDb()
-  const insertStmt = d.prepare(
-    'INSERT OR IGNORE INTO selector_matches (selector_id, capture_id) VALUES (?, ?)'
-  )
+  const insertStmt = d.prepare(INSERT_MATCH)
+  const matchedAt = new Date().toISOString()
 
   const run = d.transaction(() => {
     for (const { captureId, text } of captureTexts) {
       if (selectorMatchesText(sel, text)) {
-        insertStmt.run(selectorId, captureId)
+        insertStmt.run(selectorId, captureId, matchedAt, origin)
       }
     }
   })
@@ -399,11 +411,32 @@ export function importSelectorRows(rows: Record<string, unknown>[], ctx: ImportC
   }
 }
 
+// The form every write site stores: `new Date().toISOString()`.
+function isMatchedAt(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const time = new Date(value)
+  return !Number.isNaN(time.getTime()) && time.toISOString() === value
+}
+
+// Keeps the provenance the archive carries rather than stamping the import: the
+// match was found when and how the exporter recorded it. A row from an archive
+// written before schemaVersion 16 carries neither key and lands NULL in both.
+// Each value is checked on its own, and one the app does not write, such as a
+// hand-edited time or origin, lands NULL too.
 export function importSelectorMatchRows(rows: Record<string, unknown>[], ctx: ImportCtx): void {
   const insert = getDb().prepare(
-    'INSERT INTO selector_matches (selector_id, capture_id) VALUES (?, ?)'
+    `INSERT INTO selector_matches (selector_id, capture_id, matched_at, match_origin)
+     VALUES (?, ?, ?, ?)`
   )
+  const inCase = importedRowCheck('captures', ctx, 'An archived selector match')
   for (const sm of rows) {
-    insert.run(ctx.mapId(sm.selector_id as string), ctx.mapId(sm.capture_id as string))
+    const captureId = ctx.mapId(sm.capture_id as string)
+    inCase(captureId, 'Capture')
+    insert.run(
+      ctx.mapId(sm.selector_id as string),
+      captureId,
+      isMatchedAt(sm.matched_at) ? sm.matched_at : null,
+      isMatchOrigin(sm.match_origin) ? sm.match_origin : null
+    )
   }
 }

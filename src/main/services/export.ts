@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'fs'
+import { existsSync, readdirSync, writeFileSync } from 'fs'
 import { createHash } from 'crypto'
 import { join } from 'path'
 import * as caseRepo from '@main/services/db/caseRepo'
@@ -11,20 +11,41 @@ import {
 import { listDerivedFilesForCase } from '@main/services/db/derivedFileRepo'
 import { verifyCaseDerivedFiles, verifyExhibit } from '@main/services/exhibits'
 import * as noteRepo from '@main/services/db/noteRepo'
+import { casePins } from '@main/services/db/pinNoteRepo'
 import * as waybackRefRepo from '@main/services/db/waybackRefRepo'
 import { getStorageRoot } from '@main/services/storage'
-import { defaultCaptureStore } from '@main/services/captureStore'
-import type { CaptureLifecycle } from '@main/services/captureLifecycle'
-import { getAnnotations } from '@main/services/annotations'
-import { burnAnnotations } from '@main/services/burnAnnotations'
+import { defaultCaptureStore, STAGING_SUBDIRECTORY } from '@main/services/captureStore'
+import { IpcFailure } from '@main/ipcWrap'
+import type { AnnotationGroup } from '@shared/annotationGroups'
+import {
+  acceptedEntries,
+  acquiredIds,
+  confirmedIdResolver,
+  type CaptureLifecycle
+} from '@main/services/captureLifecycle'
+import {
+  getAnnotationsByAuthor,
+  listAnnotatedCaptureIds,
+  type AuthorAnnotations
+} from '@main/services/annotations'
+import {
+  annotateScreenshot,
+  covers,
+  planAnnotations,
+  summarizeAnnotations
+} from '@main/services/reportAnnotations'
+import { THUMBNAIL_DERIVATION } from '@main/services/exhibitBackfill'
 import { getSettings } from '@main/services/settings'
 import { getInstallationId } from '@main/services/installationId'
 import { getPublicKeyPem } from '@main/services/signingKey'
 import {
   appendManifestEntry,
   createArtifactAccumulator,
+  importEntriesOf,
   initManifest,
+  MIN_READER_SCHEMA_VERSION,
   packageHash as computePackageHash,
+  readEntries,
   readManifestSnapshot,
   readSharedCaseSnapshot,
   rollbackManifestEntry
@@ -36,52 +57,68 @@ import type {
   ManifestSnapshot,
   SharedCaseSnapshot
 } from '@main/services/manifest'
-import { createStoredZip } from '@main/services/zip'
+import { writeStoredZip } from '@main/services/zip'
+import { readPackageFile } from '@main/services/packageFile'
 import { getTsaTrustBundle } from '@main/services/tsaTrust'
 import {
   buildTrustedTimeIndexFromEntries,
   extractTimestampTokenCertificatesPem,
   SHARED_CASE_SCHEMA_VERSION,
-  stampFor
+  verifyManifestChainText
 } from '@shared/verify'
 import type { SharedCaseMember } from '@shared/verify'
+import { PACKAGE_ROOT_FILES } from '../../packages/evidence-package-layout/index'
 import {
-  PACKAGE_ROOT_FILES,
-  capturePagePath,
-  derivedFilePackagePath,
-  exhibitPackageDirectory,
-  exhibitPackagePath,
-  screenshotPath as packagedScreenshotPath,
-  timestampTokenPath
-} from '../../packages/evidence-package-layout/index'
+  decidePackageContents,
+  readOnce,
+  type DerivedFileContents,
+  type PackageByteSource,
+  type PackageContents
+} from '../../packages/evidence-package-contents/index'
 import type { TrustedTimeResult } from '@shared/verify'
-import { buildCertification, type SigningKeyRange } from '@main/services/certification'
+import {
+  buildCertification,
+  type CertificationCaptureInput,
+  type SigningKeyRange
+} from '@main/services/certification'
 import { resolveToolVersion } from '@main/services/toolVersion'
-import { buildHtmlReport } from '@main/services/reportHtml'
+import {
+  buildHtmlReport,
+  resolveCaptureEngineFacts,
+  resolveLinkSources
+} from '@main/services/reportHtml'
 import type {
+  CaptureEngineEntry,
   EntrySignatureStatus,
   ExportDerivedFile,
   ExportFileExhibit,
   ExportSharedCase,
   ExportSharedCaseMember,
-  PackagedArtifacts,
+  LinkSourceEntry,
   ReportData
 } from '@main/services/reportHtml'
-import { VERIFY_RUNBOOK } from '@main/services/verifyRunbook'
+import { buildVerifyRunbook } from '@main/services/verifyRunbook'
 import { VERIFY_SCRIPT } from '@main/services/verifyScript'
 import { EVIDENCE_INDEX_SCHEMA_VERSION, WORKING_COPY_MARKER_FILENAME } from '@shared/schemas'
+import { MANIFEST_FILENAME, MANIFEST_SCHEMA_VERSION } from '@shared/constants'
 import { extractNoteMentions } from '@shared/noteDoc'
 import type {
   Capture,
+  DeletedCaptureSite,
+  DeletedCaptureSummary,
   DerivedFile,
-  DerivedFileVerification,
   Exhibit,
   ExhibitVerification,
+  ExportDialogPreflight,
   ExportOptions,
   ExportPreflight,
   HashVerification,
+  AnnotationPin,
   Note,
-  TrustedTime
+  TrustedTime,
+  UndrawnAgreement,
+  UndrawnAnnotation,
+  UndrawnCapture
 } from '@shared/types'
 
 // The report renderer owns this shape. Aliasing rather than restating it keeps
@@ -104,6 +141,45 @@ function caseEntriesOf(
     .filter(([id]) => id !== verification.localInstallationId)
     .flatMap(([, accepted]) => accepted)
   return [...manifest.entries, ...remote]
+}
+
+/**
+ * The capture engine's fields per Capture, from the snapshot the package is
+ * built from. The local chain is verified over that same read, as
+ * readCaptureEntryAt does, so no earlier verification of a separate read
+ * vouches for values written in between. Another member's entries are the
+ * accepted entries of a chain the Shared Case walk verified (caseEntriesOf).
+ */
+export function resolveExportCaptureEngine(
+  manifest: ManifestSnapshot,
+  sharedCase: SharedCaseSnapshot
+): Map<string, CaptureEngineEntry> {
+  const localVerified = verifyManifestChainText(manifest.jsonl.toString('utf-8'), {
+    publicKeyPem: getPublicKeyPem()
+  }).valid
+  const remote = caseEntriesOf(manifest, sharedCase).slice(manifest.entries.length)
+  return new Map([
+    ...resolveCaptureEngineFacts(manifest.entries, localVerified),
+    ...resolveCaptureEngineFacts(remote, true)
+  ])
+}
+
+/**
+ * A link Capture's source per Capture (ADR-0040), from the same snapshot and over the same
+ * chain verdicts as resolveExportCaptureEngine, so a row edit never reaches the report.
+ */
+export function resolveExportLinkSources(
+  manifest: ManifestSnapshot,
+  sharedCase: SharedCaseSnapshot
+): Map<string, LinkSourceEntry> {
+  const localVerified = verifyManifestChainText(manifest.jsonl.toString('utf-8'), {
+    publicKeyPem: getPublicKeyPem()
+  }).valid
+  const remote = caseEntriesOf(manifest, sharedCase).slice(manifest.entries.length)
+  return new Map([
+    ...resolveLinkSources(manifest.entries, localVerified),
+    ...resolveLinkSources(remote, true)
+  ])
 }
 
 function exportSharedCaseMember(member: SharedCaseMember): ExportSharedCaseMember {
@@ -147,35 +223,6 @@ export function resolveExportSharedCase(
     })),
     chainPaths: sharedCase.chains.map((chain) => chain.path)
   }
-}
-
-/** evidence.json keeps this as a list; an Exhibit has at most one token path. */
-function packagedTimestampTokenPaths(byHash: Map<string, string>, contentHash: string): string[] {
-  const path = byHash.get(contentHash)
-  return path ? [path] : []
-}
-
-/**
- * What a timestamp token can be packaged for: any Exhibit, by its Content Hash
- * (X26). A committed attachment runs the same RFC 3161 path a Capture does, so
- * its token is packaged and bound the same way — dropping it, which this did
- * before #1156, left the chain asserting a trusted time whose token the package
- * did not enclose.
- */
-interface TokenSubject {
-  id: string
-  contentHash: string
-}
-
-function tokenSubjects(
-  captures: Capture[],
-  exhibits: Array<{ id: string; contentHash: string }>,
-  chainIdOf: (id: string) => string
-): TokenSubject[] {
-  return [
-    ...captures.map((capture) => ({ id: chainIdOf(capture.id), contentHash: capture.hash })),
-    ...exhibits.map((exhibit) => ({ id: chainIdOf(exhibit.id), contentHash: exhibit.contentHash }))
-  ]
 }
 
 interface ManifestTimestampEntry {
@@ -272,6 +319,26 @@ export function resolveExportTrustedTime(
 }
 
 /**
+ * Pairs each capture with its trusted-time resolution for certification.html,
+ * which accepts no capture without one (#1110). resolveExportTrustedTime sets an
+ * entry for every capture it is given, and generateReport gives it the list it
+ * packages, so an absent entry is a broken invariant: refuse rather than
+ * certify a state nothing resolved.
+ */
+export function pairCapturesWithTrustedTime(
+  captures: Capture[],
+  byCaptureId: Map<string, TrustedTimeResult>
+): CertificationCaptureInput[] {
+  return captures.map((capture) => {
+    const trustedTime = byCaptureId.get(capture.id)
+    if (trustedTime === undefined) {
+      throw new Error(`certification: no trusted time resolved for capture ${capture.id}`)
+    }
+    return { capture, trustedTime }
+  })
+}
+
+/**
  * Per-capture signature status, folded out of the same manifest snapshot the
  * package is built from (#581). Pre-signing entries carry no `signature` and are
  * grandfathered by manifestChain.ts, so the report has to name them rather than
@@ -285,10 +352,16 @@ export function resolveExportTrustedTime(
  * Where a capture has more than one entry — a recapture supersedes an earlier
  * one — the LAST entry wins, since that is the entry the package's own chain
  * position cites.
+ *
+ * Every capture's row id is a key. A capture its own id names no entry for
+ * takes the status of the entry under its chain name (`chainIdOf`, see
+ * resolveChainNames), so a capture an import renamed reads its inherited entry
+ * (#1472).
  */
 export function resolveEntrySignatures(
   captures: Capture[],
-  entries: Record<string, unknown>[]
+  entries: Record<string, unknown>[],
+  chainIdOf: (id: string) => string
 ): Map<string, EntrySignatureStatus> {
   const byCaptureId = new Map<string, EntrySignatureStatus>()
 
@@ -304,10 +377,36 @@ export function resolveEntrySignatures(
   // Captures with no chain entry are stated as such rather than left absent, so
   // a missing key in the report can only mean a capture this export never saw.
   for (const capture of captures) {
-    if (!byCaptureId.has(capture.id)) byCaptureId.set(capture.id, 'no-entry')
+    if (byCaptureId.has(capture.id)) continue
+    byCaptureId.set(capture.id, byCaptureId.get(chainIdOf(capture.id)) ?? 'no-entry')
   }
 
   return byCaptureId
+}
+
+/**
+ * The manifest schema a verifier must read to verify the package (ADR-0023):
+ * the highest `schemaVersion` among the entries it encloses. Every member and
+ * lineage chain is read from the bytes the package ships, not from the entries
+ * the Shared Case walk accepted: the package ships every line, accepted or not.
+ * A value that is not a whole number names no version. The floor is the export
+ * entry's stamp: `export-entry.json` is appended after the package is sealed,
+ * so its line cannot be read here.
+ */
+export function resolveRequiredReaderSchemaVersion(
+  manifest: ManifestSnapshot,
+  sharedCase: SharedCaseSnapshot
+): number {
+  const chains = sharedCase.chains.map(({ jsonl }) => readEntries(jsonl.toString('utf-8')))
+  return [manifest.entries, ...chains]
+    .flat()
+    .reduce<number>(
+      (required, { schemaVersion }) =>
+        typeof schemaVersion === 'number' && Number.isInteger(schemaVersion)
+          ? Math.max(required, schemaVersion)
+          : required,
+      MIN_READER_SCHEMA_VERSION.export
+    )
 }
 
 /**
@@ -359,15 +458,260 @@ export function resolveUnreconciledChainCaptures(
  * one. generateReport deliberately does not call this — it resolves once from
  * the snapshot it packages.
  */
-export function getExportPreflight(caseId: string, captureIds?: string[]): ExportPreflight {
+export function getExportPreflight(caseId: string, captureIds?: string[]): ExportDialogPreflight {
   // Scoped to the selection when the dialog was opened from the selection
   // toolbar: an unstamped capture the operator did not select is not going to
   // export, so counting it would warn about evidence the package will not
   // contain (PR #842 review).
   const all = captureRepo.listCaptures(caseId)
   const captures = captureIds ? all.filter((c) => captureIds.includes(c.id)) : all
-  const index = buildTrustedTimeIndex(join(getStorageRoot(), caseId), listExhibits(caseId))
-  return resolveExportTrustedTime(captures, index).preflight
+  const caseDir = join(getStorageRoot(), caseId)
+  const index = buildTrustedTimeIndex(caseDir, listExhibits(caseId))
+  const annotated = annotatedAmong(caseId, captures)
+  const hasArrived = annotated.length > 0 ? arrivedCaptures(caseId) : () => false
+  return {
+    ...resolveExportTrustedTime(captures, index).preflight,
+    // Never scoped to the selection: every export that carries the Manifest
+    // carries all of it (ADR-0009), deleted Captures' entries included.
+    deletedCaptures: readDeletedCaptures(caseDir),
+    annotations: summarizeAnnotations(
+      annotated.map(({ id }) => getAnnotationsByAuthor(id, hasArrived(id)))
+    )
+  }
+}
+
+function annotatedAmong(caseId: string, captures: Capture[]): Capture[] {
+  const annotated = new Set(listAnnotatedCaptureIds(caseId))
+  return captures.filter(({ id }) => annotated.has(id))
+}
+
+/**
+ * Stops an export that would leave out annotations the Operator did not agree to leave out
+ * (#2550). Nothing is written before every image is ready, so a stopped export leaves no file and
+ * no Manifest Entry. The dialog asks about every Capture listed; the message names the first.
+ */
+export class UndrawnAnnotations extends IpcFailure {
+  constructor(public readonly captures: [UndrawnCapture, ...UndrawnCapture[]]) {
+    const [{ title, citation, reason }] = captures
+    super(
+      `The export stopped at the Capture "${title}" (Exhibit ${citation}), ` +
+        `and no file was written. ${reason}`
+    )
+  }
+}
+
+/**
+ * Stops a selection export that includes an Exhibit no signed record of the Case confirms an id
+ * for (ADR-0059, rule 3): its `export` entry would sign a list the Case's chains may not bear out.
+ * Thrown before anything is written, so it leaves no file and no Manifest Entry. The message names
+ * the first such Exhibit.
+ */
+export class UnconfirmedSelection extends IpcFailure {
+  constructor(name: string, citation: string | undefined) {
+    super(
+      `The export stopped at "${name}" (Exhibit ${citation ?? 'number not recorded'}), and no ` +
+        "file was written. The Case's signed records do not confirm which entry this Exhibit " +
+        'is, so a selection that includes it cannot be signed. Export the whole Case, or a ' +
+        'selection without it.',
+      'EXPORT_UNCONFIRMED_ID'
+    )
+  }
+}
+
+/**
+ * The ids a selection's `export` entry lists its Exhibits by (ADR-0059, rule 3), read from the
+ * snapshot the package encloses: each Exhibit's confirmed id, never one resolveChainNames inferred
+ * or the row id it falls back to. The local Manifest is verified only when a row's own id is not
+ * among the ids its entries acquired; where it does not verify no rename is confirmed (rule 6).
+ * Throws UnconfirmedSelection when an Exhibit has no confirmed id.
+ */
+function confirmedSelection(
+  caseDir: string,
+  manifest: ManifestSnapshot,
+  sharedCase: SharedCaseSnapshot,
+  selected: Array<{ id: string; caseId: string; name: string; citation: string | undefined }>
+): string[] {
+  let others: ReadonlySet<string> | undefined
+  const confirmed = confirmedIdResolver(
+    caseDir,
+    () =>
+      manifest.jsonl.length === 0 ||
+      verifyManifestChainText(manifest.jsonl.toString('utf-8'), { publicKeyPem: getPublicKeyPem() })
+        .valid
+        ? { entries: manifest.entries, imports: importEntriesOf(manifest) }
+        : undefined,
+    {
+      local: acquiredIds(manifest.entries),
+      others: () => (others ??= acquiredIds(acceptedEntries(sharedCase)))
+    }
+  )
+  return selected.map((exhibit) => {
+    const id = confirmed(exhibit)
+    if (id === undefined) throw new UnconfirmedSelection(exhibit.name, exhibit.citation)
+    return id
+  })
+}
+
+function undrawnCapture(
+  capture: Capture,
+  citation: string | undefined,
+  undrawn: UndrawnAnnotation
+): UndrawnCapture {
+  return {
+    captureId: capture.id,
+    citation: citation ?? 'number not recorded',
+    title: capture.title || capture.url,
+    ...undrawn
+  }
+}
+
+/**
+ * The Captures whose annotations this export could not draw, found from the stored annotations
+ * alone, so the dialog can ask before the Operator chooses a file. generateReport makes the same
+ * check and also meets the ones that fail only as they are drawn.
+ */
+export function findUndrawnAnnotations(caseId: string, options: ExportOptions): UndrawnCapture[] {
+  if (!options.include.screenshots || options.include.annotations !== 'burned') return []
+  const exhibits = listExhibits(caseId)
+  const { captures } = resolveScopedExhibits(
+    captureRepo.listCaptures(caseId),
+    exhibits,
+    options.captureIds
+  )
+  const cite = exhibitCitationResolver(caseId, 'export')
+  const without = new Set(options.withoutAnnotations)
+  const agreed = agreementsIn(options)
+  return annotatedAmong(caseId, captures).flatMap((capture) => {
+    const { undrawn } = planAnnotations(getAnnotationsByAuthor(capture.id), '', without)
+    if (!undrawn || covers(agreed.get(capture.id), undrawn)) return []
+    // A Capture whose screenshot is gone has no image to draw on or to leave out.
+    if (!caseDirectoryByteSource().captureFile(capture, 'png')) return []
+    const exhibit = exhibits.find(({ id }) => id === capture.id)
+    return [undrawnCapture(capture, exhibit && cite(exhibit), undrawn)]
+  })
+}
+
+const agreementsIn = ({ undrawnAccepted = [] }: ExportOptions): Map<string, UndrawnAgreement> =>
+  new Map(undrawnAccepted.map((agreement) => [agreement.captureId, agreement]))
+
+/**
+ * Tells the Captures whose annotations with no author nothing signed shows to be this Operator's.
+ *
+ * An archive brings such rows too, whoever exported it: its header is not signed, and no chain
+ * covers the rows, the author it gives a Capture included. So a Capture counts as made here only
+ * when its signed entry follows the last import in this Case's chain, verified under this
+ * installation's key, or stands in the verified chain of the member who made it. One that the
+ * signed history of a source Case names came with it, whatever any row or later entry says. A chain
+ * that is missing or does not verify, and a Capture that no chain names, count as having arrived.
+ */
+function arrivedCaptures(caseId: string): (captureId: string) => boolean {
+  const caseDir = join(getStorageRoot(), caseId)
+  const manifest = readManifestSnapshot(caseDir)
+  const { valid } = verifyManifestChainText(manifest.jsonl.toString('utf-8'), {
+    publicKeyPem: getPublicKeyPem()
+  })
+  const capturesIn = (entries: Record<string, unknown>[]) =>
+    entries.filter(({ type }) => type === 'capture').map(({ captureId }) => captureId)
+  const lastImport = manifest.entries.map(({ type }) => type).lastIndexOf('import')
+  const arrived = new Set(capturesIn(manifest.entries.slice(0, lastImport + 1)))
+  const madeHere = new Set(valid ? capturesIn(manifest.entries) : [])
+  const { verification } = readSharedCaseSnapshot(caseDir, manifest)
+  const authors = new Map<unknown, string | null>(
+    listExhibits(caseId).map((exhibit) => [exhibit.id, exhibit.authorInstallationId])
+  )
+  for (const [key, accepted] of verification?.entries ?? []) {
+    // `<source Case>/<installation>` is a lineage chain, of a Case this one was forked from.
+    const isLineage = key.includes('/')
+    for (const id of capturesIn(accepted)) {
+      if (isLineage) arrived.add(id)
+      else if (authors.get(id) === key) madeHere.add(id)
+    }
+  }
+  return (captureId) => arrived.has(captureId) || !madeHere.has(captureId)
+}
+
+/**
+ * The Captures whose small preview image a Working Copy leaves out: it is made from the screenshot
+ * as captured, and would show what a Redaction hides. That is each Capture with a Redaction to
+ * print, and each whose image this export leaves out.
+ */
+function withoutThumbnails(
+  captures: Capture[],
+  without: ReadonlySet<AnnotationGroup>,
+  data: ExportData
+): Set<string> {
+  const hidden = captures.filter(({ id }) => {
+    const printed = data.annotations.get(id)
+    if (printed && !data.screenshots.has(id)) return true
+    if (printed?.drawn.some(({ counts }) => counts.redact)) return true
+    // Asked of the stored annotations as well, since an export without screenshots draws none.
+    const { drawn, undrawn } = planAnnotations(getAnnotationsByAuthor(id), '', without)
+    return undrawn?.redaction || drawn.some(({ counts }) => counts.redact)
+  })
+  return new Set(hidden.map(({ id }) => id))
+}
+
+// Creating a Case writes no Case directory, and pooling a file writes only the
+// Staging Pool into it, with no Manifest Entry (ADR-0024). Neither leaves a
+// Manifest or a deletion to count. readManifestSnapshot returns no
+// entries for a missing file, which would count as no deletions, so any other
+// Case directory without its Manifest, an empty one included, is unreadable
+// instead. A read that throws fails the whole preflight, which the dialog shows
+// as a failed read.
+function readDeletedCaptures(caseDir: string): DeletedCaptureSummary {
+  if (!existsSync(join(caseDir, MANIFEST_FILENAME))) {
+    const unwritten = !existsSync(caseDir) || readdirSync(caseDir).join() === STAGING_SUBDIRECTORY
+    return unwritten ? { status: 'read', count: 0, sites: [] } : { status: 'unreadable' }
+  }
+  return { status: 'read', ...resolveDeletedCaptures(readManifestSnapshot(caseDir).entries) }
+}
+
+function siteOf(url: unknown): string | null {
+  if (typeof url !== 'string') return null
+  try {
+    return new URL(url).hostname || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The Captures the Manifest records a deletion for, and the sites their
+ * entries name (#608). The count is distinct Capture ids across `deletion`
+ * entries. Each one's site is the host of the address in its last `capture`
+ * entry, the one resolveEntrySignatures also reads; a Capture with no such entry, or
+ * no address a host can be read from, counts under a null site, so the sites
+ * always add up to the count. Only hosts leave this function: the dialog shows
+ * no full address.
+ */
+export function resolveDeletedCaptures(entries: Record<string, unknown>[]): {
+  count: number
+  sites: DeletedCaptureSite[]
+} {
+  const deleted = new Set<string>()
+  for (const { type, captureId } of entries) {
+    if (type === 'deletion' && typeof captureId === 'string') deleted.add(captureId)
+  }
+  const siteByCapture = new Map<string, string | null>()
+  for (const { type, captureId, url } of entries) {
+    if (type === 'capture' && typeof captureId === 'string' && deleted.has(captureId)) {
+      siteByCapture.set(captureId, siteOf(url))
+    }
+  }
+  const counts = new Map<string | null, number>()
+  for (const id of deleted) {
+    const site = siteByCapture.get(id) ?? null
+    counts.set(site, (counts.get(site) ?? 0) + 1)
+  }
+  const sites = [...counts].map(([site, count]) => ({ site, count }))
+  // Most first, then by name; the sites with no host last.
+  sites.sort(
+    (a, b) =>
+      Number(a.site === null) - Number(b.site === null) ||
+      b.count - a.count ||
+      (a.site ?? '').localeCompare(b.site ?? '')
+  )
+  return { count: deleted.size, sites }
 }
 
 /**
@@ -394,7 +738,8 @@ export function getExportPreflight(caseId: string, captureIds?: string[]): Expor
  *
  * A Capture Mention in the note's body is a third pointer, read the same way:
  * it prints the Capture's label into notes.md, so one naming a Case Capture
- * outside the selection withholds the note on the same ground.
+ * outside the selection withholds the note on the same ground. So does a Mention
+ * of a pin's Note, whose label names the Capture or image the pin is on (#2540).
  *
  * An anchor or Mention naming a Capture the Case no longer holds is ignored
  * rather than treated as outside the selection. `anchor_json` and `body_doc`
@@ -411,22 +756,75 @@ export function getExportPreflight(caseId: string, captureIds?: string[]): Expor
  * pins that property against both predicates rather than leaving it asserted
  * here. It is not a subset of the withdrawn anchor-only reading, and it does
  * not settle the question: answering it narrows or widens this one expression.
+ *
+ * The Note of a pin on an image Exhibit has no `capture_id`, so the test reads the image its pin
+ * is on (#2540, storage design "One rule for a pin's note"). `selectedIds` holds the selected
+ * Captures and the selected Exhibits of every other kind, `caseIds` those of the whole Case, and
+ * `pinnedOn` the Capture or image each pin of the Case is on, by the id the pin shares with its Note.
  */
 export function noteTravelsWithSelection(
   note: Note,
-  selectedCaptureIds: ReadonlySet<string>,
-  caseCaptureIds: ReadonlySet<string>
+  selectedIds: ReadonlySet<string>,
+  caseIds: ReadonlySet<string>,
+  pinnedOn: ReadonlyMap<string, string>
 ): boolean {
-  if (note.captureId === undefined || !selectedCaptureIds.has(note.captureId)) return false
-  const mentioned = note.bodyDoc
-    ? extractNoteMentions(note.bodyDoc)
-        .filter((mention) => mention.targetType === 'capture')
-        .map((mention) => mention.targetId)
-    : []
-  const pointers = [note.anchor?.captureId, ...mentioned]
-  return pointers.every(
-    (id) => id === undefined || !caseCaptureIds.has(id) || selectedCaptureIds.has(id)
+  const attachedTo = note.pin?.onImage ? note.pin.captureId : note.captureId
+  if (attachedTo === undefined || !selectedIds.has(attachedTo)) return false
+  const pointers = [note.anchor?.captureId, ...mentionedExhibits(note.bodyDoc, pinnedOn)]
+  return pointers.every((id) => id === undefined || !caseIds.has(id) || selectedIds.has(id))
+}
+
+// The Captures and images a note's Mentions name: a Capture Mention's own, and for a Mention of a
+// pin's Note the one the pin is on.
+function mentionedExhibits(
+  bodyDoc: string | undefined,
+  pinnedOn: ReadonlyMap<string, string>
+): Array<string | undefined> {
+  if (!bodyDoc) return []
+  return extractNoteMentions(bodyDoc).map(({ targetType, targetId }) =>
+    targetType === 'capture' ? targetId : targetType === 'note' ? pinnedOn.get(targetId) : undefined
   )
+}
+
+/**
+ * Whether a pin's note may leave with a selection export (storage design 2026-12-17, "One rule for
+ * a pin's note"; #2540): it has no Mention of a Capture of the Case outside the selection, nor of a
+ * pin on one. The legend and notes.md apply the same test, so neither prints what the other leaves
+ * out. The pin's own Capture is selected, or the pin would not be printed.
+ */
+export function pinNoteTravelsWithSelection(
+  pin: Pick<AnnotationPin, 'bodyDoc'>,
+  selectedIds: ReadonlySet<string>,
+  caseIds: ReadonlySet<string>,
+  pinnedOn: ReadonlyMap<string, string>
+): boolean {
+  return mentionedExhibits(pin.bodyDoc ?? undefined, pinnedOn).every(
+    (id) => id === undefined || !caseIds.has(id) || selectedIds.has(id)
+  )
+}
+
+/** What the legend prints for a pin whose note the selection keeps back, after its number. */
+export const PIN_NOTE_LEFT_OUT = '(note left out: it mentions a Capture outside this selection)'
+
+/**
+ * A pin's note leaves the app only with its pin (storage design, "One rule for a pin's note";
+ * #2540). Pins are included when the screenshots are, with annotations burned in and the `Pins and
+ * notes` switch on (#2550). A pin whose Capture was deleted can no longer be shown, and its Note
+ * follows the Notes choice alone, as an ordinary Note does.
+ */
+export function pinsIncluded({
+  include,
+  withoutAnnotations
+}: Pick<ExportOptions, 'include' | 'withoutAnnotations'>): boolean {
+  return (
+    include.screenshots &&
+    include.annotations === 'burned' &&
+    !(withoutAnnotations ?? []).includes('pins')
+  )
+}
+
+export function isPinNote(note: Note): boolean {
+  return note.pin !== undefined && !note.pin.captureDeleted
 }
 
 export async function generateReport(
@@ -475,14 +873,22 @@ export async function generateReport(
   //
   // Scoped with the Exhibits on a selection export (#985): `noteTravelsWithSelection`
   // holds the rule and its grounds.
-  const caseNotes = options.include.notes ? noteRepo.listNotes(caseId) : null
-  const selectedCaptureIds = new Set(captures.map((capture) => capture.id))
-  const caseCaptureIds = new Set(allCaptures.map((capture) => capture.id))
+  //
+  // A pin's note leaves only with its pin (#2540): with pins off, notes.md holds the other Notes
+  // and says how many pin notes it leaves out. A pin whose Note is not written yet is listed by its
+  // own text, as the Notes screen lists it and the legend prints it.
+  const listedNotes = options.include.notes ? noteRepo.listShownNotes(caseId) : null
+  const withPins = pinsIncluded(options)
+  const caseNotes =
+    listedNotes !== null && !withPins ? listedNotes.filter((note) => !isPinNote(note)) : listedNotes
+  const pinNotesLeftOut =
+    listedNotes !== null && caseNotes !== null ? listedNotes.length - caseNotes.length : 0
+  const caseIds = new Set([...allCaptures, ...allExhibits].map(({ id }) => id))
+  const selectedIds = new Set([...captures, ...scope.fileExhibits].map(({ id }) => id))
+  const pinnedOn = new Map(casePins(caseId).map((pin) => [pin.id, pin.captureId]))
   const notes =
     caseNotes !== null && scoped
-      ? caseNotes.filter((note) =>
-          noteTravelsWithSelection(note, selectedCaptureIds, caseCaptureIds)
-        )
+      ? caseNotes.filter((note) => noteTravelsWithSelection(note, selectedIds, caseIds, pinnedOn))
       : caseNotes
   // Stated rather than left to be counted, exactly as the excluded-Exhibit count
   // is: without it a notes.md holding three of the Case's ten notes reads as the
@@ -503,7 +909,7 @@ export async function generateReport(
     captures,
     verifications: [],
     screenshots: new Map(),
-    pins: new Map(),
+    annotations: new Map(),
     installationId: getInstallationId(),
     operatorName: settings.operatorName,
     operatorRole: settings.operatorRole ?? '',
@@ -521,6 +927,8 @@ export async function generateReport(
     entriesUnderCarriedKeys: false,
     trustedTimeByCaptureId: new Map(),
     entrySignatureByCaptureId: new Map(),
+    captureEngineByCaptureId: new Map(),
+    linkSourceByCaptureId: new Map(),
     unreconciledChainCaptureIds: [],
     tsaTrustAnchorBundled: getTsaTrustBundle(settings.tsaUrl).bundled,
     // Pinned archive.org references, read per exported capture (#401). Scoped
@@ -582,10 +990,31 @@ export async function generateReport(
   // chain covers.
   const derivedVerifications = await verifyCaseDerivedFiles(caseId)
 
-  // captureId -> sha256 of the raw on-disk screenshot, and whether the copy
-  // reproduced in the report had annotations burned into its pixels.
+  // Every Exhibit file and Derived File this export encloses is read through
+  // this, once, for its hash. The report's screenshot and the zip's bytes are
+  // read again, and a read that differs from the first stops the export.
+  const source = readOnce(caseDirectoryByteSource())
+  // captureId -> sha256 of the raw on-disk screenshot.
   const screenshotDigests = new Map<string, string>()
-  const annotatedCaptureIds = new Set<string>()
+  const withoutGroups = new Set(options.withoutAnnotations)
+  const agreed = agreementsIn(options)
+  const annotatedCaptures =
+    options.include.annotations === 'burned' ? annotatedAmong(caseId, captures) : []
+  // Read ahead of the one snapshot the documents share: a Case's `import` entries are written as it
+  // is created, and a Capture's entry before its annotations, so no later append changes the answer
+  // for a Capture this export covers.
+  const hasArrived = annotatedCaptures.length > 0 ? arrivedCaptures(caseId) : () => false
+  const undrawnCaptures: UndrawnCapture[] = []
+  // A pin's note that mentions a Capture this selection leaves out is kept back, as in notes.md,
+  // and the pin keeps its number (#2540).
+  const withAllowedPinNotes = (author: AuthorAnnotations): AuthorAnnotations => ({
+    ...author,
+    pins: author.pins.map((pin) =>
+      !scoped || pinNoteTravelsWithSelection(pin, selectedIds, caseIds, pinnedOn)
+        ? pin
+        : { ...pin, body: PIN_NOTE_LEFT_OUT }
+    )
+  })
 
   if (options.include.screenshots) {
     onProgress?.('Loading screenshots...', 60)
@@ -597,26 +1026,33 @@ export async function generateReport(
         `Loading screenshot ${index + 1} of ${total}...`,
         60 + Math.round(((index + 1) / total) * 20)
       )
-      const screenshotBuffer = defaultCaptureStore.readArtifact(cap.caseId, cap.id, 'png')
-      if (!screenshotBuffer) continue
+      const screenshot = source.captureFile(cap, 'png')
+      if (!screenshot) continue
+      const screenshotBuffer = screenshot.bytes()
 
-      let finalBuffer: Buffer = screenshotBuffer
+      let finalBuffer: Buffer | null = screenshotBuffer
       if (options.include.annotations === 'burned') {
-        const bundle = getAnnotations(cap.id)
-        if (bundle.annotations) {
-          finalBuffer = await burnAnnotations(screenshotBuffer, bundle.annotations)
-          // Shapes are what burnAnnotations actually draws; pins are numbered
-          // notes that may exist without any. Only shapes change the pixels, so
-          // only shapes make the reproduced image differ from the packaged copy.
-          if (bundle.annotations.shapes.length > 0) annotatedCaptureIds.add(cap.id)
+        const annotated = await annotateScreenshot(
+          screenshotBuffer,
+          getAnnotationsByAuthor(cap.id, hasArrived(cap.id)).map(withAllowedPinNotes),
+          settings.operatorName,
+          { without: withoutGroups, agreed: agreed.get(cap.id) }
+        )
+        if ('undrawn' in annotated) {
+          const citation = data.exhibitCitationByCaptureId.get(cap.id)
+          undrawnCaptures.push(undrawnCapture(cap, citation, annotated.undrawn))
+          continue
         }
-        data.pins.set(cap.id, bundle.pins)
+        finalBuffer = annotated.image
+        data.annotations.set(cap.id, annotated.annotations)
       }
       // Digest the raw bytes, not the possibly-annotated copy: the package
       // content-addresses the unannotated original.
-      screenshotDigests.set(cap.id, sha256(screenshotBuffer))
-      data.screenshots.set(cap.id, finalBuffer.toString('base64'))
+      screenshotDigests.set(cap.id, screenshot.sha256)
+      if (finalBuffer) data.screenshots.set(cap.id, finalBuffer.toString('base64'))
     }
+    const [first, ...rest] = undrawnCaptures
+    if (first) throw new UndrawnAnnotations([first, ...rest])
   }
 
   // One manifest snapshot, taken after every awaited stage and shared by the
@@ -639,6 +1075,24 @@ export async function generateReport(
     caseEntries
   )
   const chainIdOf = (id: string): string => chainNames.get(id)?.id ?? id
+  // Only a zip signs its selection; the documents may still use the inferred names (ADR-0059).
+  const signedSelection =
+    scoped && options.format === 'zip'
+      ? confirmedSelection(join(getStorageRoot(), caseId), manifest, sharedCase, [
+          ...captures.map(({ id, caseId: rowCaseId, title, url }) => ({
+            id,
+            caseId: rowCaseId,
+            name: title || url,
+            citation: data.exhibitCitationByCaptureId.get(id)
+          })),
+          ...scope.fileExhibits.map((exhibit) => ({
+            id: exhibit.id,
+            caseId: exhibit.caseId,
+            name: exhibit.name,
+            citation: cite(exhibit)
+          }))
+        ])
+      : undefined
   // An exclusion names the Exhibit by the id its chain carries.
   const inScope = new Set([...captures, ...scope.fileExhibits].map(({ id }) => chainIdOf(id)))
   data.sharedCase = resolveExportSharedCase(sharedCase, (id) => inScope.has(id))
@@ -646,26 +1100,61 @@ export async function generateReport(
   data.entriesUnderCarriedKeys = signingKeyRanges(manifest.entries, getPublicKeyPem()).some(
     ({ carriedByImportAt }) => carriedByImportAt !== null
   )
-  // One reader for the whole export: it reads each enclosed non-Capture
-  // Exhibit and each enclosed Derived File exactly once, classification reads
-  // its outcome, and the zip builders consume the buffers it already holds. A
-  // Capture's own artifacts are outside it — see createPackageReader.
-  const reader = createPackageReader()
-  // One token-path resolution over every Exhibit in scope, shared by the
-  // report, evidence.json and the packager (X26).
-  const tokenPaths =
-    options.format === 'zip'
-      ? buildTimestampTokenPaths(
-          tokenSubjects(captures, scope.fileExhibits, chainIdOf),
-          caseEntries.filter(isTimestampEntry)
-        )
-      : new Map<string, string>()
-  data.packagedPaths = buildPackagedPaths(
-    data,
-    options,
-    tokenPaths,
-    screenshotDigests,
-    annotatedCaptureIds
+  const thumbless = workingCopy
+    ? withoutThumbnails(annotatedCaptures, withoutGroups, data)
+    : new Set<string>()
+  // The one decision of what this export encloses, read by the report,
+  // evidence.json, the Certification and the zip builders. An Evidence Package
+  // encloses every screenshot a signed capture entry anchors, whatever
+  // include.screenshots says (#1986); the option still governs the image the
+  // report reproduces, which comes from data.screenshots, filled only when it
+  // is on.
+  const contents = decidePackageContents({
+    form:
+      options.format !== 'zip'
+        ? { kind: 'report' }
+        : workingCopy
+          ? {
+              kind: 'working-copy',
+              pageArchives: options.include.captures,
+              // The copy the report would reproduce: annotation-burned when
+              // the option says so.
+              operatorScreenshots: new Map(
+                [...data.screenshots].map(([id, base64]) => [id, Buffer.from(base64, 'base64')])
+              )
+            }
+          : { kind: 'evidence-package', screenshots: options.include.screenshots },
+    entries: caseEntries,
+    chainNames,
+    captures,
+    fileExhibits: scope.fileExhibits,
+    derivedFiles: new Map(
+      [...derivedByExhibitId].map(([id, files]) => [
+        id,
+        thumbless.has(id)
+          ? files.filter(({ derivation }) => derivation !== THUMBNAIL_DERIVATION)
+          : files
+      ])
+    ),
+    derivedVerifications,
+    source
+  })
+  data.packagedPaths = new Map(
+    captures.map((capture) => {
+      const { pageArchive, screenshot, timestampTokenPath } = contents.ofCapture(capture.id)
+      return [
+        capture.id,
+        {
+          pageArchive: pageArchive?.path ?? null,
+          screenshot: screenshot?.path ?? null,
+          timestampToken: timestampTokenPath,
+          // Recorded regardless of format: the exhibit reproduces the image
+          // either way, so it must be able to label it with the digest of
+          // what it shows.
+          screenshotDigest: screenshotDigests.get(capture.id) ?? screenshot?.sha256 ?? null
+        }
+      ]
+    })
   )
 
   // Resolved from the snapshot above and nowhere else — see resolveExportTrustedTime.
@@ -673,29 +1162,21 @@ export async function generateReport(
   const trustedTime = resolveExportTrustedTime(captures, trustedTimeByHash)
   data.preflight = trustedTime.preflight
   data.trustedTimeByCaptureId = trustedTime.byCaptureId
-  data.entrySignatureByCaptureId = resolveEntrySignatures(captures, caseEntries)
+  data.entrySignatureByCaptureId = resolveEntrySignatures(captures, caseEntries, chainIdOf)
+  data.captureEngineByCaptureId = resolveExportCaptureEngine(manifest, sharedCase)
+  data.linkSourceByCaptureId = resolveExportLinkSources(manifest, sharedCase)
   data.fileExhibits = buildFileExhibitRecords(scope.fileExhibits, {
-    derivedByExhibitId,
-    derivedVerifications,
     verifications: exhibitVerifications,
     trustedTimeByHash,
-    entrySignatures: resolveExhibitEntrySignatures(scope.fileExhibits, caseEntries),
-    tokenPaths,
+    entrySignatures: resolveExhibitEntrySignatures(scope.fileExhibits, caseEntries, chainIdOf),
     chainNames,
-    isPackage: options.format === 'zip',
-    reader,
+    contents,
     cite
   })
   data.derivedFilesByCaptureId = new Map(
     captures.map((capture) => [
       capture.id,
-      buildDerivedFiles(
-        derivedByExhibitId.get(capture.id) ?? [],
-        exhibitPackageDirectory('capture', capture.mhtmlPath ?? null),
-        options.format === 'zip',
-        derivedVerifications.get(capture.id),
-        reader
-      )
+      describeDerivedFiles(contents.ofCapture(capture.id).derivedFiles)
     ])
   )
   // Reconciled against the FULL case, not the exported selection — see the
@@ -712,6 +1193,7 @@ export async function generateReport(
       isDemo: caseData.isDemo,
       purposeOrAuthority: options.purposeOrAuthority,
       notes: notes?.map((note) => noteNamedByChain(note, chainIdOf)) ?? null,
+      pinNotesLeftOut,
       deletedCaptureIds: new Set(
         (notes ?? []).flatMap(({ captureId }) =>
           captureId && captureRepo.getCapture(captureId) === undefined ? [captureId] : []
@@ -723,12 +1205,12 @@ export async function generateReport(
       // No report, no certification: the Working Copy deliberately carries no
       // evidentiary documents at all (#399, ADR-0010).
       onProgress?.('Packaging working copy...', 90)
-      zip = buildWorkingCopyZip(caseId, data, packageMeta, reader)
+      zip = buildWorkingCopyZip(caseId, data, packageMeta, contents)
     } else {
       onProgress?.('Generating report...', 80)
       const html = buildHtmlReport(data, options)
       onProgress?.('Packaging evidence...', 90)
-      zip = buildEvidenceZip(caseId, data, html, manifest, sharedCase, packageMeta, reader)
+      zip = buildEvidenceZip(caseId, data, html, manifest, sharedCase, packageMeta, contents)
     }
     const { entries, packageHash, verificationResult } = zip
 
@@ -769,13 +1251,8 @@ export async function generateReport(
       // what it encloses, so an Exhibit left out has to be accounted for here
       // or the verifier has nothing to read its absence from. Each id is the
       // one the Exhibit's own entry carries, which is the id the verifier
-      // matches it against (#1657).
-      ...(scoped
-        ? {
-            scope: 'selection' as const,
-            captureIds: [...captures, ...scope.fileExhibits].map(({ id }) => chainIdOf(id))
-          }
-        : {}),
+      // matches it against (#1657), and a confirmed one (ADR-0059).
+      ...(signedSelection ? { scope: 'selection' as const, captureIds: signedSelection } : {}),
       // Omitted — never 'evidence'/null — on evidence exports, the same
       // omit-when-absent discipline as `scope` (#399, ADR-0010).
       ...(workingCopy ? { exportClass: 'working-copy' as const } : {})
@@ -793,7 +1270,7 @@ export async function generateReport(
       // in a non-evidentiary export is exactly what the class split forbids.
       if (!workingCopy)
         entries.unshift({ name: PACKAGE_ROOT_FILES.exportEntry, data: appended.line })
-      writeFileSync(options.outputPath, createStoredZip(entries))
+      writeStoredZip(options.outputPath, entries)
     } catch (err) {
       rollbackManifestEntry(caseDir, appended.anchorBytes)
       throw err
@@ -817,6 +1294,8 @@ interface PackageMeta {
   isDemo: boolean
   purposeOrAuthority?: string
   notes: Note[] | null
+  // Pin notes left out of notes.md because this export does not include pins (#2540).
+  pinNotesLeftOut: number
   deletedCaptureIds: ReadonlySet<string>
 }
 
@@ -871,12 +1350,14 @@ function resolveScopedExhibits(
 /**
  * Per-entry signature status for committed Exhibits, read from the same
  * manifest snapshot `resolveEntrySignatures` reads for Captures and folded the
- * same way: the LAST `exhibit` entry for an id wins, and an Exhibit with no
- * entry is stated as `no-entry` rather than left absent.
+ * same way: the LAST `exhibit` entry for an id wins, an Exhibit its own id
+ * names no entry for is looked up under its chain name, and an Exhibit with no
+ * entry under either is stated as `no-entry` rather than left absent.
  */
 export function resolveExhibitEntrySignatures(
   exhibits: Exhibit[],
-  entries: Record<string, unknown>[]
+  entries: Record<string, unknown>[],
+  chainIdOf: (id: string) => string
 ): Map<string, EntrySignatureStatus> {
   const byExhibitId = new Map<string, EntrySignatureStatus>()
   for (const entry of entries) {
@@ -891,7 +1372,8 @@ export function resolveExhibitEntrySignatures(
     )
   }
   for (const exhibit of exhibits) {
-    if (!byExhibitId.has(exhibit.id)) byExhibitId.set(exhibit.id, 'no-entry')
+    if (byExhibitId.has(exhibit.id)) continue
+    byExhibitId.set(exhibit.id, byExhibitId.get(chainIdOf(exhibit.id)) ?? 'no-entry')
   }
   return byExhibitId
 }
@@ -973,14 +1455,15 @@ export function resolveChainNames(
   return names
 }
 
-/** A note as notes.md states it: its Capture pointers in the ids the chain uses. */
+/** A note as notes.md states it: what it points at, in the ids the chain uses. */
 function noteNamedByChain(note: Note, chainIdOf: (id: string) => string): Note {
   return {
     ...note,
     ...(note.captureId ? { captureId: chainIdOf(note.captureId) } : {}),
     ...(note.anchor
       ? { anchor: { ...note.anchor, captureId: chainIdOf(note.anchor.captureId) } }
-      : {})
+      : {}),
+    ...(note.pin ? { pin: { ...note.pin, captureId: chainIdOf(note.pin.captureId) } } : {})
   }
 }
 
@@ -1004,84 +1487,36 @@ async function verifyFileExhibits(
 }
 
 /**
- * The Derived Files of one Exhibit, as this export packages and reports them
- * (X17). `parentDirectory` is where the parent's bytes sit in the package, so a
- * Derived File lands beside its parent under the same directory — the layout
- * evidence.json, VERIFY.md and verify.sh all name.
- *
- * A file NO manifest line names is NOT packaged, in either export class, and is
- * not listed in evidence.json: the Derived File rows are a database mirror, and
- * bytes covered by nothing but a mirror have no place in a package whose whole
- * claim is that the chain covers what it holds (ADR-0024's rule for pooled
- * files, X41's for an unanchored row). The omission is disclosed by whatever
- * each class carries: the Evidence Package states it in report.html and in the
- * certification's contents line, and the Working Copy — which has neither
- * document by design (#399, ADR-0010) — carries the count in
- * WORKING-COPY.json. An omission a reader cannot see is the dishonest option
- * X44 rejected.
- *
- * A failing chain is NOT that case and does not hold anything back: the entry
- * is there, nothing vouches for it, and the documents say exactly that.
+ * The Derived Files of one Exhibit as the documents report them (X17): the
+ * row's facts beside what the contents decision found for it. A file no
+ * manifest line names is not enclosed and not listed in evidence.json, and the
+ * omission is disclosed by whatever each class carries: report.html and the
+ * certification's contents line in an Evidence Package, the count in
+ * WORKING-COPY.json in a Working Copy.
  */
-function buildDerivedFiles(
-  files: DerivedFile[],
-  parentDirectory: string,
-  isPackage: boolean,
-  verifications: DerivedFileVerification[] | undefined,
-  reader: PackageReader
-): ExportDerivedFile[] {
-  const byId = new Map((verifications ?? []).map((result) => [result.derivedFileId, result]))
-  return files.map((file) => {
-    const verification = byId.get(file.id)
-    // 'unverified' with cause `no-entry` is X34's case and is the only one
-    // held back; 'chain-unverified' means a `derivation` entry names the file
-    // and the chain does not verify, which is a statement about the chain and
-    // not about the file, so it ships and the documents say so. `verified`,
-    // `tampered` and `missing` all mean the verified chain carries an entry
-    // for it — `missing` is decided AFTER that question, so it means anchored
-    // with unreadable bytes and never "no entry, and unreadable too".
-    //
-    // No verification at all fails closed to `no-entry`: nothing established
-    // an entry, so nothing may be enclosed on the strength of one. Unreachable
-    // today — `verifyCaseDerivedFiles` runs on every export and is total over
-    // the Case's rows — and the conservative answer if that ever changes.
-    const anchoring: ExportDerivedFile['anchoring'] =
-      verification === undefined
-        ? 'no-entry'
-        : verification.status !== 'unverified'
-          ? 'anchored'
-          : verification.unanchoredCause === 'chain-unverified'
-            ? 'chain-unverified'
-            : 'no-entry'
-    // The read itself decides enclosure. Nothing probes and then reads.
-    const enclosed = isPackage && anchoring !== 'no-entry' ? reader.read(file.path) !== null : false
-    return {
-      id: file.id,
-      derivation: file.derivation,
-      toolVersion: file.toolVersion,
-      contentHash: file.contentHash,
-      storedPath: file.path,
-      anchoring,
-      packagedPath: enclosed ? derivedFilePackagePath(parentDirectory, file.path) : null,
-      manifestIndex: file.manifestSeq,
-      ...(verification !== undefined ? { verification } : {})
-    }
-  })
+function describeDerivedFiles(decided: readonly DerivedFileContents[]): ExportDerivedFile[] {
+  return decided.map(({ file, verification, anchoring, enclosed }) => ({
+    id: file.id,
+    derivation: file.derivation,
+    toolVersion: file.toolVersion,
+    contentHash: file.contentHash,
+    storedPath: file.path,
+    anchoring,
+    packagedPath: enclosed?.path ?? null,
+    manifestIndex: file.manifestSeq,
+    ...(verification !== undefined ? { verification } : {})
+  }))
 }
 
 /** Everything the report, the certification and evidence.json say about one
  * committed non-Capture Exhibit, resolved once from the snapshot the package is
  * built from — the same discipline the capture axes follow (#492, #611). */
 interface FileExhibitInputs {
-  derivedByExhibitId: Map<string, DerivedFile[]>
-  derivedVerifications: Map<string, DerivedFileVerification[]>
   verifications: Map<string, ExhibitVerification>
   trustedTimeByHash: Map<string, TrustedTimeResult>
   entrySignatures: Map<string, EntrySignatureStatus>
-  tokenPaths: Map<string, string>
   chainNames: Map<string, ChainName>
-  isPackage: boolean
-  reader: PackageReader
+  contents: PackageContents
   cite: ExhibitCitationResolver
 }
 
@@ -1089,17 +1524,12 @@ function buildFileExhibitRecords(
   exhibits: Exhibit[],
   inputs: FileExhibitInputs
 ): ExportFileExhibit[] {
-  const { isPackage, reader } = inputs
   return exhibits.map((exhibit) => {
-    const directory = exhibitPackageDirectory(exhibit.kind, exhibit.path)
-    // The bytes are read here, once, and assembly encloses what this read
-    // returned — the same rule the Derived Files follow, for the same reason.
-    const enclosed = isPackage ? reader.read(exhibit.path) !== null : false
+    const decided = inputs.contents.ofFileExhibit(exhibit.id)
     const verification = inputs.verifications.get(exhibit.id)
     // Named as its signed entry names it — see resolveChainNames. Everything
     // keyed above and below still reads the row's own id.
     const named = inputs.chainNames.get(exhibit.id)
-    const packagedFrom = named?.path ?? exhibit.path
     return {
       id: named?.id ?? exhibit.id,
       kind: exhibit.kind,
@@ -1112,15 +1542,9 @@ function buildFileExhibitRecords(
       sizeBytes: exhibit.sizeBytes,
       committedAt: exhibit.committedAt,
       manifestIndex: exhibit.manifestSeq,
-      packagedPath: enclosed && packagedFrom ? exhibitPackagePath(packagedFrom) : null,
-      timestampTokenPath: isPackage ? (inputs.tokenPaths.get(exhibit.contentHash) ?? null) : null,
-      derivedFiles: buildDerivedFiles(
-        inputs.derivedByExhibitId.get(exhibit.id) ?? [],
-        directory,
-        isPackage,
-        inputs.derivedVerifications.get(exhibit.id),
-        reader
-      ),
+      packagedPath: decided.enclosed?.path ?? null,
+      timestampTokenPath: decided.timestampTokenPath,
+      derivedFiles: describeDerivedFiles(decided.derivedFiles),
       trustedTime: inputs.trustedTimeByHash.get(exhibit.contentHash) ?? UNSTAMPED,
       entrySignature: inputs.entrySignatures.get(exhibit.id) ?? 'no-entry',
       ...(verification !== undefined ? { verification } : {})
@@ -1189,7 +1613,7 @@ function groupDerivedFiles(files: DerivedFile[]): Map<string, DerivedFile[]> {
 }
 
 interface EvidenceZipResult {
-  // Zip entries ready for createStoredZip. Returned unwritten so the caller can
+  // Zip entries ready for writeStoredZip. Returned unwritten so the caller can
   // append the export manifest entry first and unshift its signed line as
   // export-entry.json before sealing the package (#398).
   entries: ArtifactAccumulator['entries']
@@ -1198,107 +1622,67 @@ interface EvidenceZipResult {
 }
 
 /**
- * The one read that decides ENCLOSURE for every non-Capture Exhibit and every
- * Derived File this export encloses (#1156 round 5). It is not the only read
- * of those bytes: `verifyCaseDerivedFiles` hashes every chain-anchored Derived
- * File on every export, and `verifyExhibit` hashes committed Exhibits when the
- * audit trail is included, and a read failure there is interpreted too — as
- * the `missing` verification status the documents render. What is decided here
- * and nowhere else is whether the file is in the package.
+ * The Case directory as the byte source of an export (#1156 round 5). The
+ * contents decision reads each file it encloses through this, once, and every
+ * downstream fact about that file (the zip entry, the evidence.json row, the
+ * report's enclosure sentence, the certification's counts) comes from what
+ * that one read returned. A probe at classification and a second read at
+ * assembly is what let report.html name a path the zip did not contain.
  *
- * For those files every downstream fact — the zip entry, the evidence.json
- * row, the report's enclosure sentence, the certification's counts — is
- * derived from the outcome recorded here, and assembly consumes these buffers
- * rather than reading again. Splitting the decision across an `existsSync`
- * probe at classification and a read at assembly is what let report.html name
- * a path the zip did not contain: the probe said the file was there, the read
- * failed, and the silent `catch` between them reached only the assembly half.
- * A file that exists and cannot be read (a lock, a permission, a disconnected
- * share) is the state that produced it, and a wide window between the two
- * reads produced it without any lock at all. For these files a read failure is
- * a classification, not an error: the file is disclosed as not enclosed, and
- * the export carries on.
+ * That read hashes the file in chunks and keeps none of it (#932). The zip
+ * writer and the report's screenshot read the file again, and each of those
+ * reads stops the export when its bytes are not the ones the first read
+ * hashed (`readPackageFile`).
  *
- * A CAPTURE'S OWN ARTIFACTS ARE NOT READ HERE. Its page archive and screenshot
- * keep the path they had before #1156: probed with `existsSync` in
- * `buildPackagedPaths` and read separately in the zip builders, where
- * `CaptureStore.readArtifact` does not catch. A Capture whose MHTML or
- * screenshot is present but unreadable therefore fails the whole export with
- * that error and writes no package — loud, and never a package narrowed
- * without saying so, which is why this ticket leaves it rather than widening
- * its scope into the Capture path. The PR's findings list carries it as a
- * follow-up candidate.
+ * It is not the only read of those bytes: `verifyCaseDerivedFiles` hashes
+ * every chain-anchored Derived File on every export, and when the audit trail
+ * is included `verifyExhibit` hashes committed Exhibits and `verifyCaptures`
+ * hashes each file a Capture's signed entry anchors. A read failure
+ * there is the `missing` verification status the documents render. What this
+ * read decides, and nothing else does, is whether the file is in the package.
+ *
+ * A non-Capture Exhibit or a Derived File that exists and cannot be read (a
+ * lock, a permission, a disconnected share) reads as null, the same answer as
+ * an absent file. Where a signed entry records the file, an Evidence Package
+ * export stops on that null (`ExportForm` in the contents package, #2225);
+ * otherwise the file is disclosed as not enclosed and the export carries on.
+ *
+ * A Capture's own file is different. `CaptureStore.artifactFile` does not
+ * catch, so one that is present but unreadable fails the whole export with
+ * that error and writes no package: loud, and never a package narrowed
+ * without saying so.
  */
-function createPackageReader(): {
-  read: (storedPath: string | null) => Buffer | null
-  bytesFor: (storedPath: string) => Buffer
-} {
-  const cache = new Map<string, Buffer>()
+function caseDirectoryByteSource(): PackageByteSource {
   return {
-    read: (storedPath) => {
-      if (!storedPath) return null
-      const cached = cache.get(storedPath)
-      if (cached) return cached
-      let bytes: Buffer
+    captureFile: ({ caseId, id }, type) => defaultCaptureStore.artifactFile(caseId, id, type),
+    storedFile: (storedPath) => {
       try {
-        bytes = readFileSync(defaultCaptureStore.resolveAbsolute(storedPath))
+        return readPackageFile(defaultCaptureStore.resolveAbsolute(storedPath))
       } catch {
         return null
       }
-      cache.set(storedPath, bytes)
-      return bytes
-    },
-    // Assembly's view of the same read. A packaged path is recorded only when
-    // the read above succeeded, so a miss here is a broken invariant between
-    // classification and assembly — exactly the drift this replaced — and it
-    // throws rather than quietly enclosing nothing.
-    bytesFor: (storedPath) => {
-      const bytes = cache.get(storedPath)
-      if (!bytes) throw new Error(`export: no bytes were read for ${storedPath}`)
-      return bytes
     }
   }
 }
 
-type PackageReader = ReturnType<typeof createPackageReader>
-
 /**
- * Encloses an Exhibit's Derived Files and returns their index rows (X31).
+ * The index rows of an Exhibit's Derived Files (X31).
  *
  * The index lists exactly what the package encloses, and nothing else — it
  * writes a row only where `packagedPath` is set, which is set only where the
  * export's single read of the bytes succeeded. A file no entry names is
  * neither packaged nor listed, so the index cannot attribute to an Exhibit a
- * file nothing in the chain says was computed from it; a file that IS anchored
- * but whose bytes could not be read is not listed either, because a row with a
- * null path is a row the two verifiers read differently — the standalone one
- * calls it a fabricated row the manifest does not anchor at that path, while
- * verify.sh, which never reads the index, says nothing. Both still FAIL the
- * package through the chain-side check that the anchored file is absent, which
- * is the finding that matters and the one they agree on.
- *
- * Every omission is disclosed by whatever each class carries: report.html and
- * the certification's contents line in an Evidence Package, the counts in
- * WORKING-COPY.json in a Working Copy.
+ * file nothing in the chain says was computed from it. A file that IS anchored
+ * but whose bytes could not be read is not listed either; an Evidence Package
+ * export stops on one (`ExportForm` in the contents package, #2225), so only a
+ * Working Copy, which is not verifiable (ADR-0010), reaches that case.
  */
-function addDerivedFiles(
-  files: ExportDerivedFile[],
-  add: ArtifactAccumulator['add'],
-  reader: PackageReader
+function derivedFileRows(
+  files: ExportDerivedFile[]
 ): Array<{ derivation: string; contentHash: string; path: string }> {
-  const rows: Array<{ derivation: string; contentHash: string; path: string }> = []
-  for (const file of files) {
-    // `packagedPath` IS the read's outcome, so this encloses exactly what the
-    // report says it encloses and the index lists exactly that.
-    if (!file.packagedPath) continue
-    add(file.packagedPath, reader.bytesFor(file.storedPath))
-    rows.push({
-      derivation: file.derivation,
-      contentHash: file.contentHash,
-      path: file.packagedPath
-    })
-  }
-  return rows
+  return files.flatMap(({ derivation, contentHash, packagedPath }) =>
+    packagedPath ? [{ derivation, contentHash, path: packagedPath }] : []
+  )
 }
 
 /** One committed non-Capture Exhibit as evidence.json lists it. */
@@ -1364,25 +1748,18 @@ function buildEvidenceZip(
   manifest: ManifestSnapshot,
   sharedCase: SharedCaseSnapshot,
   meta: PackageMeta,
-  reader: PackageReader
+  contents: PackageContents
 ): EvidenceZipResult {
   const { entries, artifacts, add } = createArtifactAccumulator()
 
   const manifestJsonl = manifest.jsonl
-  const timestampEntries = caseEntriesOf(manifest, sharedCase).filter(isTimestampEntry)
+  const caseEntries = caseEntriesOf(manifest, sharedCase)
   const latestManifestEntry = manifest.head
 
-  // Same path rule the report was rendered against, over the same Exhibits in
-  // the same order and under the same names — see buildTimestampTokenPaths.
-  // `fileExhibits` already carry the chain's ids.
   const chainIdOf = (id: string): string => data.chainIdByCaptureId.get(id) ?? id
-  const timestampPathsByHash = buildTimestampTokenPaths(
-    tokenSubjects(data.captures, data.fileExhibits, chainIdOf),
-    timestampEntries
-  )
-  const emittedTokenPaths = new Set<string>()
+  for (const token of contents.timestampTokens) add(token.path, token.content)
   // Certificate material is gathered from every token the manifest carries,
-  // including one the admission rule below refuses to enclose: the bundle is
+  // including one the contents decision refuses to enclose: the bundle is
   // chain-building material for the authority rather than a claim about any
   // Exhibit, and narrowing it is not what #1108 ruled on.
   //
@@ -1390,7 +1767,7 @@ function buildEvidenceZip(
   // responder/intermediate certs, and a chain repeated per token is noise a
   // verifier has to wade through (#579).
   const timestampTokenCertPems = new Set<string>()
-  for (const entry of timestampEntries) {
+  for (const entry of caseEntries.filter(isTimestampEntry)) {
     if (typeof entry.tsaToken !== 'string') continue
     const token = Buffer.from(entry.tsaToken, 'base64')
     try {
@@ -1399,17 +1776,7 @@ function buildEvidenceZip(
       }
     } catch {
       // A malformed token contributes no certificate material to the TSA chain
-      // bundle, and the admission rule below keeps it out of the package too.
-    }
-    // The same rule the paths were built under, applied per entry so the bytes
-    // enclosed for a content hash are the bytes of the entry that satisfied it:
-    // where a hash carries a rejected token as well as an accepted one, the
-    // first entry naming that hash is not necessarily the accepted one.
-    if (!stampFor(entry, entry.captureContentHash)) continue
-    const path = timestampPathsByHash.get(entry.captureContentHash)
-    if (path && !emittedTokenPaths.has(path)) {
-      add(path, token)
-      emittedTokenPaths.add(path)
+      // bundle, and the contents decision keeps it out of the package too.
     }
   }
 
@@ -1433,8 +1800,12 @@ function buildEvidenceZip(
         signingKeyFingerprint: sha256(Buffer.from(publicKeyPem, 'utf-8')),
         signingKeyRanges: signingKeyRanges(manifest.entries, publicKeyPem),
         contents: {
-          captureCount: data.captures.length,
-          screenshotCount: data.screenshots.size,
+          captureCount: data.captures.filter(({ method }) => method !== 'duplicate').length,
+          duplicateCount: data.captures.filter(({ method }) => method === 'duplicate').length,
+          // Captures whose screenshot the package encloses, which with
+          // screenshots off is more than the report reproduces.
+          screenshotCount: data.captures.filter(({ id }) => data.packagedPaths.get(id)?.screenshot)
+            .length,
           noteCount: meta.notes?.length ?? 0,
           ...exhibitKindCounts(data)
         },
@@ -1445,9 +1816,14 @@ function buildEvidenceZip(
         operatorOrganization: data.operatorOrganization,
         tsaUrl: data.tsaUrl,
         tsaEnabled: data.tsaEnabled,
-        captures: data.captures,
-        trustedTimeByCaptureId: data.trustedTimeByCaptureId,
+        captures: pairCapturesWithTrustedTime(data.captures, data.trustedTimeByCaptureId),
         entrySignatureByCaptureId: data.entrySignatureByCaptureId,
+        // Numbered Captures only, the rule report.html cites by.
+        exhibitCitationByCaptureId: new Map(
+          [...data.exhibitCitationByCaptureId].filter(
+            ([id]) => (data.exhibitNumberByCaptureId.get(id) ?? 0) > 0
+          )
+        ),
         // The same single resolution the report renders, so the two documents
         // cannot report different states for one Exhibit (#492, #611).
         exhibits: data.fileExhibits.map((exhibit) => ({
@@ -1464,7 +1840,24 @@ function buildEvidenceZip(
     )
   )
   add(PACKAGE_ROOT_FILES.signingPublicKey, publicKeyPem)
-  add(PACKAGE_ROOT_FILES.verifyRunbook, VERIFY_RUNBOOK)
+  add(
+    PACKAGE_ROOT_FILES.verifyRunbook,
+    buildVerifyRunbook(
+      {
+        requiredSchemaVersion: resolveRequiredReaderSchemaVersion(manifest, sharedCase),
+        readerSchemaVersion: MANIFEST_SCHEMA_VERSION,
+        // The version report.html names, so the two documents cannot disagree.
+        appVersion: data.toolVersion
+      },
+      {
+        // Read from the signed entries the report reads, never from the rows.
+        holdsPassiveCapture: data.captures.some(
+          ({ id }) =>
+            data.captureEngineByCaptureId.get(chainIdOf(id))?.launchedMethod === 'launched-passive'
+        )
+      }
+    )
+  )
   // The runbook's executable form (#584). Written through add() like every other
   // packaged document, so it lands in artifacts[] and in packageHash: a script
   // that verifies the package is worth no more than the package's own account of
@@ -1482,7 +1875,8 @@ function buildEvidenceZip(
         data.exportTimestamp,
         meta.notes,
         data.selectionScope,
-        meta.deletedCaptureIds
+        meta.deletedCaptureIds,
+        meta.pinNotesLeftOut
       )
     )
   }
@@ -1495,14 +1889,21 @@ function buildEvidenceZip(
   add(PACKAGE_ROOT_FILES.tsaIntermediates, [...timestampTokenCertPems].join('\n') + '\n')
   if (tsaTrust.bundled) add(PACKAGE_ROOT_FILES.tsaRoot, tsaTrust.pem)
 
-  const capturesMissingContent: string[] = []
-  const emittedScreenshotPaths = new Set<string>()
+  // Every enclosed file, in the order the contents decision gives: each
+  // Capture's own files, then each other Exhibit's file and Derived Files
+  // under the kind subdirectory the Case store uses, then each Capture's
+  // Derived Files. The paths come from the same helpers the standalone
+  // verifier derives them with, so a file this writes is a file the verifier
+  // looks for.
+  for (const file of contents.files) add(file.path, file.content)
+
+  const capturesMissingContent = data.captures
+    .filter(({ id }) => contents.ofCapture(id).pageArchive === null)
+    .map(({ id }) => id)
   const captureEvidence = data.captures.map((capture) => {
     const id = chainIdOf(capture.id)
-    const mhtml = defaultCaptureStore.readArtifact(capture.caseId, capture.id, 'mhtml')
-    const mhtmlPath = capturePagePath(id)
-    const mhtmlSha256 = mhtml ? add(mhtmlPath, mhtml) : null
-    if (!mhtml) capturesMissingContent.push(capture.id)
+    const { pageArchive, screenshot, transactionRecord, pdf, timestampTokenPath } =
+      contents.ofCapture(capture.id)
     const verification = data.verifications.find((v) => v.captureId === capture.id)
     // Same single resolution report.html and certification.html render, for the
     // same reason plus one this artifact has on its own: the package verifier
@@ -1512,34 +1913,12 @@ function buildEvidenceZip(
     // evidence.json at odds with the manifest it ships beside.
     const trusted = data.trustedTimeByCaptureId.get(capture.id) ?? UNSTAMPED
 
-    // Content-address the screenshot into the package (#118): the file name IS
-    // its sha256, and add() records it into artifacts[] so the package is
-    // self-describing. Scoped to the export package only — live on-disk storage
-    // is untouched. The .txt sidecar's integrity is bound by textSha256 in the
-    // per-capture record + the signed manifest entry; it is not re-bundled here
-    // (its content already surfaces in report.html / the MHTML page).
-    // Gated on data.screenshots, which loadExportData only populates when
-    // include.screenshots is set — so an export that omits screenshots does not
-    // ship them via the content-addressed sidecar. The raw on-disk bytes are
-    // used (not the possibly-annotated report copy) so the digest matches the
-    // screenshotHash anchored at ingest.
-    const screenshot = data.screenshots.has(capture.id)
-      ? defaultCaptureStore.readArtifact(capture.caseId, capture.id, 'png')
-      : null
-    let screenshotPath: string | null = null
-    let screenshotSha256: string | null = null
-    if (screenshot) {
-      screenshotSha256 = sha256(screenshot)
-      screenshotPath = packagedScreenshotPath(screenshotSha256)
-      // Content-addressed: identical screenshot bytes across captures resolve to
-      // the same path. Emit the zip entry once; multiple capture records may
-      // still reference it. createStoredZip does not dedupe entry names.
-      if (!emittedScreenshotPaths.has(screenshotPath)) {
-        add(screenshotPath, screenshot)
-        emittedScreenshotPaths.add(screenshotPath)
-      }
-    }
-
+    // The screenshot is content-addressed (#118): its file name is the sha256
+    // of the raw on-disk bytes, not of the possibly-annotated report copy, so
+    // the digest matches the screenshotHash anchored at ingest. The .txt
+    // sidecar's integrity is bound by textSha256 below and the signed entry;
+    // it is not re-bundled (its content already surfaces in report.html and
+    // the MHTML page).
     return {
       id,
       title: capture.title,
@@ -1552,10 +1931,14 @@ function buildEvidenceZip(
       trustedTime: trusted.trustedTime,
       tsaName: trusted.tsaName,
       stampedAt: trusted.stampedAt,
-      mhtmlPath: mhtml ? mhtmlPath : null,
-      mhtmlSha256,
-      screenshotPath,
-      screenshotSha256,
+      mhtmlPath: pageArchive?.path ?? null,
+      mhtmlSha256: pageArchive?.sha256 ?? null,
+      screenshotPath: screenshot?.path ?? null,
+      screenshotSha256: screenshot?.sha256 ?? null,
+      transactionRecordPath: transactionRecord?.path ?? null,
+      transactionRecordSha256: transactionRecord?.sha256 ?? null,
+      pdfPath: pdf?.path ?? null,
+      pdfSha256: pdf?.sha256 ?? null,
       textSha256: capture.textHash ?? null,
       // Corroboration-only TLS cert chain (#123, ADR-0002). NOT bound to the
       // captured transaction — the origin was re-contacted from the main process
@@ -1563,32 +1946,24 @@ function buildEvidenceZip(
       // differs from `capturedAt`. Surfaced labelled as corroboration; both
       // timestamps are present so a reviewer understands the interval.
       tlsCorroboration: capture.tlsCertChain ?? null,
-      timestampTokenPaths: packagedTimestampTokenPaths(timestampPathsByHash, capture.hash)
+      // evidence.json keeps this as a list; an Exhibit has at most one token path.
+      timestampTokenPaths: timestampTokenPath ? [timestampTokenPath] : []
     }
   })
 
-  // Every committed Exhibit of every other kind, under the kind subdirectory
-  // the Case store uses and keyed by Exhibit id with the stored extension (D1),
-  // with its Derived Files beside it. The paths come from the same helpers the
-  // standalone verifier derives them with, so a file this writes is a file the
-  // verifier looks for.
-  const exhibitsMissingContent: string[] = []
-  const exhibitEvidence = data.fileExhibits.map((exhibit) => {
-    if (exhibit.packagedPath && exhibit.storedPath) {
-      add(exhibit.packagedPath, reader.bytesFor(exhibit.storedPath))
-    } else {
-      exhibitsMissingContent.push(exhibit.id)
-    }
-    return {
-      ...describeExhibit(exhibit, exhibit.packagedPath !== null),
-      derivedFiles: addDerivedFiles(exhibit.derivedFiles, add, reader)
-    }
-  })
+  // Every committed Exhibit of every other kind, keyed by Exhibit id with the
+  // stored extension (D1), with its Derived Files beside it.
+  const exhibitsMissingContent = data.fileExhibits
+    .filter(({ packagedPath }) => !packagedPath)
+    .map(({ id }) => id)
+  const exhibitEvidence = data.fileExhibits.map((exhibit) => ({
+    ...describeExhibit(exhibit, exhibit.packagedPath !== null),
+    derivedFiles: derivedFileRows(exhibit.derivedFiles)
+  }))
 
   // A Capture is an Exhibit too (X35), so it appears in the same list — the
   // index a reader consults to see what the package holds is one list over
-  // every kind, not one per kind. Its bytes were enclosed by the capture pass
-  // above; only its Derived Files are added here.
+  // every kind, not one per kind.
   const captureExhibits = data.captures.map((capture) => {
     const derived = data.derivedFilesByCaptureId.get(capture.id) ?? []
     // Total over the captures by construction: `insertCapture` writes the
@@ -1603,8 +1978,8 @@ function buildEvidenceZip(
       exhibitNumber: number,
       name: capture.title,
       contentHash: capture.hash,
-      path: capturesMissingContent.includes(capture.id) ? null : capturePagePath(id),
-      derivedFiles: addDerivedFiles(derived, add, reader)
+      path: contents.ofCapture(capture.id).pageArchive?.path ?? null,
+      derivedFiles: derivedFileRows(derived)
     }
   })
 
@@ -1714,10 +2089,11 @@ const WORKING_COPY_STATEMENT =
 /**
  * The Working Copy zip (#399, ADR-0010): page archives, the operator-facing
  * screenshots, operator notes, and the WORKING-COPY.json marker that names the
- * class — nothing else. No manifest.jsonl, no report, no certification, no
- * signing key, no evidence.json, no VERIFY.md and no TSA material: every one
- * of those is evidentiary-shaped, and shipping any of them would blur the two
- * classes back together.
+ * class — nothing else. Unlike the Evidence Package's, its page archives ship
+ * only when include.captures is set (#844). No manifest.jsonl, no report, no
+ * certification, no signing key, no evidence.json, no VERIFY.md and no TSA
+ * material: every one of those is evidentiary-shaped, and shipping any of them
+ * would blur the two classes back together.
  *
  * The marker doubles as the human-readable index (path + sha256 per file), is
  * unshifted like evidence.json — outside `artifacts` and outside packageHash —
@@ -1728,38 +2104,30 @@ function buildWorkingCopyZip(
   caseId: string,
   data: ExportData,
   meta: PackageMeta,
-  reader: PackageReader
+  contents: PackageContents
 ): EvidenceZipResult {
   const { entries, artifacts, add } = createArtifactAccumulator()
   // Named as the Evidence Package names them — see resolveChainNames.
   const chainIdOf = (id: string): string => data.chainIdByCaptureId.get(id) ?? id
 
+  // Every enclosed file, in the order the contents decision gives: each
+  // Capture's page archive, operator-facing screenshot and Derived Files, then
+  // each other Exhibit's file and Derived Files.
+  for (const file of contents.files) add(file.path, file.content)
+
   const captureIndex = data.captures.map((capture) => {
-    const id = chainIdOf(capture.id)
-    const mhtml = defaultCaptureStore.readArtifact(capture.caseId, capture.id, 'mhtml')
-    const pagePath = capturePagePath(id)
-    if (mhtml) add(pagePath, mhtml)
-
-    // The operator-facing copy — annotation-burned when the option says so —
-    // keyed by capture id. Content addressing and ingest-hash matching are
-    // evidence-package concepts; this class ships what the operator works with.
-    // A Working Copy is not a verifiable object (ADR-0010) and has no reader
-    // to agree with, so its id-addressed screenshot is not in the Package
-    // Layout module; see docs/plans/2026-09-22-evidence-package-layout.md.
-    const screenshotBase64 = data.screenshots.get(capture.id)
-    const screenshotPath = screenshotBase64 ? `screenshots/${id}.png` : null // layout-exempt: Working Copy
-    if (screenshotBase64 && screenshotPath) {
-      add(screenshotPath, Buffer.from(screenshotBase64, 'base64'))
-    }
-
+    const { pageArchive, screenshot } = contents.ofCapture(capture.id)
+    const leftOut = data.annotations.get(capture.id)?.leftOut ?? []
     return {
-      id,
+      id: chainIdOf(capture.id),
       title: capture.title,
       url: capture.url,
       capturedAt: capture.timestamp,
-      pagePath: mhtml ? pagePath : null,
-      screenshotPath,
-      derivedFiles: addDerivedFiles(data.derivedFilesByCaptureId.get(capture.id) ?? [], add, reader)
+      pagePath: pageArchive?.path ?? null,
+      screenshotPath: screenshot?.path ?? null,
+      // The only place a Working Copy can say it, having no report. Absent when nothing is missing.
+      ...(leftOut.length > 0 && { annotationsLeftOut: leftOut }),
+      derivedFiles: derivedFileRows(data.derivedFilesByCaptureId.get(capture.id) ?? [])
     }
   })
 
@@ -1769,21 +2137,16 @@ function buildWorkingCopyZip(
   // package verifiable — no manifest, no signed entry, no certification — so
   // the class split is untouched: this is the operator's working set of the
   // Case's files, not a second evidentiary object.
-  const exhibitIndex = data.fileExhibits.map((exhibit) => {
-    if (exhibit.packagedPath && exhibit.storedPath) {
-      add(exhibit.packagedPath, reader.bytesFor(exhibit.storedPath))
-    }
-    return {
-      id: exhibit.id,
-      kind: exhibit.kind,
-      origin: exhibit.origin,
-      exhibitNumber: exhibit.exhibitNumber,
-      name: exhibit.name,
-      committedAt: exhibit.committedAt,
-      path: exhibit.packagedPath,
-      derivedFiles: addDerivedFiles(exhibit.derivedFiles, add, reader)
-    }
-  })
+  const exhibitIndex = data.fileExhibits.map((exhibit) => ({
+    id: exhibit.id,
+    kind: exhibit.kind,
+    origin: exhibit.origin,
+    exhibitNumber: exhibit.exhibitNumber,
+    name: exhibit.name,
+    committedAt: exhibit.committedAt,
+    path: exhibit.packagedPath,
+    derivedFiles: derivedFileRows(exhibit.derivedFiles)
+  }))
 
   if (meta.notes !== null) {
     add(
@@ -1793,7 +2156,8 @@ function buildWorkingCopyZip(
         data.exportTimestamp,
         meta.notes,
         data.selectionScope,
-        meta.deletedCaptureIds
+        meta.deletedCaptureIds,
+        meta.pinNotesLeftOut
       )
     )
   }
@@ -1877,7 +2241,8 @@ export function buildNotesMarkdown(
   exportedAt: string,
   notes: Note[],
   scope?: NotesSelectionScope | null,
-  deletedCaptureIds?: ReadonlySet<string>
+  deletedCaptureIds?: ReadonlySet<string>,
+  pinNotesLeftOut = 0
 ): string {
   const oneLine = (s: string): string => s.replace(/\s+/g, ' ').trim()
   const head = [
@@ -1897,12 +2262,27 @@ export function buildNotesMarkdown(
             `${scope.omittedNoteCount === 1 ? 'is' : 'are'} not included`,
           'here: a note attached to no capture, or to a capture outside the selection, is left',
           'behind by the scope, and so is a note attached to a selected capture that also points',
-          "at another of the case's captures this export leaves out."
+          "at another of the case's captures this export leaves out.",
+          // An image Exhibit's pins are printed nowhere else (#2540).
+          ...(notes.some((note) => note.pin?.onImage)
+            ? ['It also holds the notes on pins on the images in the selection.']
+            : [])
+        ]
+      : []),
+    // A pin's note leaves the app only with its pin (#2540).
+    ...(pinNotesLeftOut > 0
+      ? [
+          '',
+          `Pin notes left out: ${pinNotesLeftOut} note${pinNotesLeftOut === 1 ? '' : 's'} on ` +
+            `pins ${pinNotesLeftOut === 1 ? 'is' : 'are'} not included here, because this ` +
+            'export does not include pins.'
         ]
       : [])
   ]
   const sections = notes.map((note) => {
     const facts = [
+      // A pin's Note has no title; the pin it belongs to names it (#2540).
+      ...(note.pin ? [`- Pin: ${note.pin.number}`] : []),
       `- Created: ${note.createdAt}`,
       `- Updated: ${note.updatedAt}`,
       // A note in a Shared Case keeps its link to a deleted Capture (#1877),
@@ -1915,6 +2295,7 @@ export function buildNotesMarkdown(
                 : '')
           ]
         : []),
+      ...(note.pin?.onImage ? [`- Attached to image: ${note.pin.captureId}`] : []),
       // The anchor is a second, independent pointer at a Capture, and the
       // selection scope reads it to withhold (#985), so a recipient has to be
       // able to see it: on a scoped package it is either a second selected
@@ -1933,7 +2314,7 @@ export function buildNotesMarkdown(
       '',
       '---',
       '',
-      `## ${oneLine(note.title) || 'Untitled note'}`,
+      `## ${oneLine(note.title) || (note.pin ? `Pin ${note.pin.number}` : 'Untitled note')}`,
       '',
       ...facts,
       '',
@@ -1941,88 +2322,6 @@ export function buildNotesMarkdown(
     ].join('\n')
   })
   return head.join('\n') + sections.join('') + '\n'
-}
-
-/**
- * Maps an Exhibit content hash to the single timestamp-token path the package
- * uses for it. Exhibits that share a content hash share one token file, named
- * after the first such Exhibit — so a per-Exhibit path would be wrong for the
- * rest. Defined once here and consumed by both the packager and the report, so
- * the file the zip writes and the path the documents cite are one decision.
- *
- * That agreement was only ever packager-versus-report. Admission is now the
- * resolver's own verdict too (#1108): an entry contributes a path only where
- * `stampFor` — the function the trusted-time axis is resolved with — accepts
- * it, which it does not for a token that fails to parse or whose message
- * imprint attests other content. Before this, such a token was enclosed and
- * cited beside an exhibit the same documents called unstamped.
- */
-function buildTimestampTokenPaths(
-  subjects: TokenSubject[],
-  timestampEntries: ManifestTimestampEntry[]
-): Map<string, string> {
-  const byHash = new Map<string, string>()
-  for (const entry of timestampEntries) {
-    if (!stampFor(entry, entry.captureContentHash)) continue
-    for (const subject of subjects) {
-      if (subject.contentHash !== entry.captureContentHash) continue
-      if (byHash.has(subject.contentHash)) break
-      byHash.set(subject.contentHash, timestampTokenPath(subject.id))
-      break
-    }
-  }
-  return byHash
-}
-
-/**
- * What the package will actually contain for each capture. Paths are derived
- * from the same manifest snapshot and the same filesystem the packager reads,
- * so the report cannot cite a file that was never written; a non-package export
- * encloses nothing and therefore gets no paths at all.
- *
- * imageAnnotated is deliberately NOT gated on the format: burning happens
- * whenever annotations are set to 'burned', so a standalone HTML report must
- * disclose it just as loudly as a packaged one.
- */
-function buildPackagedPaths(
-  data: ExportData,
-  options: ExportOptions,
-  tokenPaths: Map<string, string>,
-  screenshotDigests: Map<string, string>,
-  annotatedCaptureIds: Set<string>
-): Map<string, PackagedArtifacts> {
-  const paths = new Map<string, PackagedArtifacts>()
-  const isPackage = options.format === 'zip'
-
-  for (const capture of data.captures) {
-    // The CAPTURE path, which `createPackageReader` deliberately does not
-    // cover: `existsSync` here, and a separate `readArtifact` in the zip
-    // builders. It predates #1156 and stays as it was, so an archive that can
-    // be large is not held in memory from classification to assembly.
-    //
-    // A Capture artifact that is present but unreadable when the export
-    // classifies it fails the whole export with that error and writes no
-    // package (test: refuses the export when a capture artifact is present but
-    // unreadable). An artifact that disappears between classification and
-    // assembly is the pre-existing Capture path: the package is written with
-    // the report naming a file the zip lacks, and both verifiers FAIL it on
-    // the missing artifact (evidencePackage.ts:505). The reader closes that
-    // window for non-Capture Exhibits and Derived Files only; closing it for
-    // Captures is the follow-up named in the findings list.
-    const { abs } = defaultCaptureStore.artifactPaths(capture.caseId, capture.id, 'mhtml')
-    const screenshotDigest = screenshotDigests.get(capture.id)
-    const pageArchive = capturePagePath(data.chainIdByCaptureId.get(capture.id) ?? capture.id)
-    paths.set(capture.id, {
-      pageArchive: isPackage && existsSync(abs) ? pageArchive : null,
-      screenshot: isPackage && screenshotDigest ? packagedScreenshotPath(screenshotDigest) : null,
-      timestampToken: tokenPaths.get(capture.hash) ?? null,
-      // Recorded regardless of format: the exhibit reproduces the image either
-      // way, so it must be able to label it with the digest of what it shows.
-      screenshotDigest: screenshotDigest ?? null,
-      imageAnnotated: annotatedCaptureIds.has(capture.id)
-    })
-  }
-  return paths
 }
 
 function isTimestampEntry(entry: Record<string, unknown>): entry is ManifestTimestampEntry {

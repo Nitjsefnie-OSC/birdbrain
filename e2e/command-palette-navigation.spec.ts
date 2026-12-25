@@ -1,3 +1,4 @@
+import type { BirdbrainAPI } from '@shared/birdbrainApi'
 import { test, expect } from './fixtures/electronApp'
 import { createCase } from './fixtures/seed'
 
@@ -23,10 +24,11 @@ test.describe('Command palette', () => {
     const input = palette(page).getByPlaceholder('Switch case...')
     await expect(input).toBeFocused()
 
-    // Typing filters by name, case-insensitively.
+    // Typing filters by name, case-insensitively. A case row's name starts with the
+    // case name; the open Case's sharing row ends with it, so the matches are anchored.
     await input.fill('alpha')
-    await expect(palette(page).getByRole('button', { name: /Palette Alpha/ })).toBeVisible()
-    await expect(palette(page).getByRole('button', { name: /Palette Bravo/ })).toHaveCount(0)
+    await expect(palette(page).getByRole('button', { name: /^Palette Alpha/ })).toBeVisible()
+    await expect(palette(page).getByRole('button', { name: /^Palette Bravo/ })).toHaveCount(0)
 
     // Enter opens the highlighted case on its Captures view and closes.
     await input.press('Enter')
@@ -47,13 +49,13 @@ test.describe('Command palette', () => {
     await page.keyboard.press('Control+k')
     await expect(palette(page)).toBeHidden()
 
-    // A query that matches nothing says so, and Enter goes to New Case.
+    // A query that matches nothing says so, and Enter goes to the New Case start step.
     await page.keyboard.press('Control+k')
     await palette(page).getByPlaceholder('Switch case...').fill('zzz-no-such-case')
     await expect(palette(page)).toContainText('No cases match')
     await palette(page).getByPlaceholder('Switch case...').press('Enter')
     await expect(palette(page)).toBeHidden()
-    await expect(page.getByTestId('case-name-input')).toBeVisible()
+    await expect(page.getByTestId('case-start-step')).toBeVisible()
   })
 
   test('arrow keys move the highlight and clicking outside closes', async ({ page }) => {
@@ -63,7 +65,7 @@ test.describe('Command palette', () => {
     await page.keyboard.press('Control+k')
     const input = palette(page).getByPlaceholder('Switch case...')
     await input.fill('Arrow')
-    const options = palette(page).getByRole('button', { name: /Arrow (One|Two)/ })
+    const options = palette(page).getByRole('button', { name: /^Arrow (One|Two)/ })
     await expect(options).toHaveCount(2)
 
     // Whichever case is listed second is the one ArrowDown then Enter opens.
@@ -77,6 +79,83 @@ test.describe('Command palette', () => {
     await expect(palette(page)).toBeVisible()
     await page.mouse.click(10, 10)
     await expect(palette(page)).toBeHidden()
+  })
+
+  test('ArrowDown walks past the last Case into the actions, and Enter runs one', async ({
+    page
+  }) => {
+    const caseId = await createCase(page, 'Arrow Share')
+
+    await page.keyboard.press('Control+k')
+    const input = palette(page).getByPlaceholder('Switch case...')
+    await input.fill('Arrow Share')
+    await expect(palette(page).getByRole('button', { name: /^Arrow Share/ })).toHaveCount(1)
+
+    // One Case listed: the next rows are Create new case, then Share this Case….
+    const create = palette(page).getByRole('button', { name: 'Create new case' })
+    const share = palette(page).getByTestId('palette-share-case')
+    await input.press('ArrowDown')
+    await expect(create).toHaveClass(/bg-accent-subtle/)
+    await input.press('ArrowDown')
+    await expect(share).toHaveClass(/bg-accent-subtle/)
+    await input.press('ArrowUp')
+    await expect(create).toHaveClass(/bg-accent-subtle/)
+    await input.press('ArrowDown')
+
+    await input.press('Enter')
+    await expect(palette(page)).toBeHidden()
+    await page.waitForURL(new RegExp(`#/cases/${caseId}/settings`))
+    await expect(page.getByTestId('not-shared-card')).toBeVisible()
+  })
+
+  // The unit tests stub scrollIntoView and fire mouseenter by hand; this drives the real list
+  // and the events Chromium sends a pointer resting over it (#2019).
+  test('the Case list follows the arrow keys, and a wheel hands the highlight back to the pointer', async ({
+    page
+  }) => {
+    await page.evaluate(async () => {
+      const bb = (window as unknown as { birdbrain: BirdbrainAPI }).birdbrain
+      for (let i = 1; i <= 10; i++) {
+        await bb.cases.create({ name: `Scroll ${String(i).padStart(2, '0')}` })
+      }
+    })
+    await page.reload()
+    await page.waitForSelector('[data-testid="app-ready"]', { timeout: 15000 })
+
+    await page.keyboard.press('Control+k')
+    const input = palette(page).getByPlaceholder('Switch case...')
+    await input.fill('Scroll')
+    const list = palette(page).getByTestId('palette-case-list')
+    const rows = list.getByRole('button')
+    await expect(rows).toHaveCount(10)
+    const listBox = (await list.boundingBox())!
+
+    // Rest the pointer on the first row, where an Operator's hand on the mouse would leave it.
+    const pointerY = listBox.y + 20
+    await page.mouse.move(listBox.x + listBox.width / 2, pointerY)
+    await expect(rows.nth(0)).toHaveClass(/bg-accent-subtle/)
+
+    for (let i = 0; i < 9; i++) await input.press('ArrowDown')
+    await expect(rows.nth(9)).toHaveClass(/bg-accent-subtle/)
+    // Chromium sends the rows the scroll slid under the pointer their mouseenter after the
+    // scroll settles, so give it time to do so before checking the keys kept the highlight.
+    await page.waitForTimeout(500)
+    await expect(rows.nth(9)).toHaveClass(/bg-accent-subtle/)
+    const lastBox = (await rows.nth(9).boundingBox())!
+    expect(lastBox.y).toBeGreaterThanOrEqual(listBox.y)
+    expect(lastBox.y + lastBox.height).toBeLessThanOrEqual(listBox.y + listBox.height + 1)
+
+    // A wheel scroll is the pointer's: the row it slides under the pointer takes the highlight,
+    // so Enter still opens a row the Operator can see.
+    await page.mouse.wheel(0, -120)
+    const highlighted = list.locator('button.bg-accent-subtle')
+    await expect
+      .poll(async () => {
+        const box = await highlighted.boundingBox()
+        return box !== null && box.y <= pointerY && pointerY <= box.y + box.height
+      })
+      .toBe(true)
+    await expect(rows.nth(9)).not.toHaveClass(/bg-accent-subtle/)
   })
 })
 

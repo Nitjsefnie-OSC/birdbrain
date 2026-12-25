@@ -48,34 +48,42 @@ _Avoid_: backup, dump, case file.
 
 ### Acquisition
 
-Clauses marked _Planned_ describe decisions in [`ADR-0034`](docs/adr/0034-the-app-acquires-and-the-extension-is-a-companion.md) and [`ADR-0035`](docs/adr/0035-one-transaction-record-per-capture.md) that no build implements yet. Until they ship, the extension acquires every operator-witnessed Capture itself.
+Clauses marked _Planned_ describe decisions in [`ADR-0034`](docs/adr/0034-the-app-acquires-and-the-extension-is-a-companion.md) and [`ADR-0035`](docs/adr/0035-one-transaction-record-per-capture.md) that no build implements yet. Until they ship, the extension acquires every operator-witnessed Capture itself. Under **Background Job** and **Batch**, and in the relationship that names them, _Planned_ marks what the [batch capture throughput design](docs/specs/2026-11-09-batch-capture-throughput-design.md) adds and no build implements yet. Under **Media Retrieval**, _Planned_ marks what [`ADR-0063`](docs/adr/0063-a-media-retrieval-is-an-exhibit-and-may-use-an-external-downloader.md) decides and no build implements yet.
 
 **Capture**:
-The primary artifacts taken from one observation of a single web page, stored on disk under its Case directory and indexed in the database: MHTML and, as available, a screenshot today. Legacy Captures may be HTML only. _Planned:_ a Transaction Record and a PDF join the artifacts, and the Manifest Entry inventories which artifacts are present and why any is absent.
+The primary artifacts taken from one observation of a single web page, stored on disk under its Case directory and indexed in the database: MHTML and, as available, a screenshot today, and for a `background` Capture a Transaction Record, unless recording it failed, and a PDF of the page, printed after everything else, unless the print failed, was over a size limit, or would have shown a page the window navigated to after the save. Legacy Captures may be HTML only. A `background` Capture's Manifest Entry carries an inventory: which artifacts the Capture holds and why any is absent, what the Transaction Record lacks, the Image Source Pinning counts, and the screenshot's size and whether it was scaled down, cut short, or trimmed. A `launched` Capture carries the same inventory, with a Transaction Record when recording began before the page's document request and a PDF unless the print failed; a launched browser pins no image, so its Image Source Pinning counts are zero. A `duplicate` of one carries its source's inventory and copies its Transaction Record and PDF. _Planned:_ Captures acquired by the other Capture Methods carry the inventory and a PDF too.
 _Avoid_: page, snapshot, record.
 
 **Transaction Record**:
-_Planned._ The WARC holding the HTTP requests and responses of the observed navigation that the browser handed over complete, from its first request to the moment of Capture. The Capture's inventory accounts for every exchange the record lacks or holds in part: one served from the cache, failed, cancelled, still in flight, or over the size budget, and a request whose body the browser did not hand over in full. The record holds what the browser's network stack handed over (decoded bodies, headers as parsed), never bytes read off the wire. The values of four standard credential headers (`Cookie`, `Set-Cookie`, `Authorization`, `Proxy-Authorization`) are replaced with a marker before the record is written, and the inventory names them ([`ADR-0036`](docs/adr/0036-credential-header-values-never-enter-a-transaction-record.md)). A Transaction Record from a launched browser (`launched` or `launched-passive`) holds no request body, and the inventory lists each request whose body the engine withheld ([`ADR-0051`](docs/adr/0051-a-launched-browser-records-no-request-body.md)). A secret in any other header, a URL, or a response body stays in the record, and so does one in a request body of a `background` record. Present only when recording was on before the page loaded; never reconstructed afterwards.
+The WARC holding the HTTP requests and responses of the observed navigation that the browser handed over complete, from its first request to the moment of Capture. `background` Captures carry one today, unless recording failed, and `launched` Captures carry one unless recording failed or did not cover the page from its document request, such as a page that began loading before recording started or the first page of a tab opened by Ctrl-click or middle-click; the inventory records why one is absent. A `launched` record is taken with the browser's HTTP cache disabled, and its inventory says so and counts the exchanges a service worker served. A `launched-passive` Capture always carries one, because passive capture stores no page without one. The Capture's inventory accounts for every exchange the record lacks or holds in part: one served from the cache, failed, cancelled, still in flight, reported finished with no response, or over the size budget, and a request whose body the browser did not hand over in full. The record holds what the browser's network stack handed over (decoded bodies, headers as parsed), never bytes read off the wire. The values of four standard credential headers (`Cookie`, `Set-Cookie`, `Authorization`, `Proxy-Authorization`) are replaced with a marker before the record is written, and the inventory names them ([`ADR-0036`](docs/adr/0036-credential-header-values-never-enter-a-transaction-record.md)). A Transaction Record from a launched browser (`launched` or `launched-passive`) holds no request body, and the inventory counts the request bodies the engine withheld ([`ADR-0051`](docs/adr/0051-a-launched-browser-records-no-request-body.md)). A `launched` record also keeps no response body the browser returns as text, the page's own document included, and the inventory counts each one it left out. A secret in any other header, a URL, or a response body stays in the record, and so does one in a request body of a `background` record. Present only when recording was on before the page loaded; never reconstructed afterwards.
 _Avoid_: network log, HAR, archive, WARC file (as the general term).
 
 **Capture Server**:
-The Hono HTTP server in the main process (port 19845) that the Chrome extension posts captures to. The extension's only way into the ingest path of the Capture Lifecycle; a background Recapture reaches that path without the server. Transport only: a route parses the request, hands it to the Capture Lifecycle, and maps the outcome to a status code. It holds no admission policy.
+The Hono HTTP server in the main process (port 19845) that the Chrome extension posts captures to. The extension's only way into the Capture Lifecycle; a Background Job and a clicked Capture in a launched browser reach its admission without the server. Transport only: a route parses the request, hands it to the Capture Lifecycle, and maps the outcome to a status code. It holds no admission policy.
 _Avoid_: ingest server, capture API.
 
 **Active Case**:
-The one Case the extension is working in. Chosen by the Operator; required before a Capture Session can start and before the extension may attach a Tag or Note to a page.
+The one Case the Operator is working in, chosen in the app or from the extension. Required before a Capture Session can start and before the extension may attach a Tag or Note to a page. _Planned:_ a browser Birdbrain launched works in the Active Case of its Capture Session, and the Companion carries the Active Case into the Operator's everyday browser.
 _Avoid_: current case, selected case, open case.
 
 **Capture Session**:
-The state between the Operator starting and stopping work into the Active Case. While it runs, the Active Case's Selectors are matched against browsed pages. With passive capture withdrawn (ADR-0013), a running session captures nothing by itself. _Planned:_ in a browser Birdbrain launched, recording is on during a session, so every Capture taken during it carries a Transaction Record, and passive capture returns there only: the session captures every page that loads, or only the pages a Selector matches (ADR-0037). The everyday browser never captures without a click.
+The state between the Operator starting and stopping work into the Active Case. While it runs, the Active Case's Selectors are matched against browsed pages. In a browser Birdbrain launched, the session captures every page that loads, or only the pages a Selector matches, when the Operator chose that at launch (ADR-0037), and the everyday browser never captures without a click. _Planned:_ in a browser Birdbrain launched, recording is on during a session, so every Capture taken during it carries a Transaction Record.
 _Avoid_: session (unqualified), auto-capture, recording mode.
 
+**Capture Scope**:
+The browsing a Capture Session may record and capture in: every tab and window in the default browser context of a browser Birdbrain launched, while the session runs, and never the Operator's everyday browser (ADR-0037). Any other browser context, such as a private window, has a cookie store of its own, so the engine never records or captures in it ([stage 2 design](docs/specs/2026-10-10-capture-engine-launched-browser-design.md#tabs-windows-and-browser-contexts)). The engine enforces the boundary, so the Manifest Entry of a Capture taken inside it states the boundary through its Capture Method, as one the engine enforced, never as the Operator's declaration. That statement is signed with the installation's key: it shows that software enforcing the boundary wrote the entry, and it does not constrain an Operator who holds that key ([`SECURITY.md`](SECURITY.md)).
+_Avoid_: designated window, capture window, scope (unqualified).
+
+**Port mode**:
+_Planned._ A Capture Session in which Birdbrain drives the launched browser over a debugging port on the computer's loopback address instead of the pipe, chosen by the Operator at the session's first launch for the whole session ([`ADR-0034`](docs/adr/0034-the-app-acquires-and-the-extension-is-a-companion.md), amended 2026-12-01). Pages do not see the browser's automation flag. Any program on the computer can take over the browser and read its cookies, and each Capture's Manifest Entry states the connection.
+_Avoid_: debug mode, remote debugging mode, stealth mode.
+
 **Capture Lifecycle**:
-Operations that mutate an MHTML Capture beyond its database row: admission of a request from any extension route (operator gate, Active Case resolution, exclusion, the manual dedup window, the screenshot cap, the session count, the activity events), ingestion (parse, hash, store, schedule selector matching), duplication, deletion (manifest entry + DB row + on-disk files, one at a time or as a batch), verification, and case-wide re-extraction. The forensic-bearing path. Legacy HTML Captures (pre-migration v11) appear in deletion and verification but have no manifest entry and no ingest path; new Captures are MHTML-only.
+Operations that mutate an MHTML Capture beyond its database row: admission of a request from any extension route (operator gate, Active Case resolution, exclusion, the manual dedup window, the screenshot cap, the session count, the activity events) and of a clicked Capture from a browser Birdbrain launched (the same operator gate, case and exclusion check, with the exclusion policy applied to both the committed URL and the address at the cut, and no manual dedup window) and of a Background Job (the Case, which must exist when the job is queued and must not be archived, and the exclusion policy, asked as the job is queued, again as it starts, and on the address its render ended on; the queue applies the operator gate when a job is queued, resumed or retried, and the ingest applies it before anything is signed; no manual dedup window), ingestion (parse, hash, store, schedule selector matching), duplication, deletion (manifest entry + DB row + on-disk files, one at a time or as a batch), verification, and case-wide re-extraction. The forensic-bearing path. Legacy HTML Captures (pre-migration v11) appear in deletion and verification but have no manifest entry and no ingest path; new Captures are MHTML-only.
 _Avoid_: capture service, capture manager.
 
 **Capture Method**:
-How a Capture was produced. Today: by the Chrome extension (`extension`, operator-witnessed), by a silent hidden-window render (`background`), or by copying another Capture in the same Case (`duplicate`, which observed nothing). _Planned:_ `companion` (through the Companion in the Operator's everyday Chromium browser, operator-witnessed, never a Transaction Record), `launched` (in a browser Birdbrain launched, operator-witnessed, a Transaction Record when recording began before the page's document request), and `launched-passive` (taken by a running Capture Session in a launched browser without a click, never operator-witnessed) replace `extension`, which stays as a legacy value on Captures already written; a launched browser runs only inside a Capture Session, apart from the windowless seeding launch of a Persona cookie import, which opens no window and loads no page ([`ADR-0034`](docs/adr/0034-the-app-acquires-and-the-extension-is-a-companion.md)). Which Persona was present is recorded beside the method, never inside it.
+How a Capture was produced. Today: by the Chrome extension (`extension`, operator-witnessed), by a silent hidden-window render (`background`), by copying another Capture in the same Case (`duplicate`, which observed nothing), by the Operator's click in a browser Birdbrain launched (`launched`, operator-witnessed, a Transaction Record when recording began before the page's document request; not offered on macOS until it is validated there), or by a running Capture Session in a launched browser without a click (`launched-passive`, never operator-witnessed). _Planned:_ `companion` (through the Companion in the Operator's everyday Chromium browser, operator-witnessed, never a Transaction Record) joins `launched` and `launched-passive` in replacing `extension`, which stays as a legacy value on Captures already written; a launched browser runs only inside a Capture Session, apart from the windowless seeding launch of a Persona cookie import, which opens no window and loads no page ([`ADR-0034`](docs/adr/0034-the-app-acquires-and-the-extension-is-a-companion.md)). Which Persona was present is recorded beside the method, never inside it.
 _Avoid_: capture type, capture mode, persona-window.
 
 **Companion**:
@@ -86,24 +94,40 @@ _Avoid_: extension (unqualified), plugin, add-on.
 A fresh background Capture of an existing Capture's URL, stored as a linked sibling that supersedes it. The original is never touched; both stay fully visible.
 _Avoid_: refresh, re-fetch, update.
 
+**Background Job**:
+One URL the Operator asked Birdbrain to render in the background into a Case, held from the moment it is accepted until it ends: stored as a `background` Capture, skipped by a rule that refuses it, or failed. A Recapture, a pasted URL's Capture and a link Capture each come from a Background Job. Today the queue lives in memory and is lost when the app closes. _Planned:_ a Background Job can also end cancelled, and it has a stored record that survives a restart. That record is the job's state, never evidence: it stays out of the Manifest, and nothing that verifies a Capture reads it.
+_Avoid_: task, queue item, recapture (for a job that supersedes nothing).
+
+**Batch**:
+_Planned._ The Background Jobs one Operator action queued, always into one Case. A single Recapture from the Capture menu is a Batch of one, and a retried Background Job stays in the Batch that first queued it.
+_Avoid_: run, bulk job.
+
 **Duplicate**:
 A byte-for-byte copy of a Capture whose integrity verifies at the moment of copying, stored in the same Case as its own Capture with a Manifest Entry linking back to the source. It observed nothing and is never a second sighting of the page.
 _Avoid_: copy, clone, second capture.
 
+**Media Retrieval**:
+_Planned._ A request the Operator starts, after a Capture is stored, for one media file that Capture's page referenced, stored as an Exhibit of its own that names the Capture. It is a second retrieval, made at a later moment and often by a different program, and never shows what the page played during the Capture.
+_Avoid_: rich capture, media capture, video capture, download (as the term).
+
 **Consent Suppression**:
 The record that maintained consent/cookie-notice filter lists were active while a background Recapture rendered. Absent for operator-witnessed Captures and for renders where the filter engine was unavailable.
 _Avoid_: cookie blocking, banner removal.
+
+**Image Source Pinning**:
+The record that a background Recapture pointed each image it displayed from a set of alternatives (an `img` with `srcset`, not a `picture`'s) at the source it displayed, before the screenshot and the MHTML, narrowing the set of one displayed from a width or a density other than 1x to that candidate so it keeps its density, with how many images that covered and how many of those were still loading, or had failed to load, just before the save ([ADR-0055](docs/adr/0055-a-background-render-pins-image-sources.md)). The counts cover only images that had settled and displayed an image before the pin. An image still loading, one that failed to load, one shown from a `blob:` address, and any image in a frame or a shadow root are left as they are and not counted. A `duplicate` carries its source's. Absent for operator-witnessed Captures and for Captures with no inventory.
+_Avoid_: `srcset` rewrite, image fix.
 
 **Egress**:
 The network path Birdbrain's outbound traffic takes: Direct from the Operator's own connection, through a Proxy, or through Tor. Set once for the installation; while it is not Direct, nothing Birdbrain sends leaves directly, and a Capture that Birdbrain renders records which Egress it used and the Operator's label for it. It hides where the Operator is, not what browser is looking. A VPN on the Operator's machine or network leaves the Egress Direct: Birdbrain still sends directly and the VPN carries the traffic.
 _Avoid_: route, VPN mode, anonymous mode.
 
 **Scroll-to-load**:
-An optional phase before a Capture's artifacts are taken in which the page is scrolled to trigger lazy-loaded content. _Planned:_ whether it was requested, whether it ran, and how it ended are recorded in the Manifest Entry, and a Scroll-to-load that fails never silently yields a static Capture. Today the background renderer already fails closed when a scroll step fails, and records nothing; the extension's scrolling capture does neither (#1667).
+An optional phase before a Capture's artifacts are taken in which the page is scrolled to trigger lazy-loaded content. A `background` Capture's Manifest Entry records that the phase was requested, whether it ran, how it ended, the last height it read of the document, body or inner panel it scrolled, and whether it lifted a scroll lock. A scroll step that throws, or a lifted scroll lock that cannot be restored, fails the Capture. _Planned:_ the extension's scrolling capture, which records nothing and keeps a static Capture when scrolling fails, gives way to the Companion, whose Captures record the phase the same way ([companion design](docs/specs/2026-10-17-capture-engine-companion-design.md)).
 _Avoid_: scrolling capture, scrolling mode, pre-scroll.
 
 **Bound TLS Details**:
-_Planned._ The TLS security details the browser reported on the response that produced a Capture's bytes, recordable only because the engine was attached before the request was sent (`launched` in a Chromium browser, and `background`). A property of the Capture itself, unlike the TLS Cert Chain. Absent for cached responses, for Firefox, and for `companion` and `duplicate` Captures.
+The TLS security details the browser reported on the response that produced a Capture's bytes: when the page navigated itself, the last navigation that replaced the page, never one the browser cancelled, such as a download or an empty answer. Recordable only because the engine was attached before the request was sent. `background` Captures and `launched` Captures in a Chromium browser carry them today; a `launched` Capture carries them only when its tab's navigation was recorded from its document request. A property of the Capture itself, unlike the TLS Cert Chain: the browser's summary, holding no certificate bytes. Absent, with the reason in the Manifest Entry, when the Capture has no Transaction Record, for an `http:` page, for a cached response, when the browser reported none, when the window committed a page after network recording stopped and before the save, a reload of the same address included, and when the page the Capture saved is one no recorded request produced, such as the blank page the window loads first, which the page can go back to; absent for Firefox, and for `companion` and `duplicate` Captures.
 _Avoid_: capture cert, TLS evidence, cert chain (for this).
 
 **Extracted Text**:
@@ -144,6 +168,14 @@ _Avoid_: audit log, journal, ledger.
 One signed line of the Manifest, of type `capture`, `deletion`, `timestamp`, `export`, `archive-export`, `import`, `exhibit`, `derivation`, `renumber`, `member-add`, `member-revoke`, `merge`, or `exclude`.
 _Avoid_: manifest record, log line.
 
+**Chain Id**:
+The id an Exhibit's own Manifest Entry names it by. It differs from the Exhibit's id only when a Case Archive import renamed the Exhibit to avoid an id collision.
+_Avoid_: signed name, original id.
+
+**Confirmed Chain Id**:
+A Chain Id the id map an `import` entry anchors vouches for. A Chain Id worked out only from an Exhibit's place in the chain and its bytes is inferred: it may be right, but nothing signed confirms it.
+_Avoid_: resolved id, guessed id.
+
 **Shared Case**:
 A Case held by more than one installation: one Manifest per member, plus `merge` entries naming other members' heads. Verification proves each member's chain under that member's key, that every `merge` names chain states that exist, and that every citation resolves to one Exhibit.
 _Avoid_: team case, synced case, collaborative case (as the term).
@@ -151,6 +183,14 @@ _Avoid_: team case, synced case, collaborative case (as the term).
 **Owner**:
 The installation that created a Shared Case. The only one that writes `member-add`, `member-revoke`, and `exclude`; the roster is read from its Manifest and nowhere else.
 _Avoid_: host, creator, administrator.
+
+**Member**:
+An installation in a Shared Case's roster, added by the Owner's `member-add` and removed from sync by its `member-revoke`. A member signs its own chain with its installation key and is cited by its Member Code; one person on two machines is two members. A revoked member keeps the copy it holds.
+_Avoid_: peer, user (as the term).
+
+**Invite**:
+The single-use string (`bbinvite1` and base32) the Owner creates to admit one installation to a Shared Case. It names the Owner's node and relay, never a direct address, carries a one-time secret, and expires after 24 hours. Using it sends a join request that the Owner approves, assigning a Member Code, or declines.
+_Avoid_: invitation code, ticket (the transport ticket is one field inside it).
 
 **Member Code**:
 The one-to-three character prefix (`[A-Z0-9]`) the Owner assigns a member at approval, recorded in its `member-add`. In a Shared Case a citation is `<Member Code>-<Exhibit Number>`; a Case with no `member-add` has no prefix.
@@ -161,7 +201,7 @@ The hash over a canonicalized Manifest Entry together with its predecessor's Ent
 _Avoid_: line hash, record hash.
 
 **Content Hash**:
-The SHA-256 over a Capture's stored bytes. The identity a Timestamp Token attests to, and what chain verification re-computes.
+The SHA-256 over a Capture's stored bytes. What chain verification re-computes, and one of the two subjects a Timestamp Token can attest to; the other is a `merge` entry's Entry Hash.
 _Avoid_: file hash, capture hash.
 
 **Trusted Time**:
@@ -169,7 +209,7 @@ The axis recording whether a Capture's Content Hash is anchored by an RFC 3161 t
 _Avoid_: timestamp status, stamp state.
 
 **Timestamp Token**:
-The RFC 3161 token returned by a TSA, binding an asserted time to a submitted imprint.
+The RFC 3161 token returned by a TSA, binding an asserted time to a submitted imprint. Its subject is a Content Hash or, with `subject: 'entry'`, the Entry Hash of a `merge` entry: the receipt a receiving member stamps, which dates the receipt and not any Capture.
 _Avoid_: stamp, TSA response.
 
 **TSA**:
@@ -209,7 +249,7 @@ Operations that create, update, or delete a Selector and asynchronously reconcil
 _Avoid_: selector service, selector manager.
 
 **Persisted Match**:
-A row in `selector_matches` recording that a Selector's pattern hit a specific Capture's stored text. The source of truth for case-wide counts, dashboard badges, and CSV export. Eventually consistent with the Selector definition (async re-match window).
+A row in `selector_matches` recording that a Selector's pattern hit a specific Capture's stored text. The source of truth for case-wide counts, dashboard badges, and CSV export. Eventually consistent with the Selector definition (async re-match window). Records when it was found (`matched_at`) and which pass found it (`match_origin`: `capture-time`, `create`, `update` or `rescan`); a later pass that finds it again keeps the first values, except that an edit to the Selector's pattern deletes its matches and finds them again as `update`. Both are null on a row from before migration 46 and on one imported from a Case Archive older than version 16, and the import leaves null any value that is not one Birdbrain writes: a null makes no claim about when or why that match was found.
 _Avoid_: selector hit, match record.
 
 **Foreground Match Preview**:
@@ -229,15 +269,17 @@ An Operator's per-Capture bookmark, used to filter the capture list. Purely orga
 _Avoid_: pin, star.
 
 **Annotation**:
-A geometric shape drawn over a Capture's screenshot - rectangle, arrow, highlight, redaction, or pin.
+A mark on a Capture's screenshot or on an image Exhibit, such as a rectangle, arrow, highlight, text
+label, freehand stroke, Redaction or Pin. The image is never changed. An image Exhibit takes no
+Redaction until the report prints image Exhibits.
 _Avoid_: markup, drawing, note.
 
 **Pin**:
-A numbered Annotation carrying its own body text, so a mark on the image has a written explanation.
+A numbered Annotation whose written explanation is a **Note** in the Case: the Note has the Pin's id, author and Case, and appears in Notes beside every other Note. The Pin keeps a plain text copy of that Note for releases that do not read it, and shows that copy only while its author has written no Note for it.
 _Avoid_: callout, marker.
 
 **Redaction**:
-An Annotation that obscures a region. Burned into the reproduced image in `report.html` only - the stored original and the content-addressed copy inside the Evidence Package stay unannotated.
+An Annotation that obscures a region. Burned into the reproduced image in `report.html`, and into the screenshots a Working Copy copies, unless the Operator switches Redactions off for that export - the stored original and the content-addressed copy inside the Evidence Package stay unannotated.
 _Avoid_: blackout, mask, censor.
 
 **Mention**:
@@ -310,6 +352,10 @@ _Avoid_: export hash, bundle hash.
 Where each member of an Evidence Package sits and what it is named: the page archive, screenshot and Timestamp Token of a Capture, the file of any other Exhibit, each Derived File, and the fixed root documents. Held once and read by the writer, by Package Verification, and by the Verify Runbook, so no two of them can name the same member differently.
 _Avoid_: package structure, zip layout, file tree.
 
+**Package Contents**:
+The files one export encloses: for each Exhibit in its scope, the Exhibit's own files, its Derived Files and its Timestamp Token, each either enclosed or left out. Decided once for an export, so the report, the index, the Certification and the package cannot state different contents.
+_Avoid_: file list, package manifest, inventory (a Capture's Manifest Entry carries one).
+
 **Evidence Profile**:
 The versioned public specification of Birdbrain's evidence protocol - schemas, package layout, canonicalization, verification statuses, and migration rules. Not yet published; required before general forensic-assurance claims ([`ADR-0004`](docs/adr/0004-adopt-osint-assurance-baseline.md)).
 _Avoid_: evidence spec, format version.
@@ -326,14 +372,17 @@ _Avoid_: risky change, core change, forensic change.
 - A **Tag** is installation-wide and classifies **Exhibits** and **Notes** in any **Case**; no **Case** owns it
 - A **Capture Lifecycle** operation on an MHTML **Capture** writes a **Manifest** entry attributed to an **Operator**
 - A **Persona** is installation-wide like a **Tag**; an **Exhibit** records at most one, with the label it had at acquisition, and never in place of the **Operator**
-- A background **Recapture** may render through a **Persona**'s browser session and records that it did; an extension **Capture** can only declare which **Persona** the operator says was signed in
+- A background **Recapture** or a pasted URL's **Capture** may render through a **Persona**'s browser session and records that it did; a `launched` **Capture** records the **Persona** its browser was launched under, whose browser profile that browser ran on; an extension **Capture** can only declare which **Persona** the operator says was signed in
 - The **Capture Server** receives raw captures from the Chrome extension and hands them to the **Capture Lifecycle**
+- A **Background Job** enters its **Case** through **Capture Lifecycle** admission, which refuses an archived **Case** and an excluded address; the queue schedules and renders the job and keeps its own refusals (a missing operator name, an address that is not a URL, a link source that no longer holds, an address the local address policy refuses)
 - A **Capture Session** runs against exactly one **Active Case**; the extension attaches a **Tag** or **Note** only to the **Active Case**, capturing the page first when it has no **Capture** yet
 - Each **Manifest Entry** carries an **Entry Hash** over itself and its predecessor's, which is what makes the **Manifest** a chain
 - A **Capture**'s **Content Hash** may be attested by one **Timestamp Token** from a **TSA**, moving its **Trusted Time** from `pending` to `rfc3161`
 - **Trusted Time** and **Integrity Status** are orthogonal: a byte-perfect **Capture** is integrity-verified whether or not it carries a trusted timestamp
 - A **Recapture** produces a new **Capture** that supersedes an existing one; both remain visible and neither is overwritten
+- A **Background Job** ends with at most one **Capture**; a **Recapture** is the **Capture** of a **Background Job** that supersedes an existing **Capture**. _Planned:_ every **Background Job** in a **Batch** targets the **Batch**'s one **Case**
 - A **Duplicate** is a new **Capture** that links to its source and shares its **Content Hash**; unlike a **Recapture** it observed nothing
+- A link **Capture** observed its destination afresh, so unlike a **Duplicate** it is a new sighting; it names the **Capture** whose stored page held the link (ADR-0040)
 - A **TLS Cert Chain** and a **Wayback Ref** attach to a **Capture** as corroboration only, and bind nothing about the captured transaction
 - **Bound TLS Details** are part of the **Capture** and describe the captured transaction; they never substitute for the **TLS Cert Chain**, which stays the floor wherever it runs; _planned:_ it is skipped while the **Egress** is not Direct (#1695)
 - Creating or updating a **Selector** triggers the **Selector Lifecycle** to (re)compute **Persisted Matches** for the **Case**'s existing **Captures**, asynchronously
@@ -356,6 +405,7 @@ _Avoid_: risky change, core change, forensic change.
 - A document **Subject** is bound to one **Exhibit**, or, after the investigation engine's first slice, to one message inside an `mbox` **Exhibit**
 - A path between **Subjects** counts only accepted **Joints**
 - The **Package Layout** names where every member of an **Evidence Package** sits; the writer, **Package Verification** and the **Verify Runbook** all read it from one place
+- The **Package Contents** say which files an export encloses and the **Package Layout** says where each sits; only the writer reads the **Package Contents**, because **Package Verification** and the **Verify Runbook** work out what a package must hold from the **Manifest**
 - An **Evidence Package** contains the **Manifest**, a **Certification**, a **Verify Runbook**, and the exported **Exhibits**; **Package Verification** establishes the chain from the **Manifest** and reconciles the unsigned index against it
 
 ## Example dialogue
@@ -393,18 +443,22 @@ _Avoid_: risky change, core change, forensic change.
 
 - "hash" spans integrity and subject matter: **Entry Hash**, **Content Hash**, and **Package Hash** are integrity constructs, while the MD5/SHA-1/SHA-256 values under **Extracted Datum** are findings pulled out of page text. Qualify every use.
 
-- "pin" spans three unrelated actions: a **Pin** is a numbered Annotation with body text; a **Wayback Ref** is "pinned" corroboration; and bookmarking a Capture in the list is a **Favorite**, never a pin. Any capture-list action labelled "pin" is a Favorite.
+- "pin" spans three unrelated actions: a **Pin** is a numbered Annotation explained by its **Note**; a **Wayback Ref** is "pinned" corroboration; and bookmarking a Capture in the list is a **Favorite**, never a pin. Any capture-list action labelled "pin" is a Favorite.
 
 - "Signals" is the user-facing name of the screen that shows Selectors and Tags together. The domain terms are **Selector** and **Tag** everywhere else (lifecycles, Persisted Match, routes, repos, schemas); "signal" is not a domain term, appears in code only in that screen's component names and its coverage strip, and never in schemas, channel names, or domain discussion.
 
 - "source" is used for four unrelated things: `CaptureSource` (`auto`/`manual`/`selector`/`recapture`), a Note's `sourceUrl`, the extraction pipeline's `extractionSource`, and the overview's Sources block. Say "capture trigger" for `CaptureSource` and reserve "source" for the origin a Capture came from.
 
-- "auto-capture" names four unrelated things: the top-bar switch that starts and stops a **Capture Session** (#813), the Signals card and the `autoCaptureMode` setting that edit a Case's URL exclusion policy (#744), the Capture Server capturing a page before the extension attaches a **Tag** or **Note** to it, and the withdrawn passive capture whose return ADR-0037 scopes to a launched browser (#600). Say "Capture Session" for the switch, "exclusion policy" for the card, and "capture-then-attach" for the server path; "passive capture" and its vocabulary stay reserved to ADR-0013 and ADR-0037 until the restoration lands.
+- "auto-capture" names four unrelated things: the top-bar control that starts and stops a **Capture Session**, a switch until the capture control's menu took it over (#813), the Signals row and the `autoCaptureMode` setting that edit a Case's URL exclusion policy (#744), the Capture Server capturing a page before the extension attaches a **Tag** or **Note** to it, and passive capture, which ADR-0037 returned to a launched browser only (#600). Say "Capture Session" for that control, "exclusion policy" for the row, "capture-then-attach" for the server path, and "passive capture" only for the pages a Capture Session in a launched browser takes without a click (ADR-0037).
 
 - "exclusion" names three unrelated things: the URL exclusion policy that stops the extension capturing a page, a Shared Case `exclude` entry that keeps an Exhibit out of exports, and an Exhibit **Withheld from analysis**. Name which one; never write "excluded" for the third.
 
+- "batch" is two things: a **Batch** of Background Jobs, and a batch delete, which removes several Captures in one Capture Lifecycle operation. The defined term means only the first; say "batch delete" for the second.
+
+- "recapture" is wider in code than in the domain: every **Background Job**'s events and its `CaptureSource` say `recapture`, a pasted URL's and a link Capture's included, though neither supersedes anything. In prose, say **Recapture** only for a Capture that supersedes an existing one, and **Background Job** for the job that renders any background Capture.
+
 - "route" is the Capture Server's HTTP route (a handler that parses a request and hands it to the Capture Lifecycle). The path outbound traffic takes is the **Egress**; never call it a route.
 
-- "session" is four things: a **Capture Session**; one app launch, which the crash-recovery prompt tracks through a lock file; the last Case and screen the app restores on launch ("session restore"); and the browser profile a webview or a background **Recapture** renders in, which for a **Persona** is its persona session. Unqualified "session" means Capture Session; qualify the other three.
+- "session" is four things: a **Capture Session**; one app launch, which the crash-recovery prompt tracks through a lock file; the last Case and screen the app restores on launch ("session restore"); and the browser profile a webview or a **Background Job** renders in, which for a **Persona** is its persona session. Unqualified "session" means Capture Session; qualify the other three.
 
 - "staging" and "derivation" are domain terms (**Staging Pool**, **Derivation**) that code comments also use casually: the scratch directory an archive import unpacks into, the scratch file a database snapshot writes through, and any computed value. In prose, reserve both words for the domain terms and say "scratch" or "computed" for the rest.

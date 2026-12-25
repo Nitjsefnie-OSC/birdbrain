@@ -1,6 +1,6 @@
 # Birdbrain docs
 
-Author-time documentation for the project. All folders are tracked, including `plans/` (working notes, committed for history since July 2026).
+Project decisions, specs, and contributor guides.
 
 ## Canonical layout
 
@@ -9,24 +9,28 @@ Author-time documentation for the project. All folders are tracked, including `p
 | _(moved)_    | Long-lived technical documentation now lives in `website/content/docs/` and is published as the docs site. Stable, edited in place as the system evolves. | `<topic>.mdx` + a `docs.json` navigation entry                               | yes                 |
 | `specs/`     | Design specs, design briefs, spikes, and assessments. Decisions captured at design time; treat as immutable once approved. | `YYYY-MM-DD-<slug>-design.md`, `-spike.md`, `-assessment.md`, `-brief.md`, or `-research.md` | yes                 |
 | `adr/`       | Architecture Decision Records.                                                                                             | `NNNN-<slug>.md`                                                             | yes                 |
-| `plans/`     | Implementation plans, migration trackers, and operational checklists. Living documents — checked off as work progresses.   | `YYYY-MM-DD-<slug>.md`                                                       | yes (since 2026-07) |
 | `archive/`   | Superseded specs moved out of the active folders.                                                                          | Original filename preserved                                                  | yes                 |
-| `superpowers/` | Output from the superpowers agent skill — managed by tooling, do not hand-edit.                                          | Tool-managed                                                                 | yes (frozen)        |
 
-`plans/` has been tracked since July 2026. Plans remain author-time artifacts: they get checked off and go stale, and staleness is expected.
+## Working plans and mock bundles
 
-The repository is public, so every committed plan stays readable in git history after the file is deleted. Three rules follow from that:
+Keep implementation plans, temporary checklists, and prototype bundles outside the worktree.
+Use the [tracking issue](agents/issue-tracker.md#working-plans) for the shared implementation plan.
+Put accepted decisions in an ADR or spec, and put procedures that contributors still run in an
+agent guide or published docs.
+Use the [tester-build checklist](agents/pre-ship-validation.md) before handing out a release.
+Use the [design system](../design-system/README.md) and implemented UI for current design.
+The [historical mock index](https://github.com/thebristolsound/birdbrain/tree/3732deda582651e2e6f6a7b4ddeb757d9ce83d86/docs/design-handoff)
+records which bundle governed each screen at the time. The
+[historical plans](https://github.com/thebristolsound/birdbrain/tree/3732deda582651e2e6f6a7b4ddeb757d9ce83d86/docs/plans) record the original work.
 
-- **Plan an exploitable, unfixed vulnerability in a private GitHub security advisory, never in `plans/`.** This is the line `SECURITY.md` draws for issues: a non-sensitive hardening gap may be planned in public.
-- **Use invented data in examples, fixtures, and screenshots.** A plan must not carry a real capture's URL, a persona's cookies, a case name or anything else from a real investigation. Secret scanning catches tokens, not these.
-- **A plan records intent, not guarantees.** The [threat model](../website/content/docs/threat-model.mdx) and the ADRs state what Birdbrain guarantees. Where a plan disagrees with them, they win.
-
-The rule for whether a doc may ship in the same PR as the code it describes, plans included, lives in one place: the "Documentation conventions" section in `CLAUDE.md`. It covers every folder in the preceding table. Do not restate it here, because a second copy is free to drift out of step with the first (#514).
+To cite a removed file, link to the commit that contains it. To cite current behavior, use the
+maintained spec, ADR, reference, or implementation that supports the claim. Use invented data
+in shared examples and screenshots. Follow [the security reporting policy](../SECURITY.md) for
+unfixed vulnerabilities.
 
 ## Conventions
 
 - New design or spec? Drop it in `specs/` with today's date as the prefix.
-- New implementation plan? Drop it in `plans/` with today's date as the prefix, and put a `**Status:**` line under the title: `active`, `done`, `parked`, or `abandoned`, with a link to the PR or the superseding ADR once it is not `active`. A `parked` plan has unbuilt work nobody is scheduled to do: its line gives the date, what was built, and what picking it up again starts with.
 - Superseding an existing doc? Move the old file to `archive/` (keep its original name) before adding the replacement.
 - Permanent technical reference (architecture, pipelines, protocols)? Goes in `website/content/docs/` without a date prefix, as `.mdx` with `title`/`description` frontmatter, plus an entry in `navigation` in `website/content/docs.json`. See `docs/agents/website.md` for the MDX constraints (braces, link form, image paths).
 - Writing any of the above? See [`agents/writing-guide.md`](agents/writing-guide.md) for audience, claim discipline, tone, and the shape each document type takes.
@@ -66,8 +70,6 @@ all.
 
 | Tool / skill                | Built-in default                                      | **Override (use this instead)**           |
 | --------------------------- | ----------------------------------------------------- | ----------------------------------------- |
-| `superpowers:brainstorming` | varies (plugin default)                               | `docs/specs/YYYY-MM-DD-<topic>-design.md` |
-| `superpowers:writing-plans` | varies (plugin default)                               | `docs/plans/YYYY-MM-DD-<feature>.md`      |
 | `speckit.*`                 | varies                                                | follow the canonical layout above         |
 
 ## Prose linting
@@ -88,4 +90,4 @@ The `Birdbrain` style in `.vale/styles/Birdbrain/` encodes [the writing guide](a
 
 A file that has to quote a forbidden word gets a per-file section in `.vale.ini`, or a `<!-- vale Birdbrain.<Rule> = NO -->` and `= YES` pair around the passage in a `.md` file. An `.mdx` page writes the same pair as MDX comments, `{/* vale Birdbrain.<Rule> = NO */}` and `{/* vale Birdbrain.<Rule> = YES */}`.
 
-`.claude/hooks/vale-prose.sh` runs after every agent Edit or Write to a `.md` or `.mdx` file. It blocks on an error-level `Birdbrain` rule in a line that differs from `HEAD`, so older text never blocks an unrelated edit, and it passes with a note when Vale cannot run. `.mise.toml` pins Vale and `scripts/setup-worktree.sh` installs it, so a prepared worktree has the gate; the session-start hook installs it in a remote container. Run it by hand as `.claude/hooks/vale-prose.sh <file>` to check lines changed since `HEAD`, or as `.claude/hooks/vale-prose.sh --base origin/main` to check every Markdown file the branch changed, which still works after a commit and catches edits made through the shell, which the hook never sees. Preflight runs the `--base` form against the merge base; CI does not run Vale.
+`.claude/hooks/vale-prose.sh` runs after every agent Edit or Write to a `.md` or `.mdx` file. It blocks on an error-level `Birdbrain` rule in a line that differs from `HEAD`, so older text never blocks an unrelated edit, and it passes with a note when Vale cannot run. `.mise.toml` pins Vale. `scripts/setup-worktree.sh` installs it through mise, or on a Linux or macOS host without mise into a per-user cache that every worktree on the host shares (`~/.cache/birdbrain/tools` unless `BIRDBRAIN_TOOLS_DIR` or `XDG_CACHE_HOME` moves it), so a prepared worktree has the gate; the session-start hook does the same in a remote container. Run it by hand as `.claude/hooks/vale-prose.sh <file>` to check lines changed since `HEAD`, or as `.claude/hooks/vale-prose.sh --base origin/main` to check every Markdown file the branch changed, which still works after a commit and catches edits made through the shell, which the hook never sees. Preflight runs the `--base` form against the merge base; CI does not run Vale.

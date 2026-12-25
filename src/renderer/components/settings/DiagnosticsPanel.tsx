@@ -130,6 +130,14 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   )
 }
 
+// #670. scanUnreconciledDeletions reads every case, archived ones included, so
+// the count covers both.
+function noneFound(casesScanned: number): string {
+  return casesScanned === 1
+    ? 'None found in 1 Case whose Manifest chain verifies, archived Cases included.'
+    : `None found in ${formatCount(casesScanned)} Cases whose Manifest chain verifies, archived ones included.`
+}
+
 // #622. Every sentence here is bounded by what the scan actually established:
 // the chain verified, the row is present, the files were never looked at. Per
 // ADR-0004, verification establishes only the property actually tested — so the
@@ -142,8 +150,7 @@ function ManifestReconciliation({ report }: { report: UnreconciledDeletionReport
   if (!report.available) {
     return (
       <p className="text-xs text-text-muted">
-        Not run — the database, storage folder or signing key was not available. Nothing is claimed
-        about this installation&rsquo;s deletions.
+        Not run: the database or the signing key was not available.
       </p>
     )
   }
@@ -152,21 +159,15 @@ function ManifestReconciliation({ report }: { report: UnreconciledDeletionReport
     <div className="space-y-2">
       {report.findings.length === 0 && report.casesScanned > 0 && report.unscanned.length === 0 ? (
         <p className="text-xs text-text-muted">
-          None found across {formatCount(report.casesScanned)} verified{' '}
-          {report.casesScanned === 1 ? 'case' : 'cases'}. Every capture those manifests record as
-          deleted is gone from the database.
+          {noneFound(report.casesScanned)} Every Capture{' '}
+          {report.casesScanned === 1 ? 'its Manifest records' : 'those Manifests record'} as deleted
+          is gone from the database.
         </p>
       ) : report.findings.length === 0 ? (
         // No findings, but the scan did not cover everything, so the clean bill
         // above would be a claim about cases it never read. The unscanned list
-        // below says which. Archived cases are skipped by listCases and appear
-        // in neither count (#670), which is why the wording above is bounded to
-        // the manifests actually scanned.
-        <p className="text-xs text-text-muted">
-          None found across {formatCount(report.casesScanned)} verified{' '}
-          {report.casesScanned === 1 ? 'case' : 'cases'}. This says nothing about the cases listed
-          below.
-        </p>
+        // below says which.
+        <p className="text-xs text-text-muted">{noneFound(report.casesScanned)}</p>
       ) : (
         <>
           <ul className="space-y-1.5">
@@ -188,6 +189,11 @@ function ManifestReconciliation({ report }: { report: UnreconciledDeletionReport
                   {finding.operatorName ? ` by ${finding.operatorName}` : ''}
                   {finding.reason ? ` — ${finding.reason}` : ''}
                 </div>
+                {finding.caseArchived && (
+                  <div className="text-text-muted">
+                    This Case is archived, so the Case list does not show it.
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -198,10 +204,8 @@ function ManifestReconciliation({ report }: { report: UnreconciledDeletionReport
             disk — this check never reads them.
           </p>
           <p className="text-xs text-text-muted">
-            To reconcile, delete the capture again from its case. That appends a fresh signed
-            deletion entry and removes the row. It cannot remove the entry already in the chain —
-            the manifest is append-only, and no repair is possible from the manifest alone, because
-            it holds the claim rather than the data.
+            To reconcile, delete the Capture again from its Case. That signs a new deletion entry
+            and removes the row; the first entry stays in the Manifest.
           </p>
         </>
       )}
@@ -221,8 +225,7 @@ function ManifestReconciliation({ report }: { report: UnreconciledDeletionReport
       {report.unscanned.length > 0 && (
         <p className="text-xs text-text-muted">
           Nothing is claimed about deletions in{' '}
-          {report.unscanned.length === 1 ? 'that case' : 'those cases'}: the finding asserts a valid
-          chain, and these chains did not verify.
+          {report.unscanned.length === 1 ? 'that Case' : 'those Cases'}.
         </p>
       )}
     </div>
@@ -267,21 +270,29 @@ export function DiagnosticsPanel() {
     // The unreconciled-deletion findings (#622) are deliberately absent: they
     // carry case names, capture ids and operator names — investigation data,
     // not environment facts — and nothing in a bug report needs them.
-    await navigator.clipboard.writeText(
-      JSON.stringify(
-        {
-          ...data,
-          storage: {
-            ...data.storage,
-            storageRoot: data.storage.storageRoot ? '‹path›' : '',
-            dbPath: data.storage.dbPath ? data.storage.dbPath.split(/[\\/]/).pop() : ''
+    try {
+      await navigator.clipboard.writeText(
+        JSON.stringify(
+          {
+            ...data,
+            storage: {
+              ...data.storage,
+              storageRoot: data.storage.storageRoot ? '‹path›' : '',
+              dbPath: data.storage.dbPath ? data.storage.dbPath.split(/[\\/]/).pop() : ''
+            },
+            slowOps: data.slowOps.map((op) => ({ ...op, detail: '' }))
           },
-          slowOps: data.slowOps.map((op) => ({ ...op, detail: '' }))
-        },
-        null,
-        2
+          null,
+          2
+        )
       )
-    )
+    } catch (cause) {
+      // React does not await onClick, so an uncaught rejection here escapes
+      // unhandled with the button unchanged, and the operator can paste the
+      // previous clipboard into a bug report as this snapshot (#921).
+      notify.error("Couldn't copy the diagnostics report to your clipboard", { cause })
+      return
+    }
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
   }
@@ -385,9 +396,8 @@ export function DiagnosticsPanel() {
               </div>
               {snap.keyProtection.signingKey === 'plaintext' && (
                 <p className="mt-2 text-xs text-text-muted">
-                  No OS credential store (Keychain, DPAPI, or a Linux Secret Service) was available
-                  when this installation's signing key was generated, so it was written to disk
-                  unprotected.
+                  Stored unencrypted: no OS credential store was available when it was made.
+                  Anything that can read this user&rsquo;s files can sign with it.
                 </p>
               )}
             </Section>
@@ -403,14 +413,13 @@ export function DiagnosticsPanel() {
                   sentence describing what is disclosed either over- or understating
                   it, so it is cut rather than patched a fourth time; Settings →
                   Operator is the one place that describes the disclosure. The
-                  declined copy is scoped the way the Settings copy is: tokens
-                  obtained before the switch went off still assert trusted time in
-                  the badge and in every export. */}
+                  declined copy names only new captures: tokens obtained before the
+                  switch went off still assert trusted time in the badge and in every
+                  export. */}
               {!snap.trustedTimestamping.enabled && (
                 <p className="mt-2 text-xs text-text-muted">
-                  No capture is sent to a timestamp authority, and captures made while it is off
-                  assert no trusted time; timestamps already obtained are kept. Change this under
-                  Settings → Operator.
+                  Nothing is sent to the timestamp authority. New Captures stay unstamped until you
+                  turn it on under Settings → Operator.
                 </p>
               )}
             </Section>
@@ -444,9 +453,7 @@ export function DiagnosticsPanel() {
 
             <Section title="Recent slow operations">
               {snap.slowOps.length === 0 ? (
-                <p className="text-xs text-text-muted">
-                  None recorded. Data extraction runs are logged here with their duration.
-                </p>
+                <p className="text-xs text-text-muted">None recorded.</p>
               ) : (
                 <ul className="space-y-1">
                   {snap.slowOps.slice(0, 10).map((op, i) => (

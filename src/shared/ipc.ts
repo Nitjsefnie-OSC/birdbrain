@@ -14,6 +14,8 @@ import type {
   BugReportResult,
   Capture,
   CaptureLinks,
+  CaptureMethodRead,
+  MhtmlPartsListing,
   CaptureAnnotations,
   CaptureEvent,
   Case,
@@ -23,10 +25,12 @@ import type {
   StagingCommitResult,
   StagingDiscardResult,
   StagingFile,
+  StagingToolReportResult,
   DiagnosticsSnapshot,
+  UndrawnCapture,
   UnreconciledDeletionReport,
   ExportOptions,
-  ExportPreflight,
+  ExportDialogPreflight,
   ExtractedDataCategory,
   ExtractedDataItem,
   ExtractedDataSearchResult,
@@ -34,6 +38,10 @@ import type {
   FieldHitCheck,
   FieldSearchResult,
   HashVerification,
+  LaunchedBrowserLeftover,
+  LaunchedBrowserOption,
+  LaunchedBrowserLaunchOptions,
+  LaunchedBrowserStatus,
   LogCode,
   LogContextKey,
   LogEntry,
@@ -44,6 +52,7 @@ import type {
   NoteBacklinkCount,
   NoteReference,
   NoteReferenceEdge,
+  CaptureDeletion,
   OperatorIdentity,
   RecentActivityEvent,
   Selector,
@@ -54,6 +63,7 @@ import type {
   UpdateStatus,
   WaybackLookupResult,
   WaybackSnapshot,
+  KnownEgress,
   Persona,
   PersonaImportResult,
   PersonaStorageState,
@@ -128,6 +138,8 @@ export const IPC_CHANNELS = {
   CAPTURES_GET_MHTML_URL: 'captures:getMhtmlUrl',
   CAPTURES_GET_HTML_URL: 'captures:getHtmlUrl',
   CAPTURES_GET_LINKS: 'captures:getLinks',
+  CAPTURES_LIST_MHTML_PARTS: 'captures:listMhtmlParts',
+  CAPTURES_GET_METHOD_FACTS: 'captures:getMethodFacts',
   CAPTURES_DELETE_MANY: 'captures:deleteMany',
   CAPTURES_DUPLICATE: 'captures:duplicate',
   CAPTURES_SET_FAVORITE_MANY: 'captures:setFavoriteMany',
@@ -136,6 +148,13 @@ export const IPC_CHANNELS = {
   RECAPTURE_ENQUEUE: 'recapture:enqueue',
   RECAPTURE_QUEUE_STATUS: 'recapture:queueStatus',
   RECAPTURE_ENQUEUE_CAPTURES: 'recapture:enqueueCaptures',
+  RECAPTURE_LIST_JOBS: 'recapture:listJobs',
+  RECAPTURE_RESUME: 'recapture:resume',
+  RECAPTURE_DISMISS: 'recapture:dismiss',
+  RECAPTURE_CANCEL: 'recapture:cancel',
+  RECAPTURE_RETRY: 'recapture:retry',
+  // A Background Job's state, sent each time it changes.
+  RECAPTURE_JOB: 'event:recaptureJob',
 
   // Tags
   TAGS_LIST: 'tags:list',
@@ -166,12 +185,33 @@ export const IPC_CHANNELS = {
   PERSONAS_DELETE: 'persona:delete',
   PERSONAS_IMPORT: 'persona:import',
   PERSONAS_STORAGE_STATE: 'persona:storageState',
+  PERSONAS_DESCRIBE: 'persona:describe',
 
   // Session (renderer-side session control; the extension drives HTTP)
   SESSION_SNAPSHOT: 'session:snapshot',
   SESSION_ACTIVATE_CASE: 'session:activateCase',
   SESSION_START: 'session:start',
   SESSION_STOP: 'session:stop',
+
+  // The launched browser (#1831). A launch takes an executable path, and main starts it only
+  // when `list` would list it. `chooseExecutable` opens the file dialog in main, so the
+  // Operator's pick never arrives as a path from the renderer.
+  LAUNCHED_BROWSER_LIST: 'launchedBrowser:list',
+  LAUNCHED_BROWSER_CHOOSE_EXECUTABLE: 'launchedBrowser:chooseExecutable',
+  LAUNCHED_BROWSER_CHOSEN_REFUSAL: 'launchedBrowser:chosenRefusal',
+  LAUNCHED_BROWSER_STATUS: 'launchedBrowser:status',
+  LAUNCHED_BROWSER_LAUNCH: 'launchedBrowser:launch',
+  LAUNCHED_BROWSER_CANCEL_LAUNCH: 'launchedBrowser:cancelLaunch',
+  LAUNCHED_BROWSER_END_SESSION: 'launchedBrowser:endSession',
+  LAUNCHED_BROWSER_CHECK_LEFTOVERS: 'launchedBrowser:checkLeftovers',
+  // The Capture Session panel in a window of its own (`1g`). Main opens it only beside an open
+  // browser, and closes it when that browser closes or the main window does.
+  LAUNCHED_BROWSER_POP_OUT: 'launchedBrowser:popOut',
+  LAUNCHED_BROWSER_SHOW_POP_OUT: 'launchedBrowser:showPopOut',
+  LAUNCHED_BROWSER_DOCK: 'launchedBrowser:dock',
+  LAUNCHED_BROWSER_POP_OUT_STATE: 'launchedBrowser:popOutState',
+  // A clicked Capture of one tab in the launched browser (#1832).
+  LAUNCHED_BROWSER_CAPTURE: 'launchedBrowser:capture',
 
   // Search
   SEARCH: 'search:query',
@@ -214,9 +254,14 @@ export const IPC_CHANNELS = {
   NOTES_BACKLINKS: 'notes:backlinks',
   NOTES_BACKLINK_COUNTS: 'notes:backlinkCounts',
   NOTES_REFERENCE_EDGES: 'notes:referenceEdges',
+  NOTES_CAPTURE_DELETIONS: 'notes:captureDeletions',
+  NOTES_SEARCH_PINS: 'notes:searchPins',
 
   // Wayback Machine corroboration
   WAYBACK_LOOKUP: 'wayback:lookup',
+  WAYBACK_LOOKUP_LINK: 'wayback:lookupLink',
+  WAYBACK_LOOKUP_LINKS: 'wayback:lookupLinks',
+  WAYBACK_CANCEL_LOOKUP_LINKS: 'wayback:cancelLookupLinks',
   WAYBACK_LIST: 'wayback:list',
   WAYBACK_LIST_FOR_CASE: 'wayback:listForCase',
   WAYBACK_PIN: 'wayback:pin',
@@ -236,6 +281,7 @@ export const IPC_CHANNELS = {
   ANNOTATIONS_DELETE: 'annotations:delete',
   ANNOTATIONS_UPSERT_PIN: 'annotations:upsertPin',
   ANNOTATIONS_DELETE_PIN: 'annotations:deletePin',
+  ANNOTATIONS_RESTORE_PIN: 'annotations:restorePin',
 
   // Extension
   EXTENSION_PATH: 'extension:path',
@@ -249,6 +295,8 @@ export const IPC_CHANNELS = {
   // populated kind, and commit/discard arrive with the Staging Pool.
   EXHIBITS_INVENTORY: 'exhibits:inventory',
   EXHIBITS_VERIFY: 'exhibits:verify',
+  // Read-only: an image Exhibit's or pooled image's stored file, for the Data screen (#2551).
+  EXHIBITS_READ_IMAGE: 'exhibits:readImage',
 
   // Manifest
   MANIFEST_SNAPSHOT: 'manifest:snapshot',
@@ -301,6 +349,8 @@ export const IPC_CHANNELS = {
   STAGING_UPLOAD: 'staging:upload',
   STAGING_COMMIT: 'staging:commit',
   STAGING_DISCARD: 'staging:discard',
+  // Read-only: re-hashes a pooled file and reads it as a tool report (#2419).
+  STAGING_READ_TOOL_REPORT: 'staging:readToolReport',
 
   // App
   APP_GET_VERSION: 'app:getVersion',
@@ -326,6 +376,12 @@ export const IPC_CHANNELS = {
   UPDATES_DOWNLOAD: 'updates:download',
   UPDATES_INSTALL: 'updates:install',
 
+  // The VPN check (ADR-0032): the top-bar indicator, and the warning before a
+  // Case's first contact with a site while the Egress is Direct.
+  EGRESS_VPN_STATUS: 'egress:vpnStatus',
+  EGRESS_CHECK_VPN_WARNING: 'egress:checkVpnWarning',
+  EGRESS_ANSWER_VPN_WARNING: 'egress:answerVpnWarning',
+
   // Events (main -> renderer)
   EXPORT_PROGRESS: 'event:exportProgress',
   NEW_CAPTURE: 'event:newCapture',
@@ -338,7 +394,15 @@ export const IPC_CHANNELS = {
   UPDATE_STATUS: 'event:updateStatus',
   GUEST_FRAME_REPLACED: 'event:guestFrameReplaced',
   GUEST_MOUSE_DOWN: 'event:guestMouseDown',
+  GUEST_MOUSE_UP: 'event:guestMouseUp',
+  GUEST_FIND_PINS: 'event:guestFindPins',
+  WEBVIEW_REQUESTS_BLOCKED: 'event:webviewRequestsBlocked',
   INVESTIGATION_PROGRESS: 'event:investigationProgress',
+  WAYBACK_LINK_PROGRESS: 'event:waybackLinkProgress',
+  LAUNCHED_BROWSER_STATUS_CHANGED: 'event:launchedBrowserStatus',
+  LAUNCHED_BROWSER_POP_OUT_CHANGED: 'event:launchedBrowserPopOut',
+  // The capture shortcut found more than one tab it could take, or none (#1832).
+  LAUNCHED_BROWSER_PICK_TAB: 'event:launchedBrowserPickTab',
 
   // Capture pipeline observability
   CAPTURE_ACTIVITY: 'event:captureActivity',
@@ -361,14 +425,26 @@ export const IPC_CHANNELS = {
   DB_RESTORE: 'db:restore',
   DB_SNAPSHOTS: 'db:snapshots',
   DB_RESTORE_SNAPSHOT: 'db:restoreSnapshot',
+  DB_QUIT: 'db:quit',
+  // The startup recovery window (#1739). Live only while that window is open:
+  // once the app has started, every one of them refuses.
+  DB_RECOVERY_STATE: 'dbRecovery:state',
+  DB_RECOVERY_KEEP_UNREADABLE: 'dbRecovery:keepUnreadable',
+  DB_RECOVERY_RESTORE: 'dbRecovery:restore',
+  DB_RECOVERY_START_AS_IS: 'dbRecovery:startAsIs',
+  DB_RECOVERY_OPEN_COPIES_FOLDER: 'dbRecovery:openCopiesFolder',
+  DB_RECOVERY_OPEN_DATA_FOLDER: 'dbRecovery:openDataFolder',
+  DB_RECOVERY_QUIT: 'dbRecovery:quit',
   DB_EXPORT_TABLE: 'db:exportTable'
 } as const
 
 export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS]
 
-// How a refused call on a sharing channel reaches the renderer: the preload's
-// unwrapIpc rejects with this plain object, because the context bridge drops
-// every property of an Error except its message.
+// How a refused call reaches the renderer, on every invoke channel: the
+// preload's unwrapIpc rejects with this plain object, because the context
+// bridge drops every property of an Error except its message. The renderer's
+// bridge adapter (src/renderer/lib/birdbrain.ts) turns it back into an Error
+// that keeps the code.
 export interface IpcRefusal {
   message: string
   code?: string
@@ -383,10 +459,13 @@ export interface ExportProgressEvent {
 
 // Result of an export:generate invocation. `canceled` is true when the user
 // dismissed the native save dialog (no file written); `filePath` is the saved
-// path on success.
+// path on success. `undrawn` is set, and no file is written, when annotations on
+// those Captures cannot be drawn and the options did not accept exporting
+// without them (#2550).
 export interface ExportResult {
   canceled: boolean
   filePath?: string
+  undrawn?: UndrawnCapture[]
 }
 
 // Progress updates for cases:exportArchive / cases:importArchive. `caseId` is
@@ -413,9 +492,57 @@ export interface SessionStateEvent {
   captureCount: number
 }
 
-// Extension reachability, pushed when the companion extension connects or drops.
+// Whether the Capture Session panel is in its own window (#1831), pushed when it pops out or docks.
+export interface LaunchedBrowserPopOutEvent {
+  poppedOut: boolean
+}
+
+// Extension reachability, pushed when the companion extension connects or drops, and when a
+// connected extension reports another version.
 export interface ExtensionConnectionEvent {
   connected: boolean
+  /** The version the extension reported on its status check, or null when it reported none. */
+  version: string | null
+  /** This app's version, which the extension it bundles is stamped with at build. */
+  appVersion: string
+}
+
+// Whether this computer's route to the internet runs through a tunnel adapter
+// (ADR-0032). Read from the routing table only; no Manifest Entry or capture row
+// records it.
+export interface VpnStatus {
+  vpnSeen: boolean
+}
+
+// The Case a contact belongs to. A Wayback lookup names only its Capture, and
+// main resolves the Case from it.
+export type VpnWarningTarget = { caseId: string } | { captureId: string }
+
+// 'site' covers a Recapture, an added URL and a Wayback lookup; 'session' is the start of a
+// Capture Session (ADR-0032 rule 3). Each is warned once per Case, so a site warning does
+// not stand in for the session warning's caveat about the browser's route.
+export type VpnWarningOccasion = 'site' | 'session'
+
+// `canMute` is false when Birdbrain could not read the router's hardware address,
+// so it has no network to stop warning on.
+export interface VpnWarningCheck {
+  caseId: string
+  warn: boolean
+  canMute: boolean
+  // An opaque reference to the network a warning was raised on, absent where it could not be
+  // read. Two checks that give the same reference saw the same network.
+  network?: string
+}
+
+export type VpnWarningChoice = 'continue' | 'mute-network'
+
+export interface VpnWarningAnswer {
+  caseId: string
+  occasion: VpnWarningOccasion
+  choice: VpnWarningChoice
+  // The reference of the network the Operator was shown. Where it is given, main mutes only
+  // when the warning it holds for this Case and occasion was raised on that network.
+  network?: string
 }
 
 // A subframe of an evidence guest committed a second document (#1708). Chromium
@@ -427,10 +554,53 @@ export interface GuestFrameReplacedEvent {
 
 // A mouse button went down in the stored-page viewer's guest (#1708). Input inside a
 // <webview> never reaches the embedding document, so this is how that document learns
-// of a click there.
+// of a click there. `button` is null when Electron reports none.
+export type GuestMouseButton = 'left' | 'middle' | 'right'
+
 export interface GuestMouseDownEvent {
   guestWebContentsId: number
+  button: GuestMouseButton | null
 }
+
+// The keys that turn a click into another gesture, such as opening a new tab.
+export type GuestKeyModifier = 'shift' | 'control' | 'alt' | 'meta'
+
+// The release that pairs with a press, so the viewer can tell a click on a link from
+// a drag off it or a modified click (#1735).
+export interface GuestMouseUpEvent {
+  guestWebContentsId: number
+  button: GuestMouseButton | null
+  clickCount: number
+  modifiers: GuestKeyModifier[]
+}
+
+// The keys of the pin note search went down in a guest (#2548), where no document of the app sees
+// them.
+export interface GuestFindPinsEvent {
+  guestWebContentsId: number
+}
+
+// How many of a guest's requests its partition's allow-list has refused since the guest was
+// created (#898). A count and nothing else: no address, host or path of a refused request.
+export interface WebviewRequestsBlockedEvent {
+  guestWebContentsId: number
+  count: number
+}
+
+export type StoredImageRefusal =
+  // No Exhibit or pooled file with this id in the Case.
+  | { reason: 'not-found' }
+  // No file at the row's path. Null when the row records no path.
+  | { reason: 'missing'; path: string | null }
+  // The stored bytes start as none of the formats an `image` row can hold.
+  | { reason: 'not-an-image' }
+  | { reason: 'unsupported-format'; format: 'TIFF' }
+  | { reason: 'too-large'; size: number; limit: number }
+
+// A stored image for the Data screen's Image tab (#2551). `read` says the bytes were read and
+// start as a format the app displays: not that they decode, and not that they match the digest.
+export type StoredImageResult =
+  { status: 'read'; dataUrl: string } | { status: 'refused'; refusal: StoredImageRefusal }
 
 export type SelectorRematchedStatus = 'done' | 'error'
 
@@ -500,6 +670,15 @@ export interface UpdatePersonaParams {
   id: string
   label?: string
   notes?: string
+}
+
+// What `persona:describe` returns about a Persona's cookie store: numbers
+// only, so no cookie's name or value crosses the channel.
+export interface PersonaCookieSummary {
+  count: number
+  // Seconds since the epoch, the unit of Electron's `expirationDate`; null
+  // when no cookie carries one.
+  earliestExpiry: number | null
 }
 
 export interface CaptureTagParams {
@@ -622,6 +801,49 @@ export interface NoteBacklinksParams {
   targetId: string
 }
 
+// A link in a stored page, looked up against the time that page was captured (#1737).
+export interface LookupWaybackLinkParams {
+  captureId: string
+  url: string
+}
+
+// `countIsMinimum`: archive.org may hold versions the answer does not count, because the
+// lookup reached its row limit or dropped a row it could not read.
+export interface WaybackLinkLookupResult extends WaybackLookupResult {
+  countIsMinimum: boolean
+}
+
+// Every listed link of a stored page (#1738). `urls` is the list the confirmation showed,
+// which main sends whole or refuses whole. `egress` is the route the confirmation stated,
+// and main sends nothing while the Egress setting differs from it.
+export interface LookupWaybackLinksParams {
+  captureId: string
+  urls: string[]
+  egress: KnownEgress
+}
+
+// Why a batch ended before its last address: the Operator cancelled, archive.org answered
+// 429 or 503, or the Egress setting no longer matched the confirmed route.
+export type WaybackLinkBatchStop = 'cancelled' | 'rate-limited' | 'route-changed'
+
+export interface WaybackLinkBatchResult {
+  answered: number
+  failed: number
+  notChecked: number
+  stopped: WaybackLinkBatchStop | null
+  /** The HTTP status that stopped a rate-limited batch. */
+  status?: number
+}
+
+// One address of a running batch, keyed by Capture id and address. `not-checked` returns
+// an address to its earlier state: archive.org refused it with 429 or 503.
+export type WaybackLinkProgressEvent = { captureId: string; url: string } & (
+  | { state: 'checking' }
+  | { state: 'answered'; result: WaybackLinkLookupResult }
+  | { state: 'failed'; error: string }
+  | { state: 'not-checked' }
+)
+
 export interface PinWaybackSnapshotParams {
   captureId: string
   snapshot: WaybackSnapshot
@@ -629,6 +851,7 @@ export interface PinWaybackSnapshotParams {
 }
 
 export interface SaveAnnotationsParams {
+  // The Capture whose screenshot is annotated, or the image Exhibit (#2552): the id says which.
   captureId: string
   shapes: AnnotationShape[]
   imageWidth: number
@@ -636,9 +859,14 @@ export interface SaveAnnotationsParams {
 }
 
 export interface UpsertAnnotationPinParams {
+  // As in SaveAnnotationsParams: a Capture's id or an image Exhibit's.
   captureId: string
   id?: string
+  // Plain text, used when no document is given.
   body: string
+  // The note as a document, with its Mentions (#2540). It wins over `body`, and the pin's own
+  // copy is the plain text derived from it.
+  bodyDoc?: string
 }
 
 export interface BulkCreateSelectorsParams {
@@ -689,9 +917,11 @@ export interface DbExportTableParams {
 }
 
 /**
- * A pre-migration database snapshot on disk (#413). `fromVersion` is the
- * schema the snapshot holds; `toVersion` is the schema the app was about to
- * migrate it to, so a tester can tell which upgrade a snapshot belongs to.
+ * A copy of the database on disk: taken before a schema update (#413), or of
+ * the database a restore replaced (#1740). `fromVersion` is the schema the copy
+ * holds; `toVersion` is the schema the app was about to migrate it to, so a
+ * tester can tell which upgrade a snapshot belongs to, and null for a
+ * before-restore copy.
  *
  * No `path`: `fileName` is the only handle the renderer needs (and the only
  * one `db:restoreSnapshot` accepts), and the absolute path would disclose the
@@ -700,8 +930,9 @@ export interface DbExportTableParams {
  */
 export interface DbSnapshot {
   fileName: string
+  kind: 'pre-migration' | 'before-restore'
   fromVersion: number
-  toVersion: number
+  toVersion: number | null
   createdAt: string
   sizeBytes: number
 }
@@ -709,6 +940,76 @@ export interface DbSnapshot {
 export interface DbRestoreSnapshotParams {
   fileName: string
 }
+
+// `savedCopy` names the before-restore copy the restore saved, which Undo
+// restore passes back to `db:restoreSnapshot`. Null when no database was open
+// to copy.
+export interface DbRestoreResult {
+  restored: true
+  savedCopy: string | null
+}
+
+/**
+ * What the startup recovery window (#1739) shows when the database file is
+ * present and cannot be read. Unlike `DbSnapshot` it carries a path: the
+ * window names the file the operator has to keep. `databasePath` is for
+ * display, with the home folder shortened to `~`.
+ */
+export interface DbRecoveryState {
+  databasePath: string
+  snapshots: DbSnapshot[]
+  copiesFolderExists: boolean
+  // Set when a restore ended a recovery on an earlier launch, which is then why the
+  // window opened. `keptCopyPath` is the copy that restore kept, shortened for display,
+  // or null when the marker does not name one; `keptCopyFound` is whether it is there
+  // and can be opened. `database` is what the startup check makes of the file now.
+  earlierFailure?: {
+    keptCopyPath: string | null
+    keptCopyFound: boolean
+    database: 'reads' | 'unreadable' | 'missing'
+  }
+}
+
+export type DbRecoveryCopyFailure = 'disk-full' | 'no-permission' | 'unknown'
+
+// `snapshot_refused`: the chosen copy cannot be read, and nothing was copied
+// or replaced. `copy_failed`: the unreadable file could not be copied to the
+// snapshot folder, and nothing was replaced.
+export type DbRecoveryKeepResult =
+  | { status: 'kept' }
+  | { status: 'snapshot_refused' }
+  | { status: 'copy_failed'; cause: DbRecoveryCopyFailure }
+  // The file passes the startup check now: nothing was replaced, and the app
+  // starts on it. The call that answers this before staging copies nothing. A
+  // copy an earlier call made stays, as does the one a restore made before it
+  // staged the snapshot and found this.
+  | { status: 'readable' }
+  // A restore of this launch got as far as replacing files and failed there, or
+  // left a file that failed the startup check. The file may be changed, and may
+  // pass the check: a failed restore can remove the write-ahead log that made it
+  // unreadable. Every call after that restore answers this and touches no file.
+  // The marker that restore wrote beside the database makes the next launch open
+  // the recovery window whatever the file is; a marker that could not be written
+  // is logged. `keptCopyPath` is the copy that restore kept of the file as it
+  // was, shortened for display as `databasePath` is.
+  | { status: 'ended'; keptCopyPath: string }
+
+// `restore_failed`: the unreadable file was copied first and that copy is kept.
+// The restore stopped before it removed or replaced a file, so it can be tried again.
+export type DbRecoveryRestoreResult =
+  | { status: 'restored' }
+  | { status: 'restore_failed' }
+  | Exclude<DbRecoveryKeepResult, { status: 'kept' }>
+
+// The answer to starting on the file as it is, which the window offers only after a
+// restore ended a recovery on an earlier launch (`not_offered` otherwise). `started`:
+// nothing was replaced and the app starts on the file. `unreadable`: the file fails
+// the startup check now, and nothing was changed.
+export type DbRecoveryStartResult =
+  | { status: 'started' }
+  | { status: 'not_offered' }
+  | { status: 'unreadable' }
+  | Extract<DbRecoveryKeepResult, { status: 'ended' }>
 
 export interface OrphanReport {
   dbOrphans: Array<{
@@ -755,7 +1056,21 @@ export type BatchDeleteOutcome =
   | { captureId: string; status: 'deleted_unmanifested' }
   | { captureId: string; status: 'rolled_back'; stage: 'artifacts' | 'db'; error: string }
   | { captureId: string; status: 'not_attempted' }
-  | { captureId: string; status: 'rejected'; reason: 'not_found' | 'duplicate' | 'not_author' }
+  | {
+      captureId: string
+      status: 'rejected'
+      // operator_name_required: no operator name is set, so no `deletion` entry can be
+      // signed (X47). unconfirmed_id: no signed record of the Case confirms the id the entry
+      // would name the Capture by (ADR-0059). Either way nothing was written and the Capture is
+      // intact.
+      reason: 'not_found' | 'duplicate' | 'not_author' | 'operator_name_required' | 'unconfirmed_id'
+    }
+
+// A single delete (`captures:delete`). `deleted` false with no reason: there was no row to
+// delete, or the Capture is another member's. With a reason: refused before anything was
+// written, as `BatchDeleteOutcome` states it.
+export type CaptureDeleteResult =
+  { deleted: true } | { deleted: false; reason?: 'operator_name_required' | 'unconfirmed_id' }
 
 // What a Case search field pass did with each Exhibit: built fields from its stored
 // files, did not find its stored page, or failed.
@@ -818,20 +1133,98 @@ export type DuplicateCaptureResult =
 // --- Recapture (background capture queue) ---
 
 export interface RecaptureQueueStatus {
+  // `queued + running`, which the capture status button reads.
   pending: number
+  queued: number
+  running: number
+  // Jobs waiting for the Operator to resume their Batch, in total and by Batch, oldest Batch
+  // first: those an earlier session left queued, and those a restore brought back queued.
+  held: number
+  heldBatches: HeldBatch[]
+  concurrency: number
   activeUrl: string | null
 }
 
+export interface HeldBatch {
+  batchId: string
+  caseId: string
+  caseName: string
+  held: number
+}
+
+// The states of a `background_jobs` row (docs/specs/2026-11-09-batch-capture-throughput-design.md,
+// "States"). `held` is a job an earlier session or a restored copy left queued, which runs only
+// once its Batch resumes.
+export type BackgroundJobState =
+  'queued' | 'held' | 'running' | 'stored' | 'skipped' | 'failed' | 'cancelled'
+
+// The part of a running job's work it is in, from the render's steps and then the ingest.
+export type BackgroundJobPhase =
+  'loading' | 'scrolling' | 'settling' | 'artifacts' | 'transaction-record' | 'pdf' | 'ingesting'
+
+export interface BackgroundJobView {
+  jobId: string
+  batchId: string
+  caseId: string
+  url: string
+  state: BackgroundJobState
+  // Only while `running`.
+  phase?: BackgroundJobPhase
+  attempts: number
+  queuedAt: string
+  startedAt?: string
+  finishedAt?: string
+  // Only when `stored`: the id names a Capture only once one was stored under it.
+  captureId?: string
+  failureKind?: string
+  error?: string
+  warning?: string
+  supersedesCaptureId?: string
+  linkedFrom?: LinkedFrom
+  // The Persona the job was queued with. Absent for a job with none.
+  personaId?: string
+}
+
+export type RecaptureListJobsQuery = { caseId: string } | { batchId: string }
+
+// One job or one Batch. `recapture:dismiss` deletes only the target's `failed`, `skipped` and
+// `cancelled` rows, and `recapture:retry` queues only its `failed` and `cancelled` ones.
+export type RecaptureJobTarget = { jobId: string } | { batchId: string }
+
+// `cancelled` counts the jobs cancel ended or is ending; `refused` counts the running jobs it named
+// but could not stop, because each one's render had already returned its page or been ended.
+export interface RecaptureCancelResult {
+  cancelled: number
+  refused: number
+}
+
+// `batchId` names the call; `jobIds` are its accepted jobs, in the order they were queued.
 export interface EnqueueResult {
+  batchId: string
   accepted: number
+  jobIds: string[]
   rejected: Array<{ url: string; reason: string }>
+}
+
+// What Capture link names (ADR-0040): the viewed Capture and the link's address, exactly as
+// the menu read it. Never the Content Hash, which main reads from the source's signed entry.
+export interface LinkedFrom {
+  captureId: string
+  linkHref: string
 }
 
 export interface RecaptureEnqueuePayload {
   urls: string[]
   caseId: string
   supersedesCaptureId?: string
+  // Set by Capture link only. The queue then takes exactly one URL, equal to `linkHref`.
+  linkedFrom?: LinkedFrom
+  // The Persona every job of the call renders under. Refused together with `linkedFrom`.
+  personaId?: string
 }
+
+// `recapture:enqueueCaptures` alone reads `personaId`, which covers every Capture of the call.
+export type RecaptureCapturesPayload = CaptureBatchPayload & { personaId?: string }
 
 // Result of the capture-pipeline and HTTP self-tests. `error` carries the
 // failure reason when `success` is false.
@@ -860,7 +1253,8 @@ export interface RendererLogPayload {
 // value the handler resolves to (before the { ok, data } envelope is applied).
 // This is the single source of truth — `handle()` constrains a handler's
 // signature by its channel, so a handler that drifts from its entry is a
-// compile error rather than a runtime surprise.
+// compile error rather than a runtime surprise. The preload bridge and the
+// `window.birdbrain` type are built from it too (birdbrainApi.ts).
 //
 // All invoke channels live in this map; `handle()` is keyed by ContractedChannel, so missing entries are
 // compile errors.
@@ -887,9 +1281,14 @@ export interface IpcInvokeContract {
     args: [params: SetAutoCapturePolicyParams]
     result: CaseAutoCapturePolicy
   }
+  // Builds link and header search records for the Case's Captures that lack them
+  // (docs/plans/2026-10-09-case-retrieval-first-slice.md, D5).
   'cases:ensureSearchFields': { args: [caseId: string]; result: FieldBuildSummary }
+  // Searches the Case's link and header records (the same plan, D6).
   'cases:searchFields': { args: [caseId: string, query: string]; result: FieldSearchResult }
+  // Checks one field record against the stored files (the same plan, D7).
   'cases:checkFieldHit': { args: [fieldId: number]; result: FieldHitCheck }
+  // The Case's unreviewed Captures in the view's four groups (the same plan, D8).
   'cases:listUnreviewed': {
     args: [caseId: string, rareLimit: number]
     result: UnreviewedCaptures
@@ -897,7 +1296,7 @@ export interface IpcInvokeContract {
 
   'captures:list': { args: [caseId: string]; result: Capture[] }
   'captures:get': { args: [id: string]; result: Capture | undefined }
-  'captures:delete': { args: [id: string]; result: boolean }
+  'captures:delete': { args: [id: string]; result: CaptureDeleteResult }
   'captures:getContent': {
     args: [captureId: string, type: 'html' | 'png' | 'txt']
     result: string | null
@@ -916,6 +1315,8 @@ export interface IpcInvokeContract {
   'captures:getMhtmlUrl': { args: [captureId: string]; result: string | null }
   'captures:getHtmlUrl': { args: [captureId: string]; result: string | null }
   'captures:getLinks': { args: [captureId: string]; result: CaptureLinks | null }
+  'captures:listMhtmlParts': { args: [captureId: string]; result: MhtmlPartsListing | null }
+  'captures:getMethodFacts': { args: [captureId: string]; result: CaptureMethodRead | null }
   'captures:testPipeline': { args: []; result: SelfTestResult }
   'captures:testHttp': { args: []; result: SelfTestResult }
   'captures:deleteMany': { args: [payload: CaptureBatchPayload]; result: BatchDeleteResult }
@@ -927,7 +1328,21 @@ export interface IpcInvokeContract {
 
   'recapture:enqueue': { args: [payload: RecaptureEnqueuePayload]; result: EnqueueResult }
   'recapture:queueStatus': { args: []; result: RecaptureQueueStatus }
-  'recapture:enqueueCaptures': { args: [payload: CaptureBatchPayload]; result: EnqueueResult }
+  'recapture:enqueueCaptures': {
+    args: [payload: RecaptureCapturesPayload]
+    result: EnqueueResult
+  }
+  'recapture:listJobs': { args: [query: RecaptureListJobsQuery]; result: BackgroundJobView[] }
+  'recapture:resume': {
+    args: [payload: { batchId: string }]
+    result: { resumed: number; reason?: string }
+  }
+  'recapture:dismiss': { args: [target: RecaptureJobTarget]; result: { dismissed: number } }
+  'recapture:cancel': { args: [target: RecaptureJobTarget]; result: RecaptureCancelResult }
+  'recapture:retry': {
+    args: [target: RecaptureJobTarget]
+    result: { retried: number; reason?: string }
+  }
 
   'tags:list': { args: []; result: Tag[] }
   'tags:create': { args: [params: CreateTagParams]; result: Tag }
@@ -972,6 +1387,7 @@ export interface IpcInvokeContract {
   // null when the operator cancelled the file dialog.
   'persona:import': { args: [personaId: string]; result: PersonaImportResult | null }
   'persona:storageState': { args: []; result: PersonaStorageState }
+  'persona:describe': { args: [personaId: string]; result: PersonaCookieSummary }
 
   'selectors:list': { args: [caseId: string]; result: Selector[] }
   'selectors:get': { args: [id: string]; result: Selector | undefined }
@@ -1010,11 +1426,49 @@ export interface IpcInvokeContract {
   'notes:backlinks': { args: [params: NoteBacklinksParams]; result: NoteBacklink[] }
   'notes:backlinkCounts': { args: [caseId: string]; result: NoteBacklinkCount[] }
   'notes:referenceEdges': { args: [caseId: string]; result: NoteReferenceEdge[] }
+  // Who deleted each Capture of a Case, from the signed chains (#2540).
+  'notes:captureDeletions': { args: [caseId: string]; result: CaptureDeletion[] }
+  // The pin notes of a Case that hold a text, grouped by Capture (#2548).
+  'notes:searchPins': { args: [caseId: string, query: string]; result: Note[] }
 
   'session:snapshot': { args: []; result: SessionStateEvent }
   'session:activateCase': { args: [caseId: string]; result: SessionStateEvent }
   'session:start': { args: []; result: SessionStateEvent }
   'session:stop': { args: []; result: SessionStateEvent }
+
+  'launchedBrowser:list': { args: []; result: LaunchedBrowserOption[] }
+  // null when the Operator cancelled the file dialog.
+  'launchedBrowser:chooseExecutable': { args: []; result: LaunchedBrowserOption | null }
+  // Why the executable saved in Settings is not listed, when it is a browser Birdbrain does not
+  // support; null otherwise.
+  'launchedBrowser:chosenRefusal': { args: []; result: string | null }
+  'launchedBrowser:status': { args: []; result: LaunchedBrowserStatus }
+  // `options.connection` is the pipe or port mode (ADR-0034, amended 2026-12-01). A launch that
+  // joins a running Capture Session must ask for that session's connection, and name its
+  // passive rule. With `options.personaId` the browser runs on that Persona's browser profile;
+  // without, on a throwaway one. With `options.passive` it takes passive Captures by that rule
+  // (#600); a value that is not a rule is refused.
+  'launchedBrowser:launch': {
+    args: [executablePath: string, options: LaunchedBrowserLaunchOptions]
+    result: LaunchedBrowserStatus
+  }
+  // Stops a launch that is still starting; the launch then fails as BROWSER_LAUNCH_CANCELLED.
+  'launchedBrowser:cancelLaunch': { args: []; result: LaunchedBrowserStatus }
+  // Ends the Capture Session, and settles once the browser has exited or Birdbrain has given up.
+  'launchedBrowser:endSession': { args: []; result: LaunchedBrowserStatus }
+  // Rechecks the browsers left running from an earlier run.
+  'launchedBrowser:checkLeftovers': { args: []; result: LaunchedBrowserLeftover[] }
+  // true once the panel is out; false while no launched browser is open.
+  'launchedBrowser:popOut': { args: []; result: boolean }
+  'launchedBrowser:showPopOut': { args: []; result: void }
+  'launchedBrowser:dock': { args: []; result: void }
+  'launchedBrowser:popOutState': { args: []; result: boolean }
+  // A clicked Capture of one tab; resolves with the status that holds its progress. Refused,
+  // with a code, when no browser is open or the platform offers no launched Capture.
+  'launchedBrowser:capture': {
+    args: [targetId: string, request: { scrollToLoad: boolean }]
+    result: LaunchedBrowserStatus
+  }
 
   'search:query': { args: [caseId: string, query: string]; result: Capture[] }
 
@@ -1024,20 +1478,37 @@ export interface IpcInvokeContract {
   'settings:getIdentity': { args: []; result: OperatorIdentity }
   'settings:chooseStoragePath': { args: []; result: string | null }
 
-  'export:preflight': { args: [caseId: string, captureIds?: string[]]; result: ExportPreflight }
+  'export:preflight': {
+    args: [caseId: string, captureIds?: string[]]
+    result: ExportDialogPreflight
+  }
   'export:generate': { args: [caseId: string, options: ExportOptions]; result: ExportResult }
 
   'wayback:lookup': { args: [captureId: string]; result: WaybackLookupResult }
+  'wayback:lookupLink': {
+    args: [params: LookupWaybackLinkParams]
+    result: WaybackLinkLookupResult
+  }
+  'wayback:lookupLinks': {
+    args: [params: LookupWaybackLinksParams]
+    result: WaybackLinkBatchResult
+  }
+  'wayback:cancelLookupLinks': { args: [captureId: string]; result: boolean }
   'wayback:list': { args: [captureId: string]; result: WaybackRef[] }
   'wayback:listForCase': { args: [caseId: string]; result: CaseWaybackRef[] }
   'wayback:pin': { args: [params: PinWaybackSnapshotParams]; result: WaybackRef }
   'wayback:unpin': { args: [refId: string]; result: boolean }
 
   'annotations:get': { args: [captureId: string]; result: AnnotationsBundle }
-  'annotations:save': { args: [params: SaveAnnotationsParams]; result: CaptureAnnotations }
+  // Null when the save left this installation with no layer, as one with no shapes does.
+  'annotations:save': { args: [params: SaveAnnotationsParams]; result: CaptureAnnotations | null }
   'annotations:delete': { args: [captureId: string]; result: void }
   'annotations:upsertPin': { args: [params: UpsertAnnotationPinParams]; result: AnnotationPin }
-  'annotations:deletePin': { args: [pinId: string]; result: void }
+  'annotations:deletePin': { args: [pinId: string, captureId: string]; result: void }
+  'annotations:restorePin': {
+    args: [pinId: string, captureId: string]
+    result: AnnotationPin
+  }
 
   'extractedData:categories': { args: [caseId: string]; result: ExtractedDataCategory[] }
   'extractedData:subcategories': {
@@ -1070,12 +1541,20 @@ export interface IpcInvokeContract {
     result: { dbRecordsRemoved: number; filesRemoved: number }
   }
   'db:backup': { args: []; result: { path: string } | null }
-  'db:restore': { args: []; result: { restored: boolean } }
+  'db:restore': { args: []; result: DbRestoreResult | { restored: false } }
   'db:snapshots': { args: []; result: DbSnapshot[] }
   'db:restoreSnapshot': {
     args: [params: DbRestoreSnapshotParams]
-    result: { restored: boolean }
+    result: DbRestoreResult
   }
+  'db:quit': { args: []; result: void }
+  'dbRecovery:state': { args: []; result: DbRecoveryState }
+  'dbRecovery:keepUnreadable': { args: [fileName: string]; result: DbRecoveryKeepResult }
+  'dbRecovery:restore': { args: [fileName: string]; result: DbRecoveryRestoreResult }
+  'dbRecovery:startAsIs': { args: []; result: DbRecoveryStartResult }
+  'dbRecovery:openCopiesFolder': { args: []; result: void }
+  'dbRecovery:openDataFolder': { args: []; result: void }
+  'dbRecovery:quit': { args: []; result: void }
   'db:exportTable': { args: [params: DbExportTableParams]; result: { path: string } | null }
 
   'shell:showItemInFolder': { args: [path: string]; result: void }
@@ -1086,6 +1565,8 @@ export interface IpcInvokeContract {
 
   'exhibits:inventory': { args: [caseId: string]; result: CaseInventory }
   'exhibits:verify': { args: [caseId: string, exhibitId: string]; result: ExhibitVerification }
+  // `id` is an Exhibit's or a pooled file's. Main resolves the path from that row.
+  'exhibits:readImage': { args: [caseId: string, id: string]; result: StoredImageResult }
 
   'manifest:snapshot': { args: [caseId: string]; result: CaseManifestSnapshot }
 
@@ -1116,6 +1597,7 @@ export interface IpcInvokeContract {
   // `relay-url-invalid`; the next transport start uses the stored value.
   'sharing:setRelayUrl': { args: [relayUrl: string]; result: void }
 
+  // Case investigation (engine plan, E10); served by the fake engine in unpackaged builds.
   'investigation:getRevision': { args: [caseId: string]; result: CaseRevision }
   'investigation:getView': { args: [caseId: string]; result: InvestigationView }
   'investigation:getSpan': { args: [caseId: string, spanId: string]; result: SpanDetail }
@@ -1149,6 +1631,10 @@ export interface IpcInvokeContract {
     args: [caseId: string, stagingIds: string[]]
     result: StagingDiscardResult
   }
+  'staging:readToolReport': {
+    args: [caseId: string, stagingId: string]
+    result: StagingToolReportResult
+  }
 
   'app:getVersion': { args: []; result: string }
   'diagnostics:get': { args: []; result: DiagnosticsSnapshot }
@@ -1168,9 +1654,64 @@ export interface IpcInvokeContract {
   'updates:check': { args: []; result: UpdateStatus }
   'updates:download': { args: []; result: void }
   'updates:install': { args: []; result: void }
+
+  'egress:vpnStatus': { args: []; result: VpnStatus }
+  'egress:checkVpnWarning': {
+    args: [target: VpnWarningTarget, occasion: VpnWarningOccasion]
+    result: VpnWarningCheck
+  }
+  'egress:answerVpnWarning': { args: [answer: VpnWarningAnswer]; result: void }
 }
 
 export type ContractedChannel = keyof IpcInvokeContract
+
+// --- Refusal codes ----------------------------------------------------------
+//
+// The codes a channel's callers read through refusalCode() below. A refusal's
+// code reaches the renderer on every channel (IpcRefusal above), but
+// refusalCode() reports only a code named here, typed as the channel's union,
+// so a branch on its result for a code this table does not name fails to
+// compile. A code no caller reads needs no entry. The sharing channels refuse
+// with SHARING_ERROR_CODES (types.ts), which the sharing screens read with
+// their own sharingErrorCode.
+export const IPC_REFUSALS = {
+  'persona:import': ['PERSONA_COOKIE_FILE_UNSUPPORTED', 'PERSONA_BROWSER_OPEN'],
+  'persona:delete': ['PERSONA_BROWSER_OPEN'],
+  'launchedBrowser:launch': [
+    'BROWSER_NOT_FOUND',
+    'BROWSER_UNRECOGNIZED',
+    'BROWSER_BELOW_FLOOR',
+    'BROWSER_NO_CONNECTION',
+    'BROWSER_ALREADY_RUNNING',
+    'BROWSER_LAUNCH_CANCELLED',
+    'BROWSER_PORT_NOT_OURS',
+    'BROWSER_CONNECTION_MISMATCH',
+    'PERSONA_NOT_FOUND',
+    'PERSONA_PROFILE_IN_USE',
+    'EGRESS_PROXY_UNREACHABLE',
+    'EGRESS_PROXY_INVALID',
+    'EGRESS_WEBRTC_CANDIDATE',
+    'EGRESS_WEBRTC_UNCHECKED',
+    'EGRESS_BYPASS',
+    'EGRESS_UNWATCHED',
+    'EGRESS_UNAVAILABLE'
+  ]
+} as const satisfies { readonly [C in ContractedChannel]?: readonly string[] }
+
+export type RefusingChannel = keyof typeof IPC_REFUSALS
+export type RefusalCode<C extends RefusingChannel> = (typeof IPC_REFUSALS)[C][number]
+
+// The code of a refused call, when the table names it for this channel.
+// Undefined for any other rejection, so a caller that names refusals falls
+// back to the message.
+export function refusalCode<C extends RefusingChannel>(
+  err: unknown,
+  channel: C
+): RefusalCode<C> | undefined {
+  const code = (err as { code?: unknown } | null)?.code
+  const named: readonly string[] = IPC_REFUSALS[channel]
+  return typeof code === 'string' && named.includes(code) ? (code as RefusalCode<C>) : undefined
+}
 
 // Every declared channel is either an invoke channel with a contract entry or a
 // main→renderer event. A new IPC_CHANNELS entry that is neither makes this type
@@ -1178,6 +1719,13 @@ export type ContractedChannel = keyof IpcInvokeContract
 type UndeclaredChannel = Exclude<IpcChannel, ContractedChannel | IpcEventChannel>
 type AssertNever<T extends never> = T
 export type ChannelsAreExhaustive = AssertNever<UndeclaredChannel>
+
+// The other direction: every contract entry has its IPC_CHANNELS constant. The
+// bridge type is built from the contracts and the bridge object from
+// IPC_CHANNELS, so an entry with no constant would be a typed method that does
+// not exist at runtime.
+type ChannelWithNoConstant = Exclude<ContractedChannel | IpcEventChannel, IpcChannel>
+export type ContractIsDeclared = AssertNever<ChannelWithNoConstant>
 
 // --- Event contract ---------------------------------------------------------
 //
@@ -1192,17 +1740,26 @@ export interface IpcEventContract {
   'event:extensionConnection': ExtensionConnectionEvent
   'event:extensionAttach': ExtensionAttachEvent
   'event:captureActivity': CaptureEvent
+  'event:recaptureJob': BackgroundJobView
   'event:selector:rematched': SelectorRematchedEvent
   'event:deepLinkNavigate': DeepLinkTarget
   'event:updateStatus': UpdateStatus
   'event:guestFrameReplaced': GuestFrameReplacedEvent
   'event:guestMouseDown': GuestMouseDownEvent
+  'event:guestMouseUp': GuestMouseUpEvent
+  'event:guestFindPins': GuestFindPinsEvent
+  'event:webviewRequestsBlocked': WebviewRequestsBlockedEvent
   'event:logEntry': LogEntry
   // Shared Cases (#1810): any invite, pending join or roster change in a
   // Case, and each step of a join in flight.
   'event:sharingChanged': SharingChangedEvent
   'event:sharingJoinProgress': SharingJoinProgressEvent
   'event:investigationProgress': RunProgressEvent
+  'event:waybackLinkProgress': WaybackLinkProgressEvent
+  'event:launchedBrowserStatus': LaunchedBrowserStatus
+  'event:launchedBrowserPopOut': LaunchedBrowserPopOutEvent
+  // The capture shortcut found more than one tab it could take, or none.
+  'event:launchedBrowserPickTab': null
 }
 
 export type IpcEventChannel = keyof IpcEventContract

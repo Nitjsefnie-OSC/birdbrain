@@ -16,8 +16,17 @@ import {
   onCaptureUiSuppressionReleased,
   registerCaptureUiTeardown
 } from './captureSuppression'
-import { isActionableSelection, normalizeSelection } from '@shared/selectionKind'
-import type { SelectionActionKind, SelectionActionResponse, SelectionBarState } from './messages'
+import {
+  isActionableSelection,
+  normalizeSelection,
+  selectionQuoteText
+} from '@shared/selectionKind'
+import type {
+  SelectionActionKind,
+  SelectionActionRequest,
+  SelectionActionResponse,
+  SelectionBarState
+} from './messages'
 
 export const SELECTION_BAR_ID = 'birdbrain-selection-bar'
 
@@ -39,16 +48,37 @@ export const SELECTION_BAR_SELECTOR = `div[${SELECTION_BAR_MARKER}="${SELECTION_
 const SUCCESS_HIDE_MS = 2500
 const ERROR_HIDE_MS = 6000
 const BAR_HEIGHT = 28
+const BAR_BORDER = 1
 const BAR_GAP = 8
 
 type BarState =
   | { phase: 'hidden' }
-  | { phase: 'ready'; text: string; x: number; y: number; enabled: boolean; reason: string }
-  | { phase: 'busy'; text: string; x: number; y: number; action: SelectionActionKind }
-  | { phase: 'done'; x: number; y: number; ok: boolean; message: string }
+  | {
+      phase: 'ready'
+      text: string
+      rawText: string
+      x: number
+      y: number
+      belowY: number
+      enabled: boolean
+      reason: string
+    }
+  | {
+      phase: 'busy'
+      text: string
+      rawText: string
+      x: number
+      y: number
+      belowY: number
+      action: SelectionActionKind
+    }
+  | { phase: 'done'; x: number; y: number; belowY: number; ok: boolean; message: string }
 
 let state: BarState = { phase: 'hidden' }
 let hideTimeout: ReturnType<typeof setTimeout> | null = null
+// The root is closed, so page script reading host.shadowRoot gets null, and so would render().
+// Keyed by host because a strip removes the host and the next render creates a new one.
+const barRoots = new WeakMap<HTMLElement, ShadowRoot>()
 
 // Colors match toast.ts's palette rather than the mock's CSS variables: the
 // app's theme tokens do not exist on arbitrary pages.
@@ -63,7 +93,7 @@ const BAR_STYLES = `
     overflow: hidden;
     white-space: nowrap;
     border-radius: 6px;
-    border: 1px solid #3f3f46;
+    border: ${BAR_BORDER}px solid #3f3f46;
     background: #131316;
     box-shadow: 0 10px 30px rgba(0,0,0,0.4);
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -112,6 +142,18 @@ const BAR_STYLES = `
   }
   .status.error {
     color: #f87171;
+  }
+  .bar.result {
+    height: auto;
+    min-height: ${BAR_HEIGHT}px;
+    white-space: normal;
+  }
+  .result .status {
+    padding: 6px 12px;
+    line-height: 16px;
+  }
+  .result .message {
+    overflow-wrap: anywhere;
   }
   .spinner {
     width: 12px;
@@ -178,7 +220,7 @@ function barMarkup(current: BarState): string {
       ? '<span class="icon ok">&#10003;</span>'
       : '<span class="icon">&#10007;</span>'
     return `
-      <div class="bar">
+      <div class="bar result">
         <div class="status ${statusClass}">${icon}<span class="message"></span></div>
       </div>
     `
@@ -198,6 +240,33 @@ function statusMessage(current: BarState): string {
 }
 
 /**
+ * Keeps a result inside the window. barPosition leaves room for the buttons, and a result can be
+ * far wider (#2508), so it is moved left, and wrapped only where the window is narrower than its
+ * text. A wrapped one grows away from the selection, and goes below it where there is no room
+ * above. Measured in the window rather than computed from x and y, because a positioned body
+ * offsets the host.
+ */
+function placeResult(host: HTMLElement, x: number, y: number, belowY: number): void {
+  // innerWidth alone counts the scrollbar, which would hide the end of the text.
+  const windowWidth = Math.min(window.innerWidth, document.documentElement.clientWidth)
+  host.style.width = 'max-content'
+  host.style.maxWidth = `${windowWidth - 2 * BAR_GAP}px`
+  const box = host.getBoundingClientRect()
+  const left = Math.max(0, Math.min(box.left, windowWidth - BAR_GAP - box.width))
+  host.style.left = `${x + left - box.left}px`
+
+  const grown = box.height - BAR_HEIGHT - 2 * BAR_BORDER
+  if (grown <= 0) return
+  let top = box.top - grown
+  if (y === belowY || top < 0) {
+    // With no room on either side, a result that can be read wins over a clear selection.
+    const lowest = window.innerHeight - BAR_GAP - box.height
+    top = Math.max(0, Math.min(box.top + belowY - y, lowest))
+  }
+  host.style.top = `${y + top - box.top}px`
+}
+
+/**
  * The single injection choke point: every state change routes through here,
  * and it re-checks the suppression latch so no path can put the bar on a page
  * that is inside a capture bracket.
@@ -213,26 +282,30 @@ function render(): void {
     host = document.createElement('div')
     host.id = SELECTION_BAR_ID
     host.setAttribute(SELECTION_BAR_MARKER, SELECTION_BAR_MARKER_VALUE)
-    host.attachShadow({ mode: 'open' })
+    barRoots.set(host, host.attachShadow({ mode: 'closed' }))
     document.body.appendChild(host)
   }
+  // A marker host whose root this script did not attach is not ours: render nothing into it.
+  const shadow = barRoots.get(host)
+  if (!shadow) return
   host.style.cssText = `position:absolute;left:${state.x}px;top:${state.y}px;z-index:2147483647;`
 
-  const shadow = host.shadowRoot
-  if (!shadow) return
   shadow.innerHTML = `<style>${BAR_STYLES}</style>${barMarkup(state)}`
 
   // Operator-facing strings go in via textContent: `message` comes back from
   // the background verbatim and may quote server or page-derived text.
   const messageEl = shadow.querySelector('.message')
   if (messageEl) messageEl.textContent = statusMessage(state)
+  if (state.phase === 'done') placeResult(host, state.x, state.y, state.belowY)
 
   if (state.phase === 'ready') {
     shadow.querySelectorAll('button').forEach((button) => {
       if (state.phase === 'ready' && !state.enabled) button.title = state.reason
       // Keep the page selection: a mousedown on the bar must not collapse it.
       button.addEventListener('mousedown', (e) => e.preventDefault())
-      button.addEventListener('click', () => {
+      // Only browser-generated clicks may run an action; a page script's click() arrives untrusted.
+      button.addEventListener('click', (event) => {
+        if (!event.isTrusted) return
         const action = button.dataset.action as SelectionActionKind | undefined
         if (action) void runAction(action)
       })
@@ -253,14 +326,15 @@ async function queryBarState(): Promise<SelectionBarState | null> {
   }
 }
 
-function barPosition(rect: DOMRect): { x: number; y: number } {
+function barPosition(rect: DOMRect): { x: number; y: number; belowY: number } {
   const above = rect.top + window.scrollY - BAR_HEIGHT - BAR_GAP
-  const y = above >= window.scrollY ? above : rect.bottom + window.scrollY + BAR_GAP
+  const belowY = rect.bottom + window.scrollY + BAR_GAP
+  const y = above >= window.scrollY ? above : belowY
   const x = Math.max(
     window.scrollX,
     Math.min(rect.left + window.scrollX, window.scrollX + window.innerWidth - 220)
   )
-  return { x, y }
+  return { x, y, belowY }
 }
 
 // A function rather than an inline comparison: `state` is reassigned by a
@@ -305,16 +379,22 @@ async function showFromSelection(): Promise<void> {
   // rather than adopted: the mouseup that produced it runs its own pass.
   const settled = window.getSelection()
   if (!settled || settled.rangeCount === 0 || settled.isCollapsed) return
-  if (normalizeSelection(settled.toString()) !== text) return
+  const settledRaw = settled.toString()
+  if (normalizeSelection(settledRaw) !== text) return
+  // The same passage can come back laid out differently, and the stale check
+  // above cannot see that, so a Quote's line breaks are read here (#1003).
+  const rawText = selectionQuoteText(settledRaw)
 
   const enabled = barState.connected && barState.activeCaseId !== null
-  const { x, y } = barPosition(settled.getRangeAt(0).getBoundingClientRect())
+  const { x, y, belowY } = barPosition(settled.getRangeAt(0).getBoundingClientRect())
   clearHideTimeout()
   state = {
     phase: 'ready',
     text,
+    rawText,
     x,
     y,
+    belowY,
     enabled,
     reason: barState.connected
       ? enabled
@@ -327,8 +407,8 @@ async function showFromSelection(): Promise<void> {
 
 async function runAction(action: SelectionActionKind): Promise<void> {
   if (state.phase !== 'ready' || !state.enabled) return
-  const { text, x, y } = state
-  state = { phase: 'busy', text, x, y, action }
+  const { text, rawText, x, y, belowY } = state
+  state = { phase: 'busy', text, rawText, x, y, belowY, action }
   render()
 
   let response: SelectionActionResponse
@@ -336,8 +416,9 @@ async function runAction(action: SelectionActionKind): Promise<void> {
     response = (await chrome.runtime.sendMessage({
       type: 'SELECTION_ACTION',
       action,
-      text
-    })) as SelectionActionResponse
+      text,
+      rawText
+    } satisfies SelectionActionRequest)) as SelectionActionResponse
   } catch {
     response = { ok: false, error: "Can't reach the Birdbrain extension" }
   }
@@ -349,6 +430,7 @@ async function runAction(action: SelectionActionKind): Promise<void> {
     phase: 'done',
     x,
     y,
+    belowY,
     ok: response.ok,
     message: response.ok ? response.detail : response.error
   }
@@ -357,6 +439,8 @@ async function runAction(action: SelectionActionKind): Promise<void> {
 }
 
 function onMouseUp(event: MouseEvent): void {
+  // Page script can select text and dispatch a mouseup; only browser-generated ones raise the bar.
+  if (!event.isTrusted) return
   // Clicks on the bar itself are handled by its own buttons.
   if (
     event
@@ -379,6 +463,247 @@ function onKeyDown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && state.phase !== 'hidden' && state.phase !== 'busy') hide()
 }
 
+// The operator's selection, out of the page while a capture bracket is open
+// (#993): the native highlight is painted over page content, so it would be in
+// every frame. Held and put back like the bar, not dropped.
+let heldSelection: { range: AbstractRange; backward: boolean } | null = null
+
+type TextField = HTMLInputElement | HTMLTextAreaElement
+
+// A text field keeps its own selection, which the document's reports only as a caret beside the
+// field, so a range taken from the document could not put it back.
+let heldField: {
+  field: TextField
+  start: number
+  end: number
+  direction: 'forward' | 'backward' | 'none'
+  value: string
+} | null = null
+
+// A selection inside an input that reports no offsets, held as its text: see sitsInInput.
+let heldInput: {
+  input: HTMLInputElement
+  text: string
+  backward: boolean
+  value: string
+} | null = null
+
+function shadowRootOf(element: Element): ShadowRoot | null | undefined {
+  return (
+    element.shadowRoot ??
+    (element instanceof HTMLElement ? chrome.dom?.openOrClosedShadowRoot(element) : null)
+  )
+}
+
+function shadowRootsUnder(root: Document | ShadowRoot, found: ShadowRoot[] = []): ShadowRoot[] {
+  root.querySelectorAll('*').forEach((element) => {
+    const shadow = shadowRootOf(element)
+    if (!shadow) return
+    found.push(shadow)
+    shadowRootsUnder(shadow, found)
+  })
+  return found
+}
+
+function focusedElement(): Element | null {
+  let active = document.activeElement
+  let inner = active && shadowRootOf(active)?.activeElement
+  while (inner) {
+    active = inner
+    inner = shadowRootOf(active)?.activeElement
+  }
+  return active
+}
+
+function focusedTextField(): TextField | null {
+  const active = focusedElement()
+  if (active instanceof HTMLTextAreaElement) return active
+  // Input types the text selection API does not apply to report null here.
+  if (active instanceof HTMLInputElement && active.selectionStart !== null) return active
+  return null
+}
+
+function holdField(field: TextField): void {
+  const { selectionStart: start, selectionEnd: end, selectionDirection } = field
+  // A later per-frame strip finds the field collapsed and keeps what the first held.
+  if (start === null || end === null || start === end) return
+  heldField = { field, start, end, direction: selectionDirection ?? 'none', value: field.value }
+  field.setSelectionRange(end, end)
+}
+
+// getRangeAt reports a selection that crosses a shadow boundary as a collapsed point in
+// Chromium, so it could not be put back; the composed range keeps both ends where they are.
+function composedRange(selection: Selection): AbstractRange | undefined {
+  if (typeof selection.getComposedRanges !== 'function') return undefined
+  return selection.getComposedRanges({ shadowRoots: shadowRootsUnder(document) })[0]
+}
+
+// Chromium keeps the caret and selection of a text control out of the document's reach: it
+// reports either as a point just before the control, and the composed range as the control
+// itself. This is the node at that point, if the selection has that shape.
+function nodeAtPoint(selection: Selection, range: AbstractRange): Node | undefined {
+  const { startContainer, startOffset, endContainer, endOffset } = range
+  if (!selection.isCollapsed || endContainer !== startContainer) return undefined
+  return endOffset - startOffset <= 1 ? startContainer.childNodes[startOffset] : undefined
+}
+
+// An email, number or date input reports no offsets, so only the selected text tells its caret
+// from its selection. Without composed ranges the point is before the web component that holds
+// the input, not before the input.
+function sitsInInput(selection: Selection, range: AbstractRange, input: Element): boolean {
+  const at = nodeAtPoint(selection, range)
+  let node: Node | null = input
+  while (node && node !== at) {
+    const root = node.getRootNode()
+    node = root instanceof ShadowRoot ? root.host : null
+  }
+  return node !== null
+}
+
+// A move by one character collapses a selection onto the end it moves towards. collapseToStart
+// and collapseToEnd would act on the point the document reports, and leave the input.
+function collapseInInput(selection: Selection, toEnd: boolean): void {
+  selection.modify('move', toEnd ? 'forward' : 'backward', 'character')
+}
+
+function holdInput(input: HTMLInputElement, selection: Selection): void {
+  const text = selection.toString()
+  // A caret paints no highlight. A later per-frame strip finds the selection collapsed the same
+  // way and keeps what the first held.
+  if (text === '') return
+  const backward = selection.direction === 'backward'
+  heldInput = { input, text, backward, value: input.value }
+  // Emptying the document's selection would lose the place in the input, so it is collapsed
+  // inside it, on the anchor: extending from there on release gives the direction back too.
+  collapseInInput(selection, backward)
+}
+
+function holdSelection(): void {
+  const field = focusedTextField()
+  // Collapsing the field leaves it focused; removeAllRanges would also drop its selection.
+  if (field) {
+    holdField(field)
+    return
+  }
+  const selection = window.getSelection()
+  // A later per-frame strip finds the selection already empty and keeps what the first held.
+  if (!selection || selection.rangeCount === 0) return
+  const range = composedRange(selection) ?? selection.getRangeAt(0)
+  const active = focusedElement()
+  if (active instanceof HTMLInputElement && sitsInInput(selection, range, active)) {
+    holdInput(active, selection)
+    return
+  }
+  // A text control the operator left for a button or a link keeps the document's selection, and
+  // in the Chromium probe drew neither its caret nor its selected text. Nothing is in the frame
+  // to take out, and emptying it would fire the page's selectionchange before the frame.
+  const at = nodeAtPoint(selection, range)
+  if (at instanceof HTMLInputElement || at instanceof HTMLTextAreaElement) return
+  // A caret paints no highlight, and clearing it would fire the page's selectionchange on every
+  // capture taken after a click. Only the composed range can tell a caret from a shadow-crossing
+  // selection, which getRangeAt reports as collapsed, so without it both are cleared.
+  if (typeof selection.getComposedRanges === 'function' && range.collapsed) return
+  const backward =
+    typeof selection.direction === 'string'
+      ? selection.direction === 'backward'
+      : selection.anchorNode !== range.startContainer ||
+        selection.anchorOffset !== range.startOffset
+  heldSelection = { range, backward }
+  selection.removeAllRanges()
+}
+
+function fitsNode(node: Node, offset: number): boolean {
+  const length = node instanceof CharacterData ? node.length : node.childNodes.length
+  return node.isConnected && offset <= length
+}
+
+// The element Chromium focuses when a script sets a selection at the node: the last editable
+// element on the way up before one that cannot be edited, and none for text that cannot be edited.
+function editingHost(node: Node): HTMLElement | null {
+  let host: HTMLElement | null = null
+  for (let at: Node | null = node; at; at = at.parentNode) {
+    if (!(at instanceof HTMLElement)) continue
+    if (!at.isContentEditable) break
+    host = at
+    if (at === document.body) break
+  }
+  return host
+}
+
+function holdsDocument(element: Element | null): boolean {
+  if (element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement) return true
+  return element instanceof HTMLObjectElement && Boolean(element.contentWindow)
+}
+
+// Chromium moves the focus only in the frame that has it, so with the focus in an embedded
+// document a selection set here leaves it there.
+function keepsFocus(node: Node): boolean {
+  const active = focusedElement()
+  if (holdsDocument(active)) return true
+  const host = editingHost(node)
+  return host === null || host === active
+}
+
+function restoreField(): void {
+  const held = heldField
+  heldField = null
+  if (!held) return
+  const { field, start, end, direction, value } = held
+  // Put back only over what the strip left. A selection made, a caret moved or text typed in the
+  // field during the capture is newer than the held one. A caret put back on the same offset
+  // reads the same as the strip's own, so the held selection returns over it.
+  if (field.value !== value) return
+  const untouched = field.selectionStart === end && field.selectionEnd === end
+  // None of the operator actions probed in a focused field left the document's selection empty.
+  // An empty one is read as emptied after the hold, by the fallback strip, which also drops the
+  // field's caret to its start, or by the page: the held selection returns, as it does over a
+  // page's clear below.
+  const emptied = focusedTextField() === field && window.getSelection()?.rangeCount === 0
+  if (!untouched && !emptied) return
+  field.setSelectionRange(start, end, direction)
+}
+
+function restoreInput(): void {
+  const held = heldInput
+  heldInput = null
+  const selection = window.getSelection()
+  if (!held || !selection || selection.rangeCount === 0) return
+  const { input, text, backward, value } = held
+  // Put back only over the caret the strip left in the same text, as for a text field.
+  if (focusedElement() !== input || input.value !== value || selection.toString() !== '') return
+  if (!sitsInInput(selection, composedRange(selection) ?? selection.getRangeAt(0), input)) return
+  for (let i = 0; i < text.length && selection.toString().length < text.length; i += 1) {
+    selection.modify('extend', backward ? 'backward' : 'forward', 'character')
+  }
+  const extended = selection.toString()
+  // The offsets cannot be read, so a caret the operator moved shows only now, as other text
+  // under the extension: back to where they left it. Nothing extended, nothing to take back.
+  if (extended !== text && extended !== '') collapseInInput(selection, backward)
+}
+
+function restoreSelection(): void {
+  restoreField()
+  restoreInput()
+  const held = heldSelection
+  heldSelection = null
+  const selection = window.getSelection()
+  // A selection made during the capture, by the operator or the page, is newer than the held one.
+  // An empty one reads the same as the strip's own clear, so a page that cleared the selection
+  // during the capture gets the held one back.
+  if (!held || !selection || selection.rangeCount > 0) return
+  const { startContainer, startOffset, endContainer, endOffset } = held.range
+  // A composed range does not follow DOM changes; ends the page cut away are not put back.
+  if (!fitsNode(startContainer, startOffset) || !fitsNode(endContainer, endOffset)) return
+  // Chromium would move the focus into an editable area the operator has left, and their next key
+  // would then replace the selected text, so that area stays without a selection (#2188).
+  if (!keepsFocus(startContainer) || !keepsFocus(endContainer)) return
+  if (held.backward) {
+    selection.setBaseAndExtent(endContainer, endOffset, startContainer, startOffset)
+  } else {
+    selection.setBaseAndExtent(startContainer, startOffset, endContainer, endOffset)
+  }
+}
+
 /**
  * Strips the bar for a capture but keeps its state: what the operator saw —
  * a raised bar, or an in-flight action's progress — comes back on release.
@@ -386,6 +711,7 @@ function onKeyDown(event: KeyboardEvent): void {
 function teardownForCapture(): void {
   clearHideTimeout()
   removeHost()
+  holdSelection()
 }
 
 export function initSelectionBar(): void {
@@ -401,6 +727,8 @@ export function initSelectionBar(): void {
   // capture on the tab is collecting frames, put back what was stripped —
   // including after a failed capture, whose restore path also releases.
   onCaptureUiSuppressionReleased(() => {
+    // First, and for a hidden bar too: the ready check below compares against the restored text.
+    restoreSelection()
     if (state.phase === 'hidden') return
     // A ready bar is an offer against one specific selection. The capture may
     // have outlived it — the operator can collapse or replace the selection
@@ -410,15 +738,18 @@ export function initSelectionBar(): void {
     // they describe an action already taken, not one on offer.
     if (state.phase === 'ready') {
       const selection = window.getSelection()
+      const raw = selection ? selection.toString() : ''
       if (
         !selection ||
         selection.rangeCount === 0 ||
         selection.isCollapsed ||
-        normalizeSelection(selection.toString()) !== state.text
+        normalizeSelection(raw) !== state.text
       ) {
         hide()
         return
       }
+      // As in showFromSelection: the passage matched, its layout may not.
+      state = { ...state, rawText: selectionQuoteText(raw) }
     }
     render()
     // A restored result chip re-arms its auto-hide: the strip cleared the

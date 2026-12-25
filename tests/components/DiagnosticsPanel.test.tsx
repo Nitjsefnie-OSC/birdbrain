@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest'
 import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
@@ -209,7 +209,12 @@ describe('DiagnosticsPanel storage folder action', () => {
     })
     renderPanel()
     expect(await screen.findByText('Unprotected')).toBeDefined()
-    expect(await screen.findByText(/was written to disk unprotected/)).toBeDefined()
+    expect(
+      screen.getByText(
+        'Stored unencrypted: no OS credential store was available when it was made. Anything ' +
+          'that can read this user’s files can sign with it.'
+      )
+    ).toBeDefined()
   })
 
   // #1169. The enabled state shows the state and no prose: three review rounds
@@ -238,15 +243,15 @@ describe('DiagnosticsPanel storage folder action', () => {
     })
     renderPanel()
     expect(await screen.findByText('Disabled')).toBeDefined()
-    const copy = await screen.findByText(/No capture is sent to a timestamp authority/)
-    expect(copy).toBeDefined()
-    // Scoped to captures made while the switch is off, the way the Settings copy
-    // is (#1169 review). Tokens obtained earlier still assert trusted time in the
-    // badge and in every export, so a flat claim over the installation's evidence
-    // would tell an operator their retained timestamps assert nothing.
-    expect(copy.textContent).toContain('captures made while it is off assert no trusted time')
-    expect(copy.textContent).toContain('timestamps already obtained are kept')
-    expect(copy.textContent).not.toMatch(/and no trusted time is asserted\./)
+    const copy = await screen.findByText(/Nothing is sent to the timestamp authority/)
+    // Scoped to new captures (#1169 review). Tokens obtained earlier still assert
+    // trusted time in the badge and in every export, so a flat claim over the
+    // installation's evidence would tell an operator their retained timestamps
+    // assert nothing.
+    expect(copy.textContent).toBe(
+      'Nothing is sent to the timestamp authority. New Captures stay unstamped until you turn it ' +
+        'on under Settings → Operator.'
+    )
   })
 
   // #363: the root is opened on its own main-derived channel. The generic
@@ -290,6 +295,90 @@ describe('DiagnosticsPanel storage folder action', () => {
   })
 })
 
+// #921. The copied snapshot is what an operator pastes into a bug report, so a
+// write that failed must say so rather than leave the previous clipboard to be
+// pasted as this one.
+describe('DiagnosticsPanel Copy report', () => {
+  let unhandled: Mock<(reason: unknown) => void>
+
+  function stubClipboard(writeText: ReturnType<typeof vi.fn>) {
+    Object.defineProperty(window.navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true
+    })
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    log = vi.fn().mockResolvedValue('cid-1')
+    fakeBridge({
+      diagnostics: {
+        get: vi.fn().mockResolvedValue(snapshot),
+        log,
+        unreconciledDeletions: vi.fn().mockResolvedValue(cleanReport)
+      }
+    })
+    unhandled = vi.fn<(reason: unknown) => void>()
+    process.on('unhandledRejection', unhandled)
+  })
+
+  afterEach(() => {
+    process.off('unhandledRejection', unhandled)
+    cleanup()
+  })
+
+  it('names the failed copy, logs it, and leaves the button unchanged', async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error('Document is not focused.'))
+    stubClipboard(writeText)
+    renderPanel()
+
+    fireEvent.click(await screen.findByText('Copy report'))
+
+    await waitFor(() => expect(toastFns.error).toHaveBeenCalled())
+    expect(writeText).toHaveBeenCalledOnce()
+    expect(toastFns.error.mock.calls[0][0]).toBe(
+      "Couldn't copy the diagnostics report to your clipboard"
+    )
+    await waitFor(() => expect(log).toHaveBeenCalled())
+    expect(log.mock.calls[0][0]).toMatchObject({ level: 'error', error: 'Error' })
+    expect(screen.getByText('Copy report')).toBeDefined()
+    expect(screen.queryByText('Copied')).toBeNull()
+    // Node reports an unhandled rejection only after the microtask queue drains.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(unhandled).not.toHaveBeenCalled()
+  })
+
+  it('shows Copied after a successful write, with no error', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    stubClipboard(writeText)
+    fakeBridge({
+      diagnostics: {
+        get: vi.fn().mockResolvedValue({
+          ...snapshot,
+          slowOps: [
+            { at: snapshot.generatedAt, kind: 'extract', detail: 'https://example.test/', ms: 900 }
+          ]
+        }),
+        log,
+        unreconciledDeletions: vi.fn().mockResolvedValue(cleanReport)
+      }
+    })
+    renderPanel()
+
+    fireEvent.click(await screen.findByText('Copy report'))
+
+    expect(await screen.findByText('Copied')).toBeDefined()
+    expect(writeText).toHaveBeenCalledOnce()
+    // A slow operation's detail is a captured page URL, so it is blanked.
+    const copied = JSON.parse(writeText.mock.calls[0][0] as string) as DiagnosticsSnapshot
+    expect(copied.slowOps).toEqual([
+      { at: snapshot.generatedAt, kind: 'extract', detail: '', ms: 900 }
+    ])
+    expect(toastFns.error).not.toHaveBeenCalled()
+    expect(log).not.toHaveBeenCalled()
+  })
+})
+
 // #622. The panel is the only surface for the crash artefact in wave 1, so its
 // copy carries the whole ADR-0004 claim: what the scan established, and what it
 // deliberately did not look at.
@@ -300,7 +389,8 @@ describe('DiagnosticsPanel unreconciled deletions', () => {
     captureId: 'cap-abc-123',
     manifestIndex: 7,
     entryTimestamp: '2026-08-03T09:15:00.000Z',
-    operatorName: 'A. Analyst'
+    operatorName: 'A. Analyst',
+    caseArchived: false
   }
 
   function mount(report: UnreconciledDeletionReport) {
@@ -378,10 +468,26 @@ describe('DiagnosticsPanel unreconciled deletions', () => {
     expect(screen.getByText(/whether the capture.s files are still on disk/)).toBeDefined()
     expect(screen.getByText(/this check never reads them/)).toBeDefined()
 
-    // The recovery action, and why no automatic repair exists.
-    expect(screen.getByText(/delete the capture again from its case/)).toBeDefined()
-    expect(screen.getByText(/appends a fresh signed deletion entry/)).toBeDefined()
-    expect(screen.getByText(/holds the claim rather than the data/)).toBeDefined()
+    // The recovery action, and what it leaves in the Manifest.
+    expect(
+      screen.getByText(
+        'To reconcile, delete the Capture again from its Case. That signs a new deletion entry ' +
+          'and removes the row; the first entry stays in the Manifest.'
+      )
+    ).toBeDefined()
+    expect(screen.queryByText(/is archived/)).toBeNull()
+  })
+
+  // #670. The scan covers archived cases and the case list leaves them out. A
+  // delete does not check for one, and the app has no unarchive control (#2118).
+  it('says why the Case list does not show an archived case, and asks for no unarchive', async () => {
+    mount({ ...cleanReport, casesScanned: 1, findings: [{ ...finding, caseArchived: true }] })
+
+    expect(await screen.findByText('cap-abc-123')).toBeDefined()
+    expect(
+      screen.getByText('This Case is archived, so the Case list does not show it.')
+    ).toBeDefined()
+    expect(screen.queryByText(/unarchiv/)).toBeNull()
   })
 
   it('shows the #580 reason on an entry that recorded one', async () => {
@@ -397,15 +503,33 @@ describe('DiagnosticsPanel unreconciled deletions', () => {
   it('reports a clean scan as none found, naming how many cases were verified', async () => {
     mount(cleanReport)
 
-    expect(await screen.findByText(/None found across 3 verified cases/)).toBeDefined()
-    expect(screen.queryByText(/delete the capture again/)).toBeNull()
+    expect(
+      await screen.findByText(
+        'None found in 3 Cases whose Manifest chain verifies, archived ones included. Every ' +
+          'Capture those Manifests record as deleted is gone from the database.'
+      )
+    ).toBeDefined()
+    expect(screen.queryByText(/delete the Capture again/)).toBeNull()
+  })
+
+  it('reports a clean scan of one case in the singular', async () => {
+    mount({ ...cleanReport, casesScanned: 1 })
+
+    expect(
+      await screen.findByText(
+        'None found in 1 Case whose Manifest chain verifies, archived Cases included. Every ' +
+          'Capture its Manifest records as deleted is gone from the database.'
+      )
+    ).toBeDefined()
   })
 
   // An empty findings list over a scan that never ran would read as "clean".
   it('says the scan did not run rather than none found when unavailable', async () => {
     mount({ ...cleanReport, available: false, casesScanned: 0 })
 
-    expect(await screen.findByText(/Not run/)).toBeDefined()
+    expect(
+      await screen.findByText('Not run: the database or the signing key was not available.')
+    ).toBeDefined()
     expect(screen.queryByText(/None found/)).toBeNull()
   })
 
@@ -421,7 +545,7 @@ describe('DiagnosticsPanel unreconciled deletions', () => {
     expect(await screen.findByText('Not scanned')).toBeDefined()
     expect(screen.getByText('Broken Chain')).toBeDefined()
     expect(screen.getByText('Entry hash mismatch')).toBeDefined()
-    expect(screen.getByText(/Nothing is claimed about deletions in that case/)).toBeDefined()
+    expect(screen.getByText('Nothing is claimed about deletions in that Case.')).toBeDefined()
     // The clean bill has to be absent, the way it is for available: false. It
     // was not: the sentence keys only on findings.length, so the panel asserted
     // "every capture the manifests record as deleted is gone" across zero
@@ -439,8 +563,11 @@ describe('DiagnosticsPanel unreconciled deletions', () => {
       unscanned: [{ caseId: 'case-9', caseName: 'Missing Manifest', reason: 'manifest is missing' }]
     })
 
-    expect(await screen.findByText(/None found across 2 verified cases/)).toBeDefined()
-    expect(screen.getByText(/This says nothing about the cases listed below/)).toBeDefined()
+    expect(
+      await screen.findByText(
+        'None found in 2 Cases whose Manifest chain verifies, archived ones included.'
+      )
+    ).toBeDefined()
     expect(screen.queryByText(/is gone from the database/)).toBeNull()
   })
 

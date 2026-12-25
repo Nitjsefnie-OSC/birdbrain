@@ -12,22 +12,19 @@ import {
   Tags
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
-import type { Selector } from '@shared/types'
+import { caseQueryOptions } from '@renderer/lib/api/cases'
+import { capturesQueryOptions } from '@renderer/lib/api/captures'
+import { selectorMatchCountsQueryOptions, selectorsQueryOptions } from '@renderer/lib/api/selectors'
 import {
-  caseQueryOptions,
-  capturesQueryOptions,
-  notesQueryOptions,
-  selectorMatchCountsQueryOptions,
-  selectorsQueryOptions,
   tagCountForCaseQueryOptions,
   tagsQueryOptions,
-  tagUsageCountsForCaseQueryOptions,
-  useSelectorsMutations
-} from '@renderer/lib/queries'
-import { noteReferenceEdgesQueryOptions } from '@renderer/lib/api/notes'
+  tagUsageCountsForCaseQueryOptions
+} from '@renderer/lib/api/tags'
+import { noteReferenceEdgesQueryOptions, notesQueryOptions } from '@renderer/lib/api/notes'
 import { useLastVisit } from '@renderer/hooks/useLastVisit'
 import { useAppStore } from '@renderer/stores/appStore'
 import { Skeleton } from '@renderer/components/ui'
+import { noteLabel } from '@renderer/components/notes/mention/mentionModel'
 import { ACTIVITY_DAYS, computeOverview } from '@renderer/components/overview/overviewModel'
 import { CaseSubhead } from '@renderer/components/overview/CaseSubhead'
 import { SinceLastVisitBanner } from '@renderer/components/overview/SinceLastVisitBanner'
@@ -47,7 +44,6 @@ interface SectionCardProps {
   title: string
   action?: string
   onAction?: () => void
-  badge?: ReactNode
   className?: string
   children: ReactNode
 }
@@ -57,7 +53,6 @@ function SectionCard({
   title,
   action,
   onAction,
-  badge,
   className,
   children
 }: SectionCardProps) {
@@ -68,7 +63,6 @@ function SectionCard({
         <span className="font-display text-[10px] font-semibold uppercase tracking-[0.06em] text-text-faint">
           {title}
         </span>
-        {badge}
         <span className="flex-1" />
         {action ? (
           <button
@@ -103,14 +97,12 @@ export function CaseOverview() {
   const { data: notes = [] } = useQuery(notesQueryOptions(caseId ?? ''))
   const { data: referenceEdges = [] } = useQuery(noteReferenceEdgesQueryOptions(caseId ?? ''))
 
-  const { update: updateSelector } = useSelectorsMutations(caseId ?? '')
-
   const derived = useMemo(
     () => computeOverview({ captures, selectors, notes, lastVisitAt }),
     [captures, selectors, notes, lastVisitAt]
   )
 
-  const mapNotes = useMemo(() => notes.map(({ id, title }) => ({ id, title })), [notes])
+  const mapNotes = useMemo(() => notes.map((n) => ({ id: n.id, title: noteLabel(n, '') })), [notes])
 
   // Mention targets carry no label in the index — a Mention is identity, so the
   // display name is whatever the target is called now. Resolved here against
@@ -121,7 +113,7 @@ export function CaseOverview() {
       capture: Object.fromEntries(captures.map((c) => [c.id, c.title || c.url])),
       selector: Object.fromEntries(selectors.map((s) => [s.id, s.label || s.pattern])),
       tag: Object.fromEntries(tags.map((t) => [t.id, t.name])),
-      note: Object.fromEntries(notes.map((n) => [n.id, n.title || '(Untitled note)']))
+      note: Object.fromEntries(notes.map((n) => [n.id, noteLabel(n)]))
     }),
     [captures, selectors, tags, notes]
   )
@@ -133,13 +125,6 @@ export function CaseOverview() {
       navigate({ to: '/cases/$caseId/notes', params: { caseId } })
     },
     [caseId, navigate]
-  )
-
-  const toggleSelector = useCallback(
-    (selector: Selector, enabled: boolean) => {
-      updateSelector.mutate({ id: selector.id, enabled })
-    },
-    [updateSelector]
   )
 
   if (!caseId) return null
@@ -205,26 +190,16 @@ export function CaseOverview() {
               onReview={goToCaptures}
             />
           ) : null}
-          <SectionCard icon={Tags} title="Tags" action="Manage" onAction={goToSignals}>
-            <OverviewTagsBlock caseId={caseId} tags={tags} usageCounts={tagUsage} />
-          </SectionCard>
           <SectionCard
             icon={Crosshair}
             title="Selectors"
-            action="Manage"
+            action="Edit in Signals"
             onAction={goToSignals}
-            badge={
-              <span className="rounded-md bg-accent-subtle px-1.5 py-px font-mono text-[10px] font-semibold text-accent">
-                {selectors.length}
-              </span>
-            }
           >
-            <OverviewSelectorsBlock
-              caseId={caseId}
-              selectors={selectors}
-              matchCounts={matchCounts}
-              onToggle={toggleSelector}
-            />
+            <OverviewSelectorsBlock selectors={selectors} matchCounts={matchCounts} />
+          </SectionCard>
+          <SectionCard icon={Tags} title="Tags" action="Edit in Signals" onAction={goToSignals}>
+            <OverviewTagsBlock tags={tags} usageCounts={tagUsage} />
           </SectionCard>
         </div>
       </div>

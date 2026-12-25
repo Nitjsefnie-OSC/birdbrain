@@ -3,7 +3,7 @@
 # SessionStart hook.
 #
 # Remote (Claude Code on the web, CLAUDE_CODE_REMOTE=true): brings a fresh container up
-# to the state the agent contracts already assume — Node 20 on PATH, the `gh` CLI,
+# to the state the agent contracts already assume — Node 24 on PATH, the `gh` CLI,
 # and dependencies installed so `pnpm test` and `pnpm lint` run without
 # per-session improvisation.
 #
@@ -87,6 +87,9 @@ fetch_refs() {
 
 fetch_refs
 
+# Kilo sets shell PATH through its plugin and only needs the shared ref refresh here.
+if [ "${1:-}" = --refs-only ]; then exit 0; fi
+
 # Report whether the machine account's token (ADR-0027) is available, so a session reads the
 # fact instead of recalling it from memory that can go stale (#1774). Sourced the way the
 # dispatch routine loads it, in a subshell with output discarded so neither the token nor a
@@ -106,26 +109,19 @@ report_agent_token() {
 report_agent_token
 
 if [ "${CLAUDE_CODE_REMOTE:-}" != "true" ]; then
-  # Never fatal: a missing/broken mise must not block local sessions from starting.
-  MISE_BIN="$(command -v mise || true)"
-  [ -x "${MISE_BIN:-}" ] || MISE_BIN="$HOME/.local/bin/mise"
-  if [ -x "$MISE_BIN" ] \
-    && NODE_DIR="$(cd "$PROJECT_DIR" && "$MISE_BIN" where node 2>/dev/null)" \
-    && [ -x "$NODE_DIR/bin/node" ]; then
-    export PATH="$NODE_DIR/bin:$PATH"
-    persist_env "export PATH=\"$NODE_DIR/bin:\$PATH\""
-    log "node pinned to $("$NODE_DIR/bin/node" --version) via mise"
-  else
-    log "WARNING: could not resolve the pinned Node via mise; 'node --version' may be wrong for this repo (see CLAUDE.md Node note)"
+  # Pinned Node and Vale, resolved without installing anything: through mise, or from the
+  # per-user cache scripts/setup-worktree.sh fills on a host without mise. Never fatal.
+  tools_status=0
+  tool_path="$(bash "$PROJECT_DIR/scripts/install-tools.sh" --no-install 2>/dev/null)" || tools_status=$?
+  if [ -n "$tool_path" ]; then
+    export PATH="$tool_path:$PATH"
+    persist_env "export PATH=\"$tool_path:\$PATH\""
   fi
-  # Same for Vale, which .claude/hooks/vale-prose.sh needs and which passes silently without.
-  if [ -x "$MISE_BIN" ] \
-    && VALE_DIR="$(cd "$PROJECT_DIR" && "$MISE_BIN" where vale 2>/dev/null)" \
-    && [ -x "$VALE_DIR/bin/vale" ]; then
-    export PATH="$VALE_DIR/bin:$PATH"
-    persist_env "export PATH=\"$VALE_DIR/bin:\$PATH\""
-  elif ! command -v vale >/dev/null 2>&1; then
-    log "WARNING: vale is not installed; the prose hook will pass every edit. Run 'mise install'."
+  log "pinned tools: node $(node --version 2>/dev/null || echo missing)," \
+    "vale $( (vale --version 2>/dev/null || echo missing) | sed 's/^vale version //')"
+  if [ "$tools_status" != 0 ]; then
+    log "WARNING: the pinned Node or Vale, pnpm, or Vale's Google style is missing, so checks may"
+    log "         run another version or skip prose. Run scripts/setup-worktree.sh."
   fi
   # Measurement only (ADR-0029): how much the teardown skill could reclaim. Bounded, never fatal.
   TEARDOWN="$PROJECT_DIR/.claude/skills/teardown/scripts/teardown.sh"
@@ -167,22 +163,21 @@ if [ "${CLAUDE_CODE_REMOTE:-}" != "true" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 1. Node 20
+# 1. Node 24
 # ---------------------------------------------------------------------------
-# The repo pins Node 20 (.nvmrc, .mise.toml, CI's node-version-file). engines.node
-# is only a floor (>=20.19.0), so a newer Node satisfies it and still breaks things:
-# under Node 24 Electron's postinstall silently fails to extract its binary, leaving
-# node_modules/electron/dist broken while install exits 0.
+# The repo pins Node 24 (.nvmrc, .mise.toml, CI's node-version-file), the same major
+# Electron bundles for the test runner. engines.node is only a floor, so check the
+# major here rather than trusting whatever Node the image put first on PATH.
 #
-# The remote image ships Node 20 at /opt/node20 but puts /opt/node22 earlier on PATH,
-# so `node` resolves to 22 by default. Prepending is usually all that is needed.
+# The remote image has shipped several Nodes under /opt (node20, node22) with one
+# earlier on PATH than the pin. Prepending is usually all that is needed.
 # pnpm's shebang is `#!/usr/bin/env node`, so it follows PATH and runs under whichever
 # Node wins here — no separate pnpm install is required.
 
-find_node20() {
+find_node24() {
   local candidate
-  for candidate in /opt/node20/bin "$HOME"/.nvm/versions/node/v20.*/bin; do
-    if [ -x "$candidate/node" ] && [[ "$("$candidate/node" --version 2>/dev/null)" == v20.* ]]; then
+  for candidate in /opt/node24/bin "$HOME"/.nvm/versions/node/v24.*/bin; do
+    if [ -x "$candidate/node" ] && [[ "$("$candidate/node" --version 2>/dev/null)" == v24.* ]]; then
       echo "$candidate"
       return 0
     fi
@@ -190,21 +185,21 @@ find_node20() {
   return 1
 }
 
-if ! NODE20_BIN="$(find_node20)"; then
-  log "Node 20 not present in the image; downloading from nodejs.org"
-  NODE20_VERSION="$(curl -fsSL --max-time 60 https://nodejs.org/dist/latest-v20.x/ \
-    | grep -oE 'node-v20\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz' | head -1 | sed -E 's/node-(v[0-9.]+)-.*/\1/')"
+if ! NODE24_BIN="$(find_node24)"; then
+  log "Node 24 not present in the image; downloading from nodejs.org"
+  NODE24_VERSION="$(curl -fsSL --max-time 60 https://nodejs.org/dist/latest-v24.x/ \
+    | grep -oE 'node-v24\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz' | head -1 | sed -E 's/node-(v[0-9.]+)-.*/\1/')"
   curl -fsSL --max-time 300 \
-    "https://nodejs.org/dist/${NODE20_VERSION}/node-${NODE20_VERSION}-linux-x64.tar.xz" \
-    -o /tmp/node20.tar.xz
-  mkdir -p /opt/node20
-  tar -xJf /tmp/node20.tar.xz -C /opt/node20 --strip-components=1
-  rm -f /tmp/node20.tar.xz
-  NODE20_BIN=/opt/node20/bin
+    "https://nodejs.org/dist/${NODE24_VERSION}/node-${NODE24_VERSION}-linux-x64.tar.xz" \
+    -o /tmp/node24.tar.xz
+  mkdir -p /opt/node24
+  tar -xJf /tmp/node24.tar.xz -C /opt/node24 --strip-components=1
+  rm -f /tmp/node24.tar.xz
+  NODE24_BIN=/opt/node24/bin
 fi
 
-export PATH="$NODE20_BIN:$PATH"
-persist_env "export PATH=\"$NODE20_BIN:\$PATH\""
+export PATH="$NODE24_BIN:$PATH"
+persist_env "export PATH=\"$NODE24_BIN:\$PATH\""
 log "node $(node --version), pnpm $(pnpm --version 2>/dev/null || echo 'missing')"
 
 # ---------------------------------------------------------------------------
@@ -256,36 +251,25 @@ fi
 # ---------------------------------------------------------------------------
 # .claude/hooks/vale-prose.sh blocks an edit that breaks the writing guide, but it passes
 # when Vale is absent, so a container without Vale has no prose gate at all. The remote
-# image has no mise, so install the pinned release directly. Never fatal. Keep VALE_VERSION
-# in sync with .mise.toml.
+# image has no mise; scripts/install-tools.sh installs the pinned release into the user cache
+# and syncs the Google style. It also resolves the Node found above and provides pnpm through
+# corepack when the image has none. Never fatal.
 
-VALE_VERSION="3.24.0"
-
-install_vale() {
-  local arch tarball
-  case "$(uname -m)" in
-    x86_64) arch="64-bit" ;;
-    aarch64 | arm64) arch="arm64" ;;
-    *) log "vale: no release for $(uname -m)"; return 1 ;;
-  esac
-  tarball="vale_${VALE_VERSION}_Linux_${arch}.tar.gz"
-  curl -fsSL --max-time 120 \
-    "https://github.com/errata-ai/vale/releases/download/v${VALE_VERSION}/${tarball}" \
-    -o /tmp/vale.tar.gz \
-    && install -d -m 0755 /usr/local/bin \
-    && tar -xzf /tmp/vale.tar.gz -C /usr/local/bin vale \
-    && rm -f /tmp/vale.tar.gz
-}
-
-if command -v vale >/dev/null 2>&1; then
-  log "vale already installed ($(vale --version))"
-elif install_vale && command -v vale >/dev/null 2>&1; then
-  log "installed $(vale --version)"
-else
-  log "WARNING: vale install failed; the prose hook will pass every Markdown edit this session."
+vale_status=0
+# The installer logs to stderr; its lines are repeated on stdout below, where this hook reports.
+vale_err="$(mktemp)"
+vale_path="$(bash "$PROJECT_DIR/scripts/install-tools.sh" 2>"$vale_err")" || vale_status=$?
+while IFS= read -r line; do log "$line"; done <"$vale_err"
+rm -f "$vale_err"
+if [ -n "$vale_path" ]; then
+  export PATH="$vale_path:$PATH"
+  persist_env "export PATH=\"$vale_path:\$PATH\""
 fi
-if command -v vale >/dev/null 2>&1 && [ ! -d "$PROJECT_DIR/.vale/styles/Google" ]; then
-  (cd "$PROJECT_DIR" && vale sync >/dev/null 2>&1) || log "WARNING: vale sync failed; prose linting unavailable"
+if [ "$vale_status" = 0 ]; then
+  log "$(vale --version)"
+else
+  log "WARNING: the installer reported a missing tool (its 'missing:' line above). Without Vale or"
+  log "         its Google style, the prose hook passes every Markdown edit this session."
 fi
 
 # ---------------------------------------------------------------------------
@@ -307,7 +291,7 @@ pnpm install
 if [ ! -x node_modules/electron/dist/electron ]; then
   log "FATAL: node_modules/electron/dist/electron is missing after install."
   log "       pnpm test runs vitest through Electron, so its results would be meaningless."
-  log "       Check 'node --version' is 20.x, then re-run 'pnpm install'."
+  log "       Check 'node --version' is 24.x, then re-run 'pnpm install'."
   exit 1
 fi
 log "electron binary present"

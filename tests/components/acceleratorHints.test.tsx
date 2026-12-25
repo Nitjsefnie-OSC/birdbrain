@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, cleanup } from '@testing-library/react'
+import { render, screen, cleanup, fireEvent } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { fakeBridge } from '../renderer/fakeBridge'
@@ -8,16 +8,13 @@ import { stubMatchMedia } from './matchMediaStub'
 import { MAC_PLATFORM, restorePlatform, stubPlatform } from '../renderer/platformStub'
 
 // The bar's own hint and the search chip it mounts are what is under test; the
-// session, connection, health and export controls carry no accelerator and each
-// drag in their own data graph.
+// session controls and the status group carry no accelerator and each drag in
+// their own data graph.
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => vi.fn(),
   useRouter: () => ({ history: { back: vi.fn() } }),
   useMatchRoute: () => (opts: { to: string }) =>
     opts.to === '/cases/$caseId' ? { caseId: 'case1' } : false
-}))
-vi.mock('@renderer/hooks/useTheme', () => ({
-  useTheme: () => ({ theme: 'dark', toggleTheme: vi.fn() })
 }))
 vi.mock('@renderer/hooks/useUpdateStatus', () => ({
   useUpdateStatus: () => ({ status: null })
@@ -31,10 +28,7 @@ vi.mock('@renderer/hooks/useSearch', () => ({
     clear: vi.fn()
   })
 }))
-vi.mock('@renderer/components/status/SessionControls', () => ({ SessionControls: () => null }))
-vi.mock('@renderer/components/status/ConnectionStatus', () => ({ ConnectionStatus: () => null }))
-vi.mock('@renderer/components/status/CaptureHealth', () => ({ CaptureHealth: () => null }))
-vi.mock('@renderer/components/export/ExportMenu', () => ({ ExportMenu: () => null }))
+vi.mock('@renderer/components/status/StatusGroup', () => ({ StatusGroup: () => null }))
 
 import { TopBar } from '@renderer/components/layout/TopBar'
 import { HeroSection } from '@renderer/components/dashboard/HeroSection'
@@ -77,18 +71,19 @@ afterEach(() => {
   restorePlatform()
 })
 
+// The Case name opens the Case menu, whose Switch Case item carries the shortcut.
 describe('the top bar case switcher', () => {
   it('names Ctrl off macOS', async () => {
     renderTopBar()
-    const button = await screen.findByTestId('topbar-case-name')
-    expect(button.title).toBe('Switch case (Ctrl+K)')
+    fireEvent.click(await screen.findByTestId('topbar-case-name'))
+    expect(screen.getByTestId('case-menu-switch').textContent).toBe('Switch Case…Ctrl+K')
   })
 
   it('names the Command glyph on macOS', async () => {
     stubPlatform(MAC_PLATFORM)
     renderTopBar()
-    const button = await screen.findByTestId('topbar-case-name')
-    expect(button.title).toBe('Switch case (⌘K)')
+    fireEvent.click(await screen.findByTestId('topbar-case-name'))
+    expect(screen.getByTestId('case-menu-switch').textContent).toBe('Switch Case…⌘K')
   })
 })
 

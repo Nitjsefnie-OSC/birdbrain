@@ -6,7 +6,7 @@ import {
   parseArtifactFilename,
   StagedRestoreError
 } from '@main/services/captureStore'
-import type { CaptureStore } from '@main/services/captureStore'
+import type { CaptureArtifactType, CaptureStore } from '@main/services/captureStore'
 import * as captureRepo from '@main/services/db/captureRepo'
 import { getExhibit, listExhibits } from '@main/services/db/exhibitRepo'
 import { listDerivedFilesForExhibit } from '@main/services/db/derivedFileRepo'
@@ -30,28 +30,49 @@ import {
   readSharedCaseSnapshot,
   withCaptureEntry,
   withDeletionEntry,
+  withManifestSlot,
   ManifestRollback
 } from '@main/services/manifest'
-import type { AuthorChain, CaptureChainEntry, ManifestImportEntry } from '@main/services/manifest'
+import type {
+  AuthorChain,
+  CaptureChainEntry,
+  CaptureEntryContext,
+  CaseChains,
+  ManifestImportEntry,
+  SharedCaseSnapshot
+} from '@main/services/manifest'
+import { captureRowOf } from '@main/services/captureRow'
 import { reconcileCaptureTrustedTime, resolveTrustedTime } from '@main/services/trustedTime'
 import type { SelectorLifecycle } from '@main/services/selectorLifecycle'
-import { getSettings } from '@main/services/settings'
+import { OperatorNameRequiredError, trimmedOperatorName } from '@main/services/operatorName'
 import { currentEgress, type CaptureEgress } from '@main/services/egress'
 import { resolveToolVersion } from '@main/services/toolVersion'
 import { fetchCertChain as defaultFetchCertChain } from '@main/services/tlsCertChain'
 import type { TlsCertChainResult } from '@main/services/tlsCertChain'
 import type {
+  BoundTlsAbsence,
+  BrowserConnection,
+  BrowserFamily,
   Capture,
   CaptureEvent,
   CaptureMethod,
   CaptureSource,
   ConsentSuppression,
   HashVerification,
+  LinkProvenance,
+  PassiveCaptureRule,
+  Persona,
   TlsRefetchSkip
 } from '@shared/types'
 import type { BatchDeleteOutcome, BatchDeleteResult, DuplicateCaptureResult } from '@shared/ipc'
 import { ManifestEntrySchema } from '@shared/schemas'
-import type { CaptureUploadSource, ScreenshotStatus } from '@shared/schemas'
+import type {
+  BoundTls,
+  CaptureInventory,
+  CaptureUploadSource,
+  ScreenshotStatus,
+  ScrollToLoadRecord
+} from '@shared/schemas'
 import {
   IMPORT_ID_MAP_FILENAME,
   MANUAL_DEDUPE_WINDOW_MS,
@@ -67,7 +88,11 @@ import {
 } from '@main/services/importIdMaps'
 import { recordedHttpStatus } from '@shared/httpStatus'
 import * as caseRepo from '@main/services/db/caseRepo'
-import { blockedSkipReason, matchCaseExclusion } from '@main/services/exclusionPolicy'
+import {
+  blockedSkipReason,
+  caseExclusionOutcome,
+  matchCaseExclusion
+} from '@main/services/exclusionPolicy'
 import { createSessionService } from '@main/services/session'
 import type { SessionService } from '@main/services/session'
 import { logger } from '@main/services/logger'
@@ -113,6 +138,62 @@ export interface IngestParams {
   // re-fetch opens a raw socket the proxy cannot carry, so it does not run, and
   // the entry says so (rule 3). For every method, extension included.
   tlsSkipped?: TlsRefetchSkip
+  // Passed only by a Capture link job, after the recapture queue read the hash from the
+  // source's verified entry (ADR-0040). The entry and the row then carry all three.
+  linkSource?: LinkSource
+  // The Persona the page loaded under (ADR-0030), schema 7. The entry signs the id and label
+  // as passed and the row mirrors them. Ingest never looks the label up, so renaming the
+  // Persona later leaves this Capture's label as it was. A Persona also turns on the strict
+  // parse described below, which refuses an empty id or label.
+  persona?: Pick<Persona, 'id' | 'label'>
+  // The capture engine's inventory and Scroll-to-load record (schema 6), passed
+  // only by a background Recapture. The entry signs them as given and the row
+  // mirrors them. When any capture engine field is given, ingest parses the whole
+  // entry with the strict schema before signing it (strictCaptureEntry), so a
+  // shape the verifier would refuse, such as an `inventory` without a
+  // `screenshot`, fails the ingest and nothing is written.
+  inventory?: CaptureInventory
+  scrollToLoad?: ScrollToLoadRecord
+  // The Transaction Record's `.warc.gz` bytes and Bound TLS Details or why they
+  // are absent (schema 6), passed only by a background Recapture. The entry signs
+  // the record's hash and the row mirrors all three; the strict parse above
+  // refuses a hash the inventory does not mark present, and `boundTls` beside
+  // `boundTlsAbsent`.
+  transactionRecord?: Buffer
+  boundTls?: BoundTls
+  boundTlsAbsent?: BoundTlsAbsence
+  // The PDF's bytes (schema 6), passed only by a background Recapture. The entry
+  // signs its hash and the row mirrors it; the strict parse above refuses a hash
+  // the inventory does not mark present.
+  pdf?: Buffer
+  // The id to store the Capture under, when the acquiring path already named it:
+  // the Transaction Record's `warcinfo` carries the id. Otherwise ingest picks one.
+  captureId?: string
+  // The launched browser that took a `launched` Capture (schema 7, decision D12): the product and
+  // version `Browser.getVersion` reported, and the product family the engine launched. The entry
+  // signs all three; the row keeps the version in `browser_version` (`browserVersion` above).
+  launchedBrowser?: LaunchedBrowserIdentity
+  // The rule that took a `launched-passive` Capture (decision D12). The entry signs it and no
+  // Selector; the row does not mirror it.
+  passiveRule?: PassiveCaptureRule
+}
+
+export interface LaunchedBrowserIdentity {
+  product: string
+  version: string
+  family: BrowserFamily
+  // How the engine connected to it (schema 8, ADR-0034 as amended on 2026-12-01). Every
+  // `launched` Capture states it, the pipe included.
+  connection: BrowserConnection
+}
+
+// A link Capture's source as the ingest records it (ADR-0040). The entry signs `signed`,
+// whose `linkedFromCaptureId` is the id the source's own entry signs, as a `deletion` entry
+// names a Capture (#1815). The row keeps `rowId` instead, so the viewer opens the source and
+// an archive import remaps it; the two differ only after an import renamed the source's row.
+export interface LinkSource {
+  signed: LinkProvenance
+  rowId: string
 }
 
 export interface IngestResult {
@@ -127,6 +208,80 @@ export interface IngestResult {
 // manual capture of the URL seconds earlier would have been found by the
 // lookup that precedes it.
 export type AdmissionRoute = CaptureUploadSource | 'attach'
+
+// A clicked Capture in the browser Birdbrain launched (#1832). It is not a wire
+// source: the capture server's schema is unchanged, and only the launched
+// browser's engine builds one. The engine names the Capture Session's Active
+// Case at the moment of the trigger, and the URL is the page's address at the
+// cut, moved by any same-document navigation. The exclusion policy is checked
+// against both that address and the committed URL the page loaded from, and a
+// match on either refuses. Every artifact arrives taken, so admission reads
+// nothing more from the page.
+export interface LaunchedAdmissionRequest {
+  route: 'launched'
+  caseId: string
+  url: string
+  // The URL the page's document committed at; absent or equal to `url` when no
+  // same-document navigation moved the address.
+  committedUrl?: string
+  title: string
+  timestamp: string
+  captureId: string
+  mhtml: Buffer
+  screenshot: Buffer
+  textContent: string
+  httpStatus: number
+  userAgent: string
+  browser: LaunchedBrowserIdentity
+  // The Persona the browser was launched under, as the launch read it (#1833); absent for a
+  // throwaway browser profile. The entry signs both and the row mirrors them.
+  persona?: Pick<Persona, 'id' | 'label'>
+  // Absent for Direct.
+  egress?: CaptureEgress
+  inventory: CaptureInventory
+  scrollToLoad?: ScrollToLoadRecord
+  transactionRecord?: Buffer
+  boundTls?: BoundTls
+  boundTlsAbsent?: BoundTlsAbsence
+  pdf?: Buffer
+}
+
+// A passive Capture in the browser Birdbrain launched (#600), which only that browser's passive
+// scheduler builds. It carries what a clicked one does but Scroll-to-load and the PDF, which a
+// passive Capture never takes, and the rule that took it. Admission runs the clicked route's
+// checks, except that an exclusion pattern that times out refuses the page (decision D13).
+export interface PassiveAdmissionRequest extends Omit<
+  LaunchedAdmissionRequest,
+  'route' | 'scrollToLoad' | 'pdf'
+> {
+  route: 'launched-passive'
+  passiveRule: PassiveCaptureRule
+}
+
+// The Background Job behind a request, as the activity feed names it: every event of a job
+// carries its id and its Batch's, and a Capture link job's events carry its source too
+// (ADR-0040), because the exclusion skip names the final address and not the job's.
+export interface BackgroundJobIdentity {
+  jobId: string
+  batchId: string
+  linkedFrom?: NonNullable<CaptureEvent['linkedFrom']>
+  // The address the job was queued for. The `stored` event and a Case refusal name it,
+  // whatever address the render ended on.
+  url: string
+}
+
+// A rendered Background Job (#recapture). Not a wire source: only the recapture queue builds
+// one, once the hidden window has returned its page. `page` is what the ingest takes, with
+// `url` the address the bytes came from; the lifecycle fills in the operator and the method.
+export interface BackgroundAdmissionRequest {
+  route: 'background'
+  job: BackgroundJobIdentity
+  // When the job started, which the `stored` event's duration counts from.
+  startedAt: number
+  // Said on the `stored` event: the queue's reading of the page, such as a login wall.
+  warning?: string
+  page: Omit<IngestParams, 'operatorId' | 'operatorName' | 'method'>
+}
 
 // What an acquiring path hands `admit`: the wire payload minus transport, with
 // no policy applied yet. Everything `IngestParams` derives (operator, tool
@@ -161,8 +316,9 @@ export type AdmissionRefusal =
   | { kind: 'case_archived' }
   | { kind: 'excluded'; pattern: string }
   | { kind: 'duplicate' }
-  // The ingest itself threw. Logged and reported on the activity feed here;
-  // the caller only maps it.
+  // The ingest itself threw. The extension and launched routes log it and report it on the
+  // activity feed here, and the caller only maps it. The background route hands it back
+  // unreported: the queue reports every failed job.
   | { kind: 'failed'; error: unknown }
 
 export type AdmissionOutcome =
@@ -209,14 +365,63 @@ export interface CaptureLifecycle {
   // ingest: operator gate, case resolution, exclusion, the manual dedup
   // window, the screenshot cap, the session count and the activity events.
   // Refusals are outcomes, never throws. The transport that calls this maps
-  // the outcome to a status code and nothing else.
-  admit: (request: AdmissionRequest) => Promise<AdmissionOutcome>
+  // the outcome to a status code and nothing else. The launched route runs the
+  // same operator gate, case resolution and exclusion check, and passes
+  // `method: 'launched'` to the ingest. The background route runs the checks
+  // `screenBackground` describes, passes `method: 'background'`, and leaves the
+  // operator gate to the ingest. The passive route (#600) runs `screenPassive`'s checks and passes
+  // `method: 'launched-passive'` and the rule that took the page.
+  admit: (
+    request:
+      | AdmissionRequest
+      | LaunchedAdmissionRequest
+      | PassiveAdmissionRequest
+      | BackgroundAdmissionRequest
+  ) => Promise<AdmissionOutcome>
+  // The background route's checks wherever a job can still be stopped: as it is queued, as it
+  // starts, and, inside `admit`, on the address its render ended on. The Case must not be
+  // archived, and the exclusion policy must admit the address, with the `skipped` event
+  // admit would emit for an exclusion or, once the job is named, for an archived Case.
+  // `job` is absent while the job is being queued: the Case must then exist too, the feed
+  // hears of an exclusion with no job named and of a Case refusal not at all, and the queue
+  // returns the reason to its caller. Once a job is named, a Case that no longer exists is
+  // not refused: the job's ingest fails, as it did before this route existed, and the queue
+  // reports that failure. The operator gate is not here. The queue refuses to schedule
+  // without a name, and the ingest refuses to sign without one. Null when the address would
+  // be admitted.
+  screenBackground: (
+    caseId: string,
+    url: string,
+    job?: BackgroundJobIdentity
+  ) => AdmissionRefusal | null
+  // The launched route's checks before the engine takes anything from the page
+  // (spec, "The Capture sequence", step 1): the operator gate, the case, and
+  // the exclusion policy on the committed URL and the current address, with
+  // the activity event admit would emit. Null when a Capture of the page would
+  // be admitted.
+  screenLaunched: (caseId: string, url: string, committedUrl?: string) => AdmissionRefusal | null
+  // A launched Capture the engine abandoned because a new document committed
+  // before every artifact was taken: nothing is stored, and the activity feed
+  // says so.
+  abandonedLaunched: (url: string) => void
+  // The passive route's checks before the engine collects anything (#600): those of
+  // `screenLaunched`, except that an exclusion pattern that times out counts as a match
+  // (decision D13), with the `skipped` event that names it.
+  screenPassive: (caseId: string, url: string, committedUrl?: string) => AdmissionRefusal | null
+  // A page the passive scheduler did not take, as a `skipped` event with its reason.
+  skippedPassive: (url: string, skipReason: string) => void
+  // A passive Capture the engine started and could not store, as a `failed` event.
+  failedPassive: (url: string, error: string) => void
   // `reason` is recorded on the manifest deletion entry. Pass it whenever the
   // deletion is not an operator deleting evidence — a chain reader has no other
   // way to tell such a deletion from a real removal (#580). No caller passes one
   // since the pipeline self-test stopped deleting from a case (#614). Only chains
   // written while it did — between #580 and #614 — carry its `pipeline-test`;
-  // older ones hold its capture entry with no deletion at all.
+  // older ones hold its capture entry with no deletion at all. Throws
+  // OperatorNameRequiredError, writing nothing, when a `deletion` entry is due and no
+  // operator name is set (X47), and UnconfirmedExhibitIdError, writing nothing, when no signed
+  // record confirms the id the entry would name the Capture by (ADR-0059); `deleteMany` reports
+  // both refusals as outcomes.
   delete: (captureId: string, reason?: string) => Promise<boolean>
   // Batch delete over a same-case id set (#394). Prefix-commit over the manifest
   // chain: one ordinary deletion entry per capture, in order, until the first
@@ -263,12 +468,13 @@ interface DeleteOneResult {
   cause?: unknown
 }
 
-// What a `deletion` entry needs from the case's own chain: the id it names the Capture by, and
-// whether the Capture's `capture` entry is in the chain's current segment, from its last `import`
-// on. A member reads another member's chain only from there, so a Capture before it, one this
-// copy imported, never reached any other member (#1877).
+// What a `deletion` entry needs from the case's own chain: the id it names the Capture by, or
+// undefined when no signed record confirms one (ADR-0059), and whether the Capture's `capture`
+// entry is in the chain's current segment, from its last `import` on. A member reads another
+// member's chain only from there, so a Capture before it, one this copy imported, never reached
+// any other member (#1877).
 interface DeletionChain {
-  idOf: (capture: Capture) => string
+  idOf: (capture: Capture) => string | undefined
   reachesMembers: (capture: Capture) => boolean
 }
 
@@ -279,6 +485,38 @@ function outcomeError(err: unknown): string {
   if (!(err instanceof Error)) return 'UnknownError'
   const { code } = err as NodeJS.ErrnoException
   return typeof code === 'string' && code.length > 0 ? `${err.name} (${code})` : err.name
+}
+
+// Why a Background Job was refused, as its `skipped` event, its job row and an enqueue's
+// rejection all say it. Only the three refusals the background screen returns have a wording
+// of their own; a Case that cannot be resolved for any other reason reads as not found.
+export function backgroundRefusalReason(refusal: AdmissionRefusal): string {
+  if (refusal.kind === 'excluded') return blockedSkipReason(refusal.pattern)
+  return refusal.kind === 'case_archived' ? 'Case is archived' : 'Case not found'
+}
+
+// What the Case's exclusion policy says of one address: the pattern that refuses it and the
+// reason its `skipped` event gives, or null to admit it.
+type ExclusionScreen = (
+  address: string,
+  caseId: string
+) => { pattern: string; skipReason: string } | null
+
+// Every route but the passive one: a pattern that times out admits the Capture.
+const clickedExclusion: ExclusionScreen = (address, caseId) => {
+  const pattern = matchCaseExclusion(address, caseId)
+  return pattern === null ? null : { pattern, skipReason: blockedSkipReason(pattern) }
+}
+
+// The passive route (decision D13, ruled 2026-10-10): a pattern that times out refuses the page
+// as one that matched does, under a reason of its own.
+const passiveExclusion: ExclusionScreen = (address, caseId) => {
+  const outcome = caseExclusionOutcome(address, caseId)
+  if (outcome.kind === 'no-match') return null
+  const { kind, pattern } = outcome
+  const skipReason =
+    kind === 'match' ? blockedSkipReason(pattern) : `Exclusion pattern timed out: ${pattern}`
+  return { pattern, skipReason }
 }
 
 // The re-fetch runs only for an https page (fetchCertChain), so only those can
@@ -292,6 +530,24 @@ function wouldRefetchTls(url: string): boolean {
   }
 }
 
+// `appendManifestEntry` signs what it is given, and an entry the strict schema refuses breaks
+// the Case's chain for every reader. Run before signing on the ingest of a Capture that
+// carries the capture engine's fields (schema 6) or a Persona (schema 7), it refuses such an
+// entry instead.
+function strictCaptureEntry(entry: Readonly<Record<string, unknown>>): void {
+  const parsed = ManifestEntrySchema.safeParse(entry)
+  if (parsed.success) return
+  const issues = parsed.error.issues.map(({ path, message }) => `${path.join('.')}: ${message}`)
+  throw new Error(`The capture entry fails the strict schema, so it was not signed: ${issues}`)
+}
+
+function carriesCaptureEngineField(params: IngestParams): boolean {
+  const { inventory, scrollToLoad, transactionRecord, boundTls, boundTlsAbsent, pdf } = params
+  return [inventory, scrollToLoad, transactionRecord, boundTls, boundTlsAbsent, pdf].some(
+    (field) => field !== undefined
+  )
+}
+
 // End-to-end MHTML ingest:
 // 1. Stream-write + hash to disk (through the Capture Store)
 // 2. Inside withCaptureEntry's write-ahead seam: write sidecar files (.txt, .png) and insert the
@@ -302,7 +558,7 @@ export async function ingestMhtmlCapture(
   fetchTlsCertChain: FetchCertChain = defaultFetchCertChain,
   store: CaptureStore = defaultCaptureStore
 ): Promise<IngestResult> {
-  const captureId = randomUUID()
+  const captureId = params.captureId ?? randomUUID()
   const {
     rel: mhtmlPath,
     hash,
@@ -323,6 +579,10 @@ export async function ingestMhtmlCapture(
   const textHash = params.textContent
     ? createHash('sha256').update(Buffer.from(params.textContent, 'utf-8')).digest('hex')
     : undefined
+  const transactionRecordHash = params.transactionRecord
+    ? createHash('sha256').update(params.transactionRecord).digest('hex')
+    : undefined
+  const pdfHash = params.pdf ? createHash('sha256').update(params.pdf).digest('hex') : undefined
 
   // Anchor the captured response headers into the signed manifest body (#119),
   // but only when present. Omitted (not {}) so headerless/legacy entries keep
@@ -368,11 +628,15 @@ export async function ingestMhtmlCapture(
   // both the pre-callback manifest failure (only the mhtml written) and a failure inside
   // the callback (sidecars written too). The store never touches manifest.jsonl.
   try {
-    // Taken with no await before the append below (see nextExhibitNumber).
-    const exhibitNumber = nextExhibitNumber(params.caseId, store)
-    return await withCaptureEntry(
-      caseDir,
-      {
+    // From the number through the row insert or the rollback, on the Case's manifest slot
+    // (`withManifestSlot`), the one a delete, a batch delete, a duplicate and the timestamp
+    // worker's stamps take, so an ingest waits for whichever holds it across awaits. Between
+    // two ingests the synchronous seam callback below is what keeps a rollback from dropping
+    // the other's entry. The stream write and the TLS re-fetch above stay outside. Nothing in
+    // this body waits on the slot again, which is not reentrant.
+    return await withManifestSlot(caseDir, async () => {
+      const exhibitNumber = nextExhibitNumber(params.caseId, store)
+      const entry: CaptureEntryContext = {
         captureId,
         caseId: params.caseId,
         url: params.url,
@@ -394,58 +658,75 @@ export async function ingestMhtmlCapture(
         egressLabel: params.egress?.label,
         userAgent: params.egress ? params.userAgent : undefined,
         tlsSkipped: params.tlsSkipped,
+        ...params.linkSource?.signed,
+        personaId: params.persona?.id,
+        personaLabel: params.persona?.label,
+        inventory: params.inventory,
+        scrollToLoad: params.scrollToLoad,
+        transactionRecordHash,
+        boundTls: params.boundTls,
+        boundTlsAbsent: params.boundTlsAbsent,
+        pdfHash,
+        browserProduct: params.launchedBrowser?.product,
+        browserVersion: params.launchedBrowser?.version,
+        browserFamily: params.launchedBrowser?.family,
+        browserConnection: params.launchedBrowser?.connection,
+        passiveRule: params.passiveRule,
         operatorId: params.operatorId,
         operatorName: params.operatorName,
         toolVersion: params.toolVersion
-      },
-      async (manifestResult) => {
-        // Write plain text content to disk for the viewer's Text tab
-        if (params.textContent) {
-          store.writeText(params.caseId, captureId, params.textContent)
-        }
-
-        // Write screenshot to disk
-        let screenshotPath: string | undefined
-        if (params.screenshot) {
-          screenshotPath = store.writeScreenshot(params.caseId, captureId, params.screenshot).rel
-        }
-
-        const capture = captureRepo.insertCapture({
-          id: captureId,
-          caseId: params.caseId,
-          url: params.url,
-          title: params.title,
-          hash,
-          timestamp: params.timestamp,
-          headers: JSON.stringify(params.headers),
-          textContent: params.textContent,
-          format: 'mhtml',
-          mhtmlPath,
-          screenshotPath,
-          screenshotHash,
-          textHash,
-          tlsCertChain: tls !== undefined ? JSON.stringify(tls) : undefined,
-          sizeBytes,
-          manifestIndex: manifestResult.index,
-          prevHash: manifestResult.prevHash,
-          entryHash: manifestResult.entryHash,
-          toolVersion: params.toolVersion,
-          extensionVersion: params.extensionVersion,
-          browserVersion: params.browserVersion,
-          userAgent: params.userAgent,
-          // The row mirrors what the entry anchors: an unrecorded status is
-          // stored as absent, never as the 0 the wire coerced it to.
-          httpStatus: anchoredHttpStatus,
-          operatorId: params.operatorId,
-          operatorName: params.operatorName,
-          method: params.method,
-          supersedesCaptureId: params.supersedesCaptureId,
-          consentSuppression: params.consentSuppression,
-          exhibitNumber
-        })
-        return { capture, contentHash: hash }
       }
-    )
+      return await withCaptureEntry(
+        caseDir,
+        entry,
+        // Synchronous, so a throw truncates in the same turn: an async callback would
+        // roll back a microtask later, after another appender could have appended.
+        (manifestResult) => {
+          // Write plain text content to disk for the viewer's Text tab
+          if (params.textContent) {
+            store.writeText(params.caseId, captureId, params.textContent)
+          }
+
+          // Write screenshot to disk
+          let screenshotPath: string | undefined
+          if (params.screenshot) {
+            screenshotPath = store.writeScreenshot(params.caseId, captureId, params.screenshot).rel
+          }
+
+          if (params.transactionRecord) {
+            store.writeTransactionRecord(params.caseId, captureId, params.transactionRecord)
+          }
+
+          if (params.pdf) {
+            store.writePdf(params.caseId, captureId, params.pdf)
+          }
+
+          const capture = captureRepo.insertCapture(
+            captureRowOf(
+              { ...entry, ...manifestResult },
+              {
+                caseId: params.caseId,
+                title: params.title,
+                textContent: params.textContent,
+                mhtmlPath,
+                screenshotPath,
+                extensionVersion: params.extensionVersion,
+                browserVersion: params.browserVersion,
+                userAgent: params.userAgent,
+                emptyHeaderSet: Boolean(params.headers) && anchoredHeaders === undefined,
+                linkedFromRowId: params.linkSource?.rowId
+              }
+            )
+          )
+          return { capture, contentHash: hash }
+        },
+        carriesCaptureEngineField(params) ||
+          params.persona !== undefined ||
+          params.launchedBrowser !== undefined
+          ? { check: strictCaptureEntry }
+          : {}
+      )
+    })
   } catch (err) {
     // Best-effort cleanup: never let an unlink failure mask the ingest error.
     try {
@@ -610,56 +891,62 @@ interface SidecarFailure {
   reason: string
 }
 
-// Recomputes the screenshot/text sidecar digests against the hashes recorded
-// in the SIGNED manifest capture entry (#234) — never `captures.screenshot_hash`
-// / `captures.text_hash`, which are an unauthoritative DB mirror (see the
-// caller). Returns undefined when everything binds. An entry with no recorded
-// hash for an artifact is not checked for that artifact — same grandfathering
-// the mirror-based check had.
+// Recomputes the sidecar digests (the screenshot, the text, the Transaction
+// Record and the PDF) against the hashes recorded in the SIGNED manifest
+// capture entry (#234) — never the `captures` row's hash columns, which are an
+// unauthoritative DB mirror (see the caller). Returns undefined when
+// everything binds. An entry with no recorded hash for an artifact is not
+// checked for that artifact — same grandfathering the mirror-based check had.
 //
 // An absent file is `missing`, never `tampered`: it shows nothing about whether
-// any bytes changed (#1661). It does not end the scan: a mismatch in either
-// file is reported ahead of an absent one, so an absent screenshot cannot mask
-// an altered text file.
+// any bytes changed (#1661). It does not end the scan: a mismatch in any file
+// is reported ahead of an absent one, so an absent screenshot cannot mask an
+// altered text file.
 async function verifySidecars(
   capture: NonNullable<ReturnType<typeof captureRepo.getCapture>>,
   store: CaptureStore,
   entry: CaptureChainEntry | undefined
 ): Promise<SidecarFailure | undefined> {
+  // The Transaction Record and the PDF are hashed as they stream from disk, as
+  // the MHTML is, so a large file never sits whole in the main process.
+  const sidecars: Array<{
+    hash: string | undefined
+    type: CaptureArtifactType
+    label: string
+    streamed: boolean
+  }> = [
+    { hash: entry?.screenshotHash, type: 'png', label: 'Screenshot', streamed: false },
+    { hash: entry?.textHash, type: 'txt', label: 'Extracted text', streamed: false },
+    {
+      hash: entry?.transactionRecordHash,
+      type: 'warc.gz',
+      label: 'Transaction Record',
+      streamed: true
+    },
+    { hash: entry?.pdfHash, type: 'pdf', label: 'PDF', streamed: true }
+  ]
   let absent: SidecarFailure | undefined
 
-  if (entry?.screenshotHash) {
-    const buf = store.readArtifact(capture.caseId, capture.id, 'png')
-    if (!buf) {
-      absent = {
-        status: 'missing',
-        reason: 'Screenshot missing: expected ' + entry.screenshotHash.slice(0, 12) + '...'
-      }
+  for (const { hash, type, label, streamed } of sidecars) {
+    if (!hash) continue
+    let computed: string | null
+    if (streamed) {
+      computed = await store.hashArtifact(capture.caseId, capture.id, type)
     } else {
-      const computed = createHash('sha256').update(buf).digest('hex')
-      if (computed !== entry.screenshotHash) {
-        return {
-          status: 'tampered',
-          reason: 'Screenshot hash mismatch: expected ' + entry.screenshotHash + ', got ' + computed
-        }
-      }
+      const buf = store.readArtifact(capture.caseId, capture.id, type)
+      computed = buf ? createHash('sha256').update(buf).digest('hex') : null
     }
-  }
-
-  if (entry?.textHash) {
-    const buf = store.readArtifact(capture.caseId, capture.id, 'txt')
-    if (!buf) {
+    if (computed === null) {
       absent ??= {
         status: 'missing',
-        reason: 'Extracted text missing: expected ' + entry.textHash.slice(0, 12) + '...'
+        reason: label + ' missing: expected ' + hash.slice(0, 12) + '...'
       }
-    } else {
-      const computed = createHash('sha256').update(buf).digest('hex')
-      if (computed !== entry.textHash) {
-        return {
-          status: 'tampered',
-          reason: 'Extracted text hash mismatch: expected ' + entry.textHash + ', got ' + computed
-        }
+      continue
+    }
+    if (computed !== hash) {
+      return {
+        status: 'tampered',
+        reason: label + ' hash mismatch: expected ' + hash + ', got ' + computed
       }
     }
   }
@@ -787,6 +1074,89 @@ export function signedCaptureId(
   return describes({ caseId, rowId: captureId }, row) ? captureId : id
 }
 
+// The ids `capture` and `exhibit` entries acquired an Exhibit under (ADR-0059, rule 1). No other
+// entry naming an id, a `deletion` among them, confirms it.
+export function acquiredIds(entries: readonly Record<string, unknown>[]): Set<string> {
+  const ids = new Set<string>()
+  for (const { type, captureId, exhibitId } of entries) {
+    const id = type === 'capture' ? captureId : type === 'exhibit' ? exhibitId : undefined
+    if (typeof id === 'string') ids.add(id)
+  }
+  return ids
+}
+
+// The ids the Case's chains acquired an Exhibit under: the local Manifest's, and those of every
+// member and lineage chain, which are read only when the local ones do not answer.
+export interface CaseAcquiredIds {
+  local: ReadonlySet<string>
+  others: () => ReadonlySet<string>
+}
+
+// Every entry the Shared Case walk accepted, the set Package Verification reads beside the local
+// Manifest. Empty for a Case nobody shared or forked.
+export function acceptedEntries(shared: SharedCaseSnapshot): Record<string, unknown>[] {
+  return [...(shared.verification?.entries.values() ?? [])].flat()
+}
+
+// The id a signed entry may name an Exhibit by (ADR-0059): its own id when the local Manifest
+// acquired it under that id; else the one Chain Id the anchored id map renamed to it, when one of
+// the Case's chains acquired that id; else its own id when another of the Case's chains acquired
+// it. Undefined otherwise, and the writer refuses. `custody` is a verified read of the local
+// Manifest, or undefined when that does not verify: no rename is confirmed then (rule 6). It and
+// the id maps are read at most once, and only for a row the local ids do not answer.
+export function confirmedIdResolver(
+  caseDir: string,
+  custody: () => Custody | undefined,
+  acquired: CaseAcquiredIds
+): (row: { id: string; caseId: string }) => string | undefined {
+  let verified: { custody: Custody | undefined } | undefined
+  const renamedTo = new Map<string, Map<string, string[]>>()
+  const chainIdsOf = ({ id, caseId }: { id: string; caseId: string }): string[] => {
+    verified ??= { custody: custody() }
+    if (!verified.custody) return []
+    let byRow = renamedTo.get(caseId)
+    if (!byRow) {
+      byRow = new Map()
+      const map = readAnchoredIdMap(caseDir, caseId, verified.custody) ?? {}
+      for (const [from, to] of Object.entries(map)) {
+        if (typeof to === 'string' && from !== to) byRow.set(to, [...(byRow.get(to) ?? []), from])
+      }
+      renamedTo.set(caseId, byRow)
+    }
+    return byRow.get(id) ?? []
+  }
+  const isAcquired = (id: string): boolean => acquired.local.has(id) || acquired.others().has(id)
+  return (row) => {
+    if (acquired.local.has(row.id)) return row.id
+    const renamed = chainIdsOf(row).filter(isAcquired)
+    if (renamed.length === 1) return renamed[0]
+    if (renamed.length === 0 && acquired.others().has(row.id)) return row.id
+    return undefined
+  }
+}
+
+// `confirmedIdResolver` over one read of a Case directory's chains.
+export function caseIdResolver(
+  caseDir: string,
+  chains: CaseChains
+): (row: { id: string; caseId: string }) => string | undefined {
+  const { own } = chains
+  let others: ReadonlySet<string> | undefined
+  return confirmedIdResolver(caseDir, () => (own.chain.valid ? own : undefined), {
+    local: acquiredIds(own.entries),
+    others: () => (others ??= acquiredIds(acceptedEntries(chains.shared())))
+  })
+}
+
+// A delete refused because the Case's signed records do not confirm the id its `deletion` entry
+// would name the Capture by (ADR-0059, rule 2). Nothing was written and the Capture is intact.
+export class UnconfirmedExhibitIdError extends Error {
+  constructor(public readonly captureId: string) {
+    super(`No signed record confirms the id of Capture ${captureId}`)
+    this.name = 'UnconfirmedExhibitIdError'
+  }
+}
+
 // The id-collision remap archive import wrote into this case directory, read
 // back ONLY when its digest matches the `idMapSha256` the import's signed entry
 // anchors — an unanchored file in the case directory must not be able to point
@@ -871,12 +1241,6 @@ function holdsRow(caseId: string, ids: string[]): boolean {
     ...listExhibits(caseId).map(({ id }) => id)
   ])
   return ids.some((id) => held.has(id))
-}
-
-// The operator gate every ingest and duplicate passes. A signed entry naming
-// no operator would be a weaker record than any capture this app can produce.
-function trimmedOperatorName(): string {
-  return getSettings().operatorName?.trim() ?? ''
 }
 
 // The screenshot cap. An oversized artifact is dropped and reported, never
@@ -1016,27 +1380,11 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
     })
   }
 
-  // Per-case serialisation for delete/deleteMany (#394): the manifest is one
-  // append-only file per case and a rollback is a truncation, so two deletes
-  // interleaving on the same chain could truncate each other's entries.
-  // Callers queue in memory; there is no busy error.
-  const caseSlots = new Map<string, Promise<void>>()
-
-  async function withCaseSlot<T>(caseId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = caseSlots.get(caseId) ?? Promise.resolve()
-    let release: () => void = () => {}
-    const mine = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const tail = prev.then(() => mine)
-    caseSlots.set(caseId, tail)
-    await prev
-    try {
-      return await fn()
-    } finally {
-      release()
-      if (caseSlots.get(caseId) === tail) caseSlots.delete(caseId)
-    }
+  // Per-case serialisation for delete, deleteMany and duplicate (#394), on the manifest's slot so
+  // the timestamp worker queues on the same one (#639). An ingest takes that slot too, in
+  // `ingestMhtmlCapture`. Callers queue in memory; there is no busy error.
+  function withCaseSlot<T>(caseId: string, fn: () => Promise<T>): Promise<T> {
+    return withManifestSlot(store.caseDir(caseId), fn)
   }
 
   // The single-capture delete body, shared by `delete` and `deleteMany`.
@@ -1063,6 +1411,14 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
       return { outcome: { captureId, status: 'rejected', reason: 'not_author' } }
     }
     if (capture.format === 'mhtml') {
+      const operatorName = trimmedOperatorName()
+      if (!operatorName) {
+        return { outcome: { captureId, status: 'rejected', reason: 'operator_name_required' } }
+      }
+      const signedId = deletionChain.idOf(capture)
+      if (signedId === undefined) {
+        return { outcome: { captureId, status: 'rejected', reason: 'unconfirmed_id' } }
+      }
       const caseDir = store.caseDir(capture.caseId)
       const headBefore = getManifestHead(caseDir).nextIndex
       let stage: 'artifacts' | 'db' = 'artifacts'
@@ -1070,11 +1426,11 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
         await withDeletionEntry(
           caseDir,
           {
-            captureId: deletionChain.idOf(capture),
+            captureId: signedId,
             caseId: capture.caseId,
             contentHash: capture.hash,
             operatorId: getInstallationId(),
-            operatorName: getSettings().operatorName ?? '',
+            operatorName,
             toolVersion: resolveToolVersion(),
             ...(reason !== undefined ? { reason } : {})
           },
@@ -1140,33 +1496,38 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
   // The id each `deletion` entry names its Capture by, and whether the Capture
   // reaches other members, for one delete or one batch under the case slot. A
   // batch appends only `deletion` entries, so the existing entries and imports
-  // stay fixed across it, and one verified read, taken for the first MHTML row,
-  // serves every row. So does one read of the id maps, taken for the first
-  // renamed row: deleting rows can only relax that read, never tighten it, so
-  // the batch keeps the stricter answer. Only an archive import writes an
-  // `import` entry, and it writes the anchored id map beside it, so without
-  // that file every row keeps its own id, every chained Capture is in the
-  // current segment, and no chain is read.
+  // stay fixed across it, and one read serves every row. A row whose own id a
+  // `capture` or `exhibit` entry of the local Manifest acquired keeps it, read
+  // from the raw lines with no verification: where the chain does not verify,
+  // the row's own id is what rule 6 of ADR-0059 signs anyway. Any other row
+  // takes one verified read, for the first such row, and one read of the id
+  // maps: deleting rows can only relax that read, never tighten it, so the batch
+  // keeps the stricter answer. Only an archive import writes an `import` entry,
+  // and it writes the anchored id map beside it, so without that file every
+  // chained Capture is in the current segment.
   function deletionChainOf(caseDir: string): DeletionChain {
-    const chained = (capture: Capture): boolean => capture.manifestIndex !== undefined
-    if (!existsSync(join(caseDir, IMPORT_ID_MAP_FILENAME))) {
-      return { idOf: ({ id }) => id, reachesMembers: chained }
-    }
-    let read: { own: AuthorChain; describes: ReturnType<typeof rowDescriber> } | undefined
+    let local: Set<string> | undefined
+    let read: { own: AuthorChain; confirmed: ReturnType<typeof caseIdResolver> } | undefined
     const readOnce = (): NonNullable<typeof read> => {
       if (!read) {
-        const { own } = readCaseChains(caseDir)
-        read = { own, describes: rowDescriber(caseDir, own) }
+        const chains = readCaseChains(caseDir)
+        read = { own: chains.own, confirmed: caseIdResolver(caseDir, chains) }
       }
       return read
     }
+    const mapped = existsSync(join(caseDir, IMPORT_ID_MAP_FILENAME))
     return {
       idOf: (capture) => {
-        const { own, describes } = readOnce()
-        return own.chain.valid ? signedCaptureId(capture, own.entries, describes) : capture.id
+        local ??= acquiredIds(readManifestSnapshot(caseDir).entries)
+        if (local.has(capture.id)) return capture.id
+        const { own, confirmed } = readOnce()
+        // A delete on a Case whose local Manifest does not verify keeps signing the row's own id
+        // (ADR-0059, rule 6).
+        return own.chain.valid ? confirmed(capture) : capture.id
       },
       reachesMembers: ({ manifestIndex }) =>
-        manifestIndex !== undefined && entryReachesMembers(manifestIndex, readOnce().own.imports)
+        manifestIndex !== undefined &&
+        (!mapped || entryReachesMembers(manifestIndex, readOnce().own.imports))
     }
   }
 
@@ -1258,7 +1619,7 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
   // excluded URL with a missing, unknown or archived case answers the case
   // refusal rather than the exclusion one, and emits no 'skipped' event.
   function resolveAdmittedCase(
-    request: AdmissionRequest
+    request: Pick<AdmissionRequest, 'route' | 'caseId'>
   ): { caseId: string } | { refusal: AdmissionRefusal } {
     if (request.route === 'auto') {
       const session = sessionService.snapshot()
@@ -1273,8 +1634,263 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
     return { caseId: request.caseId }
   }
 
+  // The operator gate, the case, and the exclusion policy, with the activity
+  // event each refusal emits. Every route runs them in this order. The launched
+  // route passes the committed URL too, so a page loaded from an excluded
+  // address is refused after a same-document navigation moves it elsewhere.
+  // The passive route passes its own exclusion rule.
+  function screenAdmission(
+    source: CaptureSource,
+    url: string,
+    caseRequest: Pick<AdmissionRequest, 'route' | 'caseId'>,
+    committedUrl?: string,
+    excluded: ExclusionScreen = clickedExclusion
+  ): { caseId: string; operatorName: string } | { refusal: AdmissionRefusal } {
+    const now = (): string => new Date().toISOString()
+    const operatorName = trimmedOperatorName()
+    if (!operatorName) {
+      emitCaptureEvent({
+        type: 'failed',
+        source,
+        url,
+        timestamp: now(),
+        error: 'Operator name required'
+      })
+      return { refusal: { kind: 'operator_name_required' } }
+    }
+
+    const resolved = resolveAdmittedCase(caseRequest)
+    if ('refusal' in resolved) {
+      // Passive capture has no caller to answer, so the activity feed names the refused Case.
+      if (source === 'launched-passive') {
+        const skipReason = backgroundRefusalReason(resolved.refusal)
+        emitCaptureEvent({ type: 'skipped', source, url, timestamp: now(), skipReason })
+      }
+      return resolved
+    }
+    const { caseId } = resolved
+
+    // The list blocks every capture route into this case, manual included
+    // (ruled 2026-08-21). An operator who excludes a URL from a case means
+    // it, and a rule that permits the one route that currently works would
+    // be worse than no rule.
+    const screened = committedUrl && committedUrl !== url ? [committedUrl, url] : [url]
+    for (const address of screened) {
+      const blocked = excluded(address, caseId)
+      if (!blocked) continue
+      const { pattern, skipReason } = blocked
+      emitCaptureEvent({ type: 'skipped', source, url: address, timestamp: now(), skipReason })
+      return { refusal: { kind: 'excluded', pattern } }
+    }
+    return { caseId, operatorName }
+  }
+
+  // The launched route (#1832). The manual dedup window does not apply to it
+  // (open question Q1, answered here for the maintainer to confirm): the window
+  // swallows a double-click on the extension's button, while the launched
+  // browser's engine takes one Capture at a time and refuses a second click
+  // until the first has finished, and two Captures of one navigation are
+  // ADR-0035's overlap, each complete alone. The passive route (#600) shares it: its Capture
+  // Method and its events' source are the route's name, and its exclusion rule is its own.
+  async function admitLaunched(
+    request: LaunchedAdmissionRequest | PassiveAdmissionRequest
+  ): Promise<AdmissionOutcome> {
+    const { url, route } = request
+    const source: CaptureSource = route
+    const now = (): string => new Date().toISOString()
+    const startTime = Date.now()
+    try {
+      // The engine names the case, as every route but 'auto' does.
+      const screened = screenAdmission(
+        source,
+        url,
+        { route: 'manual', caseId: request.caseId },
+        request.committedUrl,
+        route === 'launched-passive' ? passiveExclusion : clickedExclusion
+      )
+      if ('refusal' in screened) return { ok: false, refusal: screened.refusal }
+      const { caseId, operatorName } = screened
+
+      emitCaptureEvent({ type: 'received', source, url, timestamp: now() })
+
+      const { mhtml, browser } = request
+      const { capture, contentHash } = await lifecycle.ingest({
+        caseId,
+        url,
+        title: request.title || url,
+        timestamp: request.timestamp,
+        stream: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(mhtml.buffer, mhtml.byteOffset, mhtml.byteLength))
+            controller.close()
+          }
+        }),
+        textContent: request.textContent,
+        headers: {},
+        browserVersion: browser.version,
+        userAgent: request.userAgent,
+        httpStatus: request.httpStatus,
+        operatorId: getInstallationId(),
+        operatorName,
+        toolVersion: resolveToolVersion(),
+        method: route,
+        screenshot: request.screenshot,
+        egress: request.egress,
+        persona: request.persona,
+        inventory: request.inventory,
+        transactionRecord: request.transactionRecord,
+        boundTls: request.boundTls,
+        boundTlsAbsent: request.boundTlsAbsent,
+        captureId: request.captureId,
+        launchedBrowser: browser,
+        ...(request.route === 'launched'
+          ? { scrollToLoad: request.scrollToLoad, pdf: request.pdf }
+          : { passiveRule: request.passiveRule })
+      })
+
+      emitNewCapture(capture)
+      emitCaptureEvent({
+        type: 'stored',
+        captureId: capture.id,
+        source,
+        url,
+        timestamp: now(),
+        durationMs: Date.now() - startTime
+      })
+      return { ok: true, capture, contentHash, screenshotStatus: 'saved' }
+    } catch (err) {
+      logger.error('captureLifecycle', 'capture.failed', undefined, err)
+      emitCaptureEvent({ type: 'failed', source, url, timestamp: now(), error: String(err) })
+      return { ok: false, refusal: { kind: 'failed', error: err } }
+    }
+  }
+
+  // A job's events carry its id and its Batch's, and a Capture link job's its source.
+  function emitJobEvent(
+    { jobId, batchId, linkedFrom }: BackgroundJobIdentity,
+    event: CaptureEvent
+  ): void {
+    emitCaptureEvent({ ...event, jobId, batchId, ...(linkedFrom ? { linkedFrom } : {}) })
+  }
+
+  // The background route's screen: the Case, then the exclusion policy, in the order every
+  // route runs them. A job refused for an archived Case is skipped, so the feed hears it here.
+  // A Case that is gone refuses a job only while it is being queued. It took a queued job's
+  // row with it, and a job already running is left to fail at its ingest, so the operator
+  // reads the same failure as before.
+  function screenBackgroundJob(
+    caseId: string,
+    url: string,
+    job?: BackgroundJobIdentity
+  ): AdmissionRefusal | null {
+    const now = (): string => new Date().toISOString()
+    const source: CaptureSource = 'recapture'
+    const resolved = resolveAdmittedCase({ route: 'manual', caseId })
+    if ('refusal' in resolved) {
+      if (!job) return resolved.refusal
+      if (resolved.refusal.kind === 'case_archived') {
+        emitJobEvent(job, {
+          type: 'skipped',
+          source,
+          url: job.url,
+          timestamp: now(),
+          skipReason: backgroundRefusalReason(resolved.refusal)
+        })
+        return resolved.refusal
+      }
+    }
+    const blocked = matchCaseExclusion(url, caseId)
+    if (!blocked) return null
+    const skipped: CaptureEvent = {
+      type: 'skipped',
+      source,
+      url,
+      timestamp: now(),
+      skipReason: blockedSkipReason(blocked)
+    }
+    if (job) emitJobEvent(job, skipped)
+    else emitCaptureEvent(skipped)
+    return { kind: 'excluded', pattern: blocked }
+  }
+
+  // The background route (#recapture). No dedup window: the queue never applied one. A throw
+  // from the ingest, the operator gate's included, comes back as the `failed`
+  // refusal with nothing emitted and nothing logged here: the queue reports a job's failure,
+  // whose event also covers a render that failed before any page reached admission.
+  async function admitBackground(request: BackgroundAdmissionRequest): Promise<AdmissionOutcome> {
+    const { job, page } = request
+    const refusal = screenBackgroundJob(page.caseId, page.url, job)
+    if (refusal) return { ok: false, refusal }
+    try {
+      const stored = await lifecycle.ingest({
+        ...page,
+        method: 'background',
+        operatorId: getInstallationId(),
+        operatorName: trimmedOperatorName()
+      })
+      // Read back from the database, as the queue has always done before it broadcasts.
+      const capture = captureRepo.getCapture(stored.capture.id) ?? stored.capture
+      emitNewCapture(capture)
+      emitJobEvent(job, {
+        type: 'stored',
+        captureId: capture.id,
+        source: 'recapture',
+        url: job.url,
+        timestamp: new Date().toISOString(),
+        durationMs: Date.now() - request.startedAt,
+        warning: request.warning
+      })
+      return { ok: true, capture, contentHash: stored.contentHash, screenshotStatus: 'saved' }
+    } catch (err) {
+      return { ok: false, refusal: { kind: 'failed', error: err } }
+    }
+  }
+
   const lifecycle: CaptureLifecycle = {
+    abandonedLaunched(url) {
+      emitCaptureEvent({
+        type: 'failed',
+        source: 'launched',
+        url,
+        timestamp: new Date().toISOString(),
+        error: 'Capture abandoned: a new page loaded in the tab while it was being captured'
+      })
+    },
+
+    screenBackground: (caseId, url, job) => screenBackgroundJob(caseId, url, job),
+
+    screenLaunched(caseId, url, committedUrl) {
+      const screened = screenAdmission('launched', url, { route: 'manual', caseId }, committedUrl)
+      return 'refusal' in screened ? screened.refusal : null
+    },
+
+    screenPassive(caseId, url, committedUrl) {
+      const screened = screenAdmission(
+        'launched-passive',
+        url,
+        { route: 'manual', caseId },
+        committedUrl,
+        passiveExclusion
+      )
+      return 'refusal' in screened ? screened.refusal : null
+    },
+
+    skippedPassive(url, skipReason) {
+      const timestamp = new Date().toISOString()
+      emitCaptureEvent({ type: 'skipped', source: 'launched-passive', url, timestamp, skipReason })
+    },
+
+    failedPassive(url, error) {
+      const timestamp = new Date().toISOString()
+      emitCaptureEvent({ type: 'failed', source: 'launched-passive', url, timestamp, error })
+    },
+
     async ingest(params) {
+      // The extension and launched routes have passed the operator gate by here. The background
+      // route hands over whatever name is set, so a job whose name was cleared after it was
+      // queued is refused here.
+      const operatorName = params.operatorName.trim()
+      if (!operatorName) throw new OperatorNameRequiredError()
       const egressIsDirect = deps.egressIsDirect ?? (() => currentEgress().kind === 'direct')
       const tlsSkipped =
         params.tlsSkipped ??
@@ -1282,7 +1898,7 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
           ? 'egress-not-direct'
           : undefined)
       const result = await ingestMhtmlCapture(
-        { ...params, tlsSkipped },
+        { ...params, operatorName, tlsSkipped },
         deps.fetchTlsCertChain ?? defaultFetchCertChain,
         store
       )
@@ -1293,6 +1909,10 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
     },
 
     async admit(request) {
+      if (request.route === 'launched' || request.route === 'launched-passive') {
+        return admitLaunched(request)
+      }
+      if (request.route === 'background') return admitBackground(request)
       const { route, url } = request
       const source: CaptureSource = route === 'attach' ? 'manual' : route
       const now = (): string => new Date().toISOString()
@@ -1304,37 +1924,9 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
       const startTime = Date.now()
       const timestamp = request.timestamp || now()
       try {
-        const operatorName = trimmedOperatorName()
-        if (!operatorName) {
-          emitCaptureEvent({
-            type: 'failed',
-            source,
-            url,
-            timestamp: now(),
-            error: 'Operator name required'
-          })
-          return { ok: false, refusal: { kind: 'operator_name_required' } }
-        }
-
-        const resolved = resolveAdmittedCase(request)
-        if ('refusal' in resolved) return { ok: false, refusal: resolved.refusal }
-        const { caseId } = resolved
-
-        // The list blocks every capture route into this case, manual included
-        // (ruled 2026-08-21). An operator who excludes a URL from a case means
-        // it, and a rule that permits the one route that currently works would
-        // be worse than no rule.
-        const blocked = matchCaseExclusion(url, caseId)
-        if (blocked) {
-          emitCaptureEvent({
-            type: 'skipped',
-            source,
-            url,
-            timestamp: now(),
-            skipReason: blockedSkipReason(blocked)
-          })
-          return { ok: false, refusal: { kind: 'excluded', pattern: blocked } }
-        }
+        const screened = screenAdmission(source, url, request)
+        if ('refusal' in screened) return { ok: false, refusal: screened.refusal }
+        const { caseId, operatorName } = screened
 
         if (route === 'manual') {
           const dedupeKey = caseId + ':' + url
@@ -1414,6 +2006,12 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
         const deletionChain = deletionChainOf(store.caseDir(capture.caseId))
         const { outcome, cause } = await deleteOne(capture, deletionChain, reason)
         if (cause !== undefined && !(cause instanceof ManifestRollback)) throw cause
+        if (outcome.status === 'rejected' && outcome.reason === 'operator_name_required') {
+          throw new OperatorNameRequiredError()
+        }
+        if (outcome.status === 'rejected' && outcome.reason === 'unconfirmed_id') {
+          throw new UnconfirmedExhibitIdError(captureId)
+        }
         return outcome.status === 'deleted' || outcome.status === 'deleted_unmanifested'
       })
     },
@@ -1590,6 +2188,17 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
             store.deleteArtifacts(source.caseId, duplicateId)
             return { status: 'rejected', reason: 'copy_mismatch' }
           }
+          if (
+            sourceEntry.transactionRecordHash &&
+            artifacts['warc.gz']?.hash !== sourceEntry.transactionRecordHash
+          ) {
+            store.deleteArtifacts(source.caseId, duplicateId)
+            return { status: 'rejected', reason: 'copy_mismatch' }
+          }
+          if (sourceEntry.pdfHash && artifacts.pdf?.hash !== sourceEntry.pdfHash) {
+            store.deleteArtifacts(source.caseId, duplicateId)
+            return { status: 'rejected', reason: 'copy_mismatch' }
+          }
 
           const duplicatedAt = new Date().toISOString()
           // The duplicate's search text comes from ITS OWN copied .txt bytes,
@@ -1603,83 +2212,78 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
           // A copy is a new Exhibit and takes a number of its own, with no
           // await before the append below (see nextExhibitNumber).
           const exhibitNumber = nextExhibitNumber(source.caseId, store)
-          const capture = await withCaptureEntry(
-            caseDir,
-            {
-              captureId: duplicateId,
-              caseId: source.caseId,
-              // `url` and `timestamp` describe the observation the bytes came
-              // from, which is the source's — dating them to now would claim
-              // the page was seen again. When the copy was made is
-              // `duplicatedAt`; who made it is `operatorId`/`operatorName`.
-              url: sourceEntry.url,
-              timestamp: sourceEntry.timestamp,
-              contentHash: mhtml.hash,
-              screenshotHash: sourceEntry.screenshotHash,
-              textHash: sourceEntry.textHash,
-              headers: sourceEntry.headers,
-              // Re-anchored from the source's SIGNED entry, never from its row
-              // (R7, #797). A source captured before R7 anchored no status and
-              // no final URL, so the copy's entry states none either — reading
-              // the hand-editable mirror here would give the copy a chain
-              // anchor its source never had.
-              httpStatus: sourceEntry.httpStatus,
-              finalUrl: sourceEntry.finalUrl,
-              tls: sourceEntry.tls,
-              method: 'duplicate',
-              duplicateOfCaptureId: source.id,
-              duplicatedAt,
-              consentSuppression: sourceEntry.consentSuppression,
-              exhibitNumber,
-              // The Egress the source was sent through, re-anchored from its signed
-              // entry like `tls` above (ADR-0032).
-              egressKind: sourceEntry.egressKind,
-              egressLabel: sourceEntry.egressLabel,
-              userAgent: sourceEntry.userAgent,
-              tlsSkipped: sourceEntry.tlsSkipped,
-              sizeBytes: mhtml.sizeBytes,
-              operatorId: getInstallationId(),
-              operatorName,
-              toolVersion: resolveToolVersion()
-            },
-            (manifestResult) =>
-              captureRepo.insertCapture({
-                id: duplicateId,
-                caseId: source.caseId,
-                url: sourceEntry.url,
-                title: source.title,
-                hash: mhtml.hash,
-                timestamp: sourceEntry.timestamp,
-                headers: sourceEntry.headers ? JSON.stringify(sourceEntry.headers) : undefined,
-                textContent: copiedText,
-                format: 'mhtml',
-                mhtmlPath: mhtml.rel,
-                screenshotPath: artifacts.png?.rel,
-                // The row mirrors the entry, so it too states only what the
-                // chain anchors.
-                screenshotHash: sourceEntry.screenshotHash,
-                textHash: sourceEntry.textHash,
-                tlsCertChain: sourceEntry.tls ? JSON.stringify(sourceEntry.tls) : undefined,
-                sizeBytes: mhtml.sizeBytes,
-                manifestIndex: manifestResult.index,
-                prevHash: manifestResult.prevHash,
-                entryHash: manifestResult.entryHash,
-                // The tool that made the copy, not the one that made the
-                // capture: this is the entry's own provenance.
-                toolVersion: resolveToolVersion(),
-                extensionVersion: source.extensionVersion,
-                browserVersion: source.browserVersion,
-                userAgent: source.userAgent,
-                // Anchored provenance, so the mirror states what the chain
-                // does rather than what the source row happens to hold.
-                httpStatus: sourceEntry.httpStatus,
-                operatorId: getInstallationId(),
-                operatorName,
-                method: 'duplicate',
-                duplicateOfCaptureId: source.id,
-                consentSuppression: sourceEntry.consentSuppression,
-                exhibitNumber
-              })
+          const entry: CaptureEntryContext = {
+            captureId: duplicateId,
+            caseId: source.caseId,
+            // `url` and `timestamp` describe the observation the bytes came
+            // from, which is the source's — dating them to now would claim
+            // the page was seen again. When the copy was made is
+            // `duplicatedAt`; who made it is `operatorId`/`operatorName`.
+            url: sourceEntry.url,
+            timestamp: sourceEntry.timestamp,
+            contentHash: mhtml.hash,
+            screenshotHash: sourceEntry.screenshotHash,
+            textHash: sourceEntry.textHash,
+            headers: sourceEntry.headers,
+            // Re-anchored from the source's SIGNED entry, never from its row
+            // (R7, #797). A source captured before R7 anchored no status and
+            // no final URL, so the copy's entry states none either — reading
+            // the hand-editable mirror here would give the copy a chain
+            // anchor its source never had.
+            httpStatus: sourceEntry.httpStatus,
+            finalUrl: sourceEntry.finalUrl,
+            tls: sourceEntry.tls,
+            method: 'duplicate',
+            duplicateOfCaptureId: source.id,
+            duplicatedAt,
+            consentSuppression: sourceEntry.consentSuppression,
+            exhibitNumber,
+            // The Egress the source was sent through, re-anchored from its signed
+            // entry like `tls` above (ADR-0032).
+            egressKind: sourceEntry.egressKind,
+            egressLabel: sourceEntry.egressLabel,
+            userAgent: sourceEntry.userAgent,
+            tlsSkipped: sourceEntry.tlsSkipped,
+            // The capture engine's facts about the copied files (D11 of
+            // docs/plans/2026-10-10-capture-engine-first-slice.md). No
+            // `boundTls` or `boundTlsAbsent`: `CONTEXT.md` has Bound TLS
+            // Details absent for `duplicate` Captures.
+            inventory: sourceEntry.inventory,
+            scrollToLoad: sourceEntry.scrollToLoad,
+            transactionRecordHash: sourceEntry.transactionRecordHash,
+            pdfHash: sourceEntry.pdfHash,
+            // The Persona (ruling 4 of 2026-11-05) and the launched browser the source was
+            // taken under (schema 7), re-anchored from its signed entry like `tls` above.
+            personaId: sourceEntry.personaId,
+            personaLabel: sourceEntry.personaLabel,
+            browserProduct: sourceEntry.browserProduct,
+            browserVersion: sourceEntry.browserVersion,
+            browserFamily: sourceEntry.browserFamily,
+            browserConnection: sourceEntry.browserConnection,
+            // The rule that took a passive source, which the schema admits on a `duplicate`.
+            passiveRule: sourceEntry.passiveRule,
+            sizeBytes: mhtml.sizeBytes,
+            operatorId: getInstallationId(),
+            operatorName,
+            toolVersion: resolveToolVersion()
+          }
+          const capture = await withCaptureEntry(caseDir, entry, (manifestResult) =>
+            captureRepo.insertCapture(
+              captureRowOf(
+                { ...entry, ...manifestResult },
+                {
+                  caseId: source.caseId,
+                  title: source.title,
+                  textContent: copiedText,
+                  mhtmlPath: mhtml.rel,
+                  screenshotPath: artifacts.png?.rel,
+                  // The acquiring browser as the source's row has it: the copy observed nothing.
+                  extensionVersion: source.extensionVersion,
+                  browserVersion: source.browserVersion,
+                  userAgent: source.userAgent
+                }
+              )
+            )
           )
 
           committed = true
@@ -1706,13 +2310,9 @@ export function createCaptureLifecycle(deps: CaptureLifecycleDeps): CaptureLifec
               reconcileErr
             )
           }
-          // A copy is a new Exhibit with search field records of its own. Ingest builds
-          // them in runPostCaptureWork, which a duplicate does not run.
-          setImmediate(() => {
-            if (deps.extraction) {
-              void runCaptureProcessing(duplicateId, source.caseId, sourceEntry.url)
-            } else runFieldBuild(duplicateId, sourceEntry.url)
-          })
+          // A copy is a new Exhibit with selector matches and search field records of its
+          // own, so it takes the same post-capture work as ingest, over its own copied text.
+          runPostCaptureWork(duplicateId, source.caseId, sourceEntry.url, copiedText)
           return { status: 'duplicated', capture: captureRepo.getCapture(duplicateId) ?? capture }
         } catch (err) {
           // Pre-commit only: the manifest seam has already rolled its own entry

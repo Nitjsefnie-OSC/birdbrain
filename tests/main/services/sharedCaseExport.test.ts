@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest'
+import { execFileSync, spawnSync } from 'child_process'
 import { createHash, createSign, generateKeyPairSync } from 'crypto'
+import sharp from 'sharp'
 import {
   chmodSync,
   existsSync,
@@ -14,6 +16,7 @@ import { dirname, join } from 'path'
 import { tmpdir } from 'os'
 import { closeDatabase, getDb, initDatabase } from '@main/services/db/core'
 import { createCase, deleteCase, getCase } from '@main/services/db/caseRepo'
+import { insertCapture } from '@main/services/db/captureRepo'
 import { listExhibits } from '@main/services/db/exhibitRepo'
 import { insertWithheldFlag, listWithheldFlags } from '@main/services/db/exhibitMarkRepo'
 import {
@@ -22,7 +25,10 @@ import {
   upsertCaseMember
 } from '@main/services/db/caseMemberRepo'
 import { getStorageRoot, initStorage } from '@main/services/storage'
+import { defaultCaptureStore } from '@main/services/captureStore'
+import { saveAnnotations, upsertPin } from '@main/services/annotations'
 import {
+  appendManifestEntry,
   readCaseChains,
   readManifestSnapshot,
   readSharedCaseSnapshot
@@ -45,7 +51,9 @@ import {
   resetInstallationId
 } from '@main/services/installationId'
 import { getPublicKeyPem, signEntryHash } from '@main/services/signingKey'
+import { VERIFY_RECIPES } from '@main/services/verifyProcedure'
 import { readStoredZip } from '@main/services/zipRead'
+import { MANIFEST_SCHEMA_VERSION } from '@shared/constants'
 import { canonicalStringify } from '@shared/verify'
 import { verifyEvidencePackage } from '@shared/verify/evidencePackage'
 import { extractTimestampTokenCertificatesPem } from '@shared/verify/timestampToken'
@@ -54,6 +62,7 @@ import {
   memberChainPath
 } from '../../../src/packages/evidence-package-layout/index'
 import type { ExportOptions } from '@shared/types'
+import { legendRows } from '../../helpers/annotatedCase'
 import { rewriteArchive as rewriteRepairedArchive } from '../../helpers/archiveDerivedFiles'
 import { HAS_JQ } from '../../helpers/jq'
 import { HAS_OPENSSL } from '../../helpers/openssl'
@@ -61,6 +70,10 @@ import { createLocalTsa, type LocalTsa } from '../../helpers/localTsa'
 import { extractRunbookBlocks, runRunbookBlocks } from '../../helpers/runbookBlocks'
 import { runVerifyScript } from '../../helpers/verifyScript'
 import { checkConformance } from '../../helpers/verifyConformance'
+
+// 60 s, not the 15 s in vitest.config.ts: this suite crosses 15 s when several agent
+// sessions share the cores, and a timeout here turns a local preflight into a false fail.
+vi.setConfig({ testTimeout: 60_000 })
 
 // Shared Cases, step 3 (#1511): the writers. The three acceptance criteria are
 // frozen here, each end to end through the app's own export and import and
@@ -305,17 +318,22 @@ describe('Shared Case export, import and fork (#1511)', () => {
 
   // This installation is a member; the peer is the Owner, whose chain holds
   // the roster and one document and which this installation merged.
-  function memberReplica() {
+  function memberReplica(
+    extra: (owner: Chain) => void = () => {},
+    localExtra: (local: Chain) => void = () => {}
+  ) {
     const owner = new Chain(signWith(PEER_KEY))
     owner.append(memberAdd(PEER_ID, PEER_KEY.publicKey, 'CO', 'Robin', 'owner', PEER))
     owner.append(memberAdd(localId, getPublicKeyPem(), 'RP', 'Casey', 'member', PEER))
     const ownerDoc = document(owner, PEER, { installationId: PEER_ID, memberCode: 'CO' }, 1)
+    extra(owner)
     const local = new Chain(signEntryHash)
     const ownDoc = document(local, LOCAL(), null, 1)
+    localExtra(local)
     local.append({
       type: 'merge',
       caseId,
-      heads: [{ ...owner.head(PEER_ID), entriesReceived: 3 }],
+      heads: [{ ...owner.head(PEER_ID), entriesReceived: owner.lines.length }],
       timestamp: TIME,
       ...LOCAL(),
       schemaVersion: 4
@@ -453,6 +471,183 @@ describe('Shared Case export, import and fork (#1511)', () => {
   const failures = (dir: string) =>
     verifyEvidencePackage(dir).checks.filter((check) => check.status === 'fail')
 
+  // #2549: a row with no author on a Capture is this Operator's where the signed chains show that
+  // it was made in this Case, by this installation or by the peer. Sync brings a member's rows under
+  // their own id.
+  describe('the report of a Capture this Operator annotated', () => {
+    let captureId: string
+
+    beforeEach(async () => {
+      captureId = insertCapture({
+        caseId,
+        url: 'https://example.com/page',
+        title: 'Page',
+        hash: 'a'.repeat(64),
+        timestamp: TIME,
+        exhibitNumber: 9
+      }).id
+      const white = { r: 255, g: 255, b: 255 }
+      const path = defaultCaptureStore.artifactPaths(caseId, captureId, 'png').abs
+      mkdirSync(dirname(path), { recursive: true })
+      await sharp({ create: { width: 100, height: 100, channels: 3, background: white } })
+        .png()
+        .toFile(path)
+      const { id: pinId, number } = upsertPin({ captureId, body: 'My note' })
+      saveAnnotations({
+        captureId,
+        shapes: [{ kind: 'pin', id: 's', pinId, number, x: 20, y: 60 }],
+        imageWidth: 100,
+        imageHeight: 100
+      })
+    })
+
+    const captured = (chain: Chain, by: ReturnType<typeof operator>): void => {
+      chain.append({
+        type: 'capture',
+        captureId,
+        caseId,
+        url: 'https://example.com/page',
+        timestamp: TIME,
+        contentHash: 'a'.repeat(64),
+        sizeBytes: 1,
+        ...by,
+        schemaVersion: 2
+      })
+    }
+    const madeByPeer = (code: string): void => {
+      getDb()
+        .prepare('UPDATE exhibits SET author_installation_id = ?, member_code = ? WHERE id = ?')
+        .run(PEER_ID, code, captureId)
+    }
+    const replicas = {
+      'the Owner, on their own': () => ownerReplica((owner) => captured(owner, LOCAL())),
+      'the Owner, on a member’s': () => {
+        madeByPeer('RP')
+        ownerReplica(undefined, (peer) => captured(peer, PEER))
+      },
+      'a member, on their own': () => memberReplica(undefined, (local) => captured(local, LOCAL())),
+      'a member, on the Owner’s': () => {
+        madeByPeer('CO')
+        memberReplica((owner) => captured(owner, PEER))
+      }
+    }
+    const cases = Object.entries(replicas)
+
+    async function namedAuthors(): Promise<string[]> {
+      const outputPath = join(tempDir, 'report.html')
+      const { include, ...rest } = options(outputPath)
+      await generateReport(
+        caseId,
+        { ...rest, format: 'html', include: { ...include, annotations: 'burned' } },
+        lifecycle
+      )
+      return legendRows(readFileSync(outputPath, 'utf-8')).map(([, , author]) => author)
+    }
+
+    // The roster rows hold this installation as Casey where it is the Owner, else as Robin.
+    it.each(cases)('names %s', async (who, replica) => {
+      replica()
+      expect(await namedAuthors()).toEqual([who.startsWith('the Owner') ? 'Casey' : 'Robin'])
+    })
+
+    // Exports the Case and imports it where nothing holds the ids, as on another machine, so the
+    // entries of the source Case, which come along, still name the Capture.
+    async function moved(to = localId, edit?: (archive: string) => void): Promise<void> {
+      const archive = join(tempDir, 'case.birdbrain')
+      await exportCaseArchive(caseId, archive)
+      edit?.(archive)
+      closeDatabase()
+      const elsewhere = join(tempDir, 'elsewhere')
+      initStorage(elsewhere)
+      writeFileSync(join(elsewhere, 'installation-id'), to)
+      resetInstallationId()
+      initInstallationId(elsewhere)
+      await initDatabase(':memory:')
+      caseId = (await importCaseArchive(archive)).newCaseId
+      expect(listExhibits(caseId).map(({ id }) => id)).toContain(captureId)
+    }
+
+    it.each(cases)('names nobody once the archive of %s is imported', async (_, replica) => {
+      replica()
+      await moved()
+      expect(await namedAuthors()).toEqual(['Not recorded (imported)'])
+    })
+
+    it.each(['the Owner, on a member’s', 'a member, on the Owner’s'] as const)(
+      'names nobody once the peer imports the archive of %s',
+      async (who) => {
+        replicas[who]()
+        await moved(PEER_ID)
+        expect(await namedAuthors()).toEqual(['Not recorded (imported)'])
+        // Shared again, the roster names the peer, who also holds a chain of the source Case.
+        const self = operator(PEER_ID, 'Robin Peer')
+        const added = memberAdd(PEER_ID, getPublicKeyPem(), 'RP', 'Robin', 'owner', self)
+        appendManifestEntry(caseDir(), added as Parameters<typeof appendManifestEntry>[1])
+        expect(await namedAuthors()).toEqual(['Not recorded (imported)'])
+      }
+    )
+
+    // Nothing signs the author an archive gives a Capture, and the import stores it as it is. A chain
+    // of the source Case is known here by that Case's id and the member's, which an edit can write.
+    it.each(['the Owner, on a member’s', 'a member, on their own'] as const)(
+      'names nobody once an archive of %s gives the Capture a chain’s key as its author',
+      async (who) => {
+        replicas[who]()
+        const author = `${caseId}/${who === 'a member, on their own' ? localId : PEER_ID}`
+        await moved(localId, (archive) =>
+          rewriteRepairedArchive(archive, (entries) => {
+            const data = JSON.parse(entries.get('data.json')!.toString('utf-8')) as {
+              exhibits: Array<{ id: string; author_installation_id: string | null }>
+            }
+            data.exhibits.find(({ id }) => id === captureId)!.author_installation_id = author
+            entries.set('data.json', Buffer.from(JSON.stringify(data)))
+          })
+        )
+        const held = listExhibits(caseId).find(({ id }) => id === captureId)
+        expect(held?.authorInstallationId).toBe(author)
+        expect(await namedAuthors()).toEqual(['Not recorded (imported)'])
+      }
+    )
+
+    // The peer made the Capture in the source Case, and their chain in this one names it again.
+    it.each(['the Owner, on a member’s', 'a member, on the Owner’s'] as const)(
+      'names nobody once the imported archive of %s is shared with the peer, whose chain names it',
+      async (who) => {
+        replicas[who]()
+        await moved()
+        const share = (...member: [string, string, string, string, 'owner' | 'member']): void => {
+          appendManifestEntry(
+            caseDir(),
+            memberAdd(...member, LOCAL()) as Parameters<typeof appendManifestEntry>[1]
+          )
+        }
+        share(localId, getPublicKeyPem(), 'CO', 'Casey', 'owner')
+        share(PEER_ID, PEER_KEY.publicKey, 'RP', 'Robin', 'member')
+        const peer = new Chain(signWith(PEER_KEY))
+        captured(peer, PEER)
+        writeFileSync(join(caseDir(), memberChainPath(PEER_ID)), peer.jsonl)
+        const { verification } = readSharedCaseSnapshot(caseDir(), readManifestSnapshot(caseDir()))
+        expect(verification?.entries.get(PEER_ID)).toHaveLength(1)
+        expect(await namedAuthors()).toEqual(['Not recorded (imported)'])
+      }
+    )
+
+    it('names nobody where a member’s chain names a Capture they did not make', async () => {
+      ownerReplica(undefined, (peer) => captured(peer, PEER))
+      expect(await namedAuthors()).toEqual(['Not recorded (imported)'])
+    })
+
+    it('names nobody once the peer’s chain does not verify, or does not name the Capture', async () => {
+      madeByPeer('RP')
+      const { peer } = ownerReplica(undefined, (chain) => captured(chain, PEER))
+      const chainPath = join(caseDir(), memberChainPath(PEER_ID))
+      writeFileSync(chainPath, peer.jsonl.replace('example.com/page', 'example.org/page'))
+      expect(await namedAuthors()).toEqual(['Not recorded (imported)'])
+      writeFileSync(chainPath, `${peer.lines.slice(0, 1).join('\n')}\n`)
+      expect(await namedAuthors()).toEqual(['Not recorded (imported)'])
+    })
+  })
+
   it('exports a two-member Case that the package verifier passes, merge heads included', async () => {
     const { peer, peerDoc, ownDoc } = ownerReplica()
     const { dir, zip } = await exportPackage()
@@ -478,6 +673,33 @@ describe('Shared Case export, import and fork (#1511)', () => {
       'RP'
     ])
     expect(evidence.sharedCase.manifestSchemaVersion).toBe(4)
+  })
+
+  // #1172: VERIFY.md states the schema every enclosed chain needs, and a member
+  // on a newer build can write above every line of the Owner's chain.
+  it("states in VERIFY.md the schema a member chain needs above the Owner's", async () => {
+    const newer = MANIFEST_SCHEMA_VERSION + 1
+    ownerReplica(undefined, (peer) =>
+      peer.append({
+        type: 'exhibit-review',
+        caseId,
+        timestamp: TIME,
+        ...PEER,
+        schemaVersion: newer
+      })
+    )
+    const { zip } = await exportPackage()
+
+    const ownerVersions = zip
+      .get('manifest.jsonl')!
+      .toString('utf-8')
+      .trim()
+      .split('\n')
+      .map((line) => (JSON.parse(line) as { schemaVersion: number }).schemaVersion)
+    expect(Math.max(...ownerVersions)).toBeLessThan(newer)
+    expect(zip.get('VERIFY.md')!.toString('utf-8').replace(/\s+/g, ' ')).toContain(
+      `This package needs a verifier that reads manifest schema ${newer}.`
+    )
   })
 
   it('does not claim an excluded Exhibit a selection export leaves out is enclosed', async () => {
@@ -506,6 +728,34 @@ describe('Shared Case export, import and fork (#1511)', () => {
     expect(report).toContain("Each one in this export's selection is still enclosed")
     expect(certification).toContain(listed)
     expect(certification).not.toContain('Exclusions (enclosed, not omitted)')
+  })
+
+  // ADR-0059, rule 3: a selection names another member's Exhibit by the id its author's chain
+  // acquired it under, which only that chain confirms.
+  it("signs a selection of another member's Exhibit under the id its author's chain acquired", async () => {
+    const { peerDoc } = ownerReplica()
+    const { dir, zip } = await exportPackage(caseId, [peerDoc])
+
+    const exportEntry = JSON.parse(zip.get('export-entry.json')!.toString('utf-8'))
+    expect(exportEntry).toMatchObject({ scope: 'selection', captureIds: [peerDoc] })
+    expect(failures(dir)).toEqual([])
+  })
+
+  // The same in a fork: the import renamed the row, and only the lineage chain acquired the id the
+  // anchored id map renames to it.
+  it("signs a fork's selection of an earlier member's Exhibit under its lineage chain's id", async () => {
+    const { peerDoc } = ownerReplica()
+    const out = join(tempDir, 'fork.birdbrain')
+    await exportCaseArchive(caseId, out)
+    const { newCaseId } = await importCaseArchive(out)
+    const forked = listExhibits(newCaseId).find((e) => e.authorInstallationId === PEER_ID)!
+    expect(forked.id).not.toBe(peerDoc)
+
+    const { dir, zip } = await exportPackage(newCaseId, [forked.id])
+
+    const exportEntry = JSON.parse(zip.get('export-entry.json')!.toString('utf-8'))
+    expect(exportEntry).toMatchObject({ scope: 'selection', captureIds: [peerDoc] })
+    expect(failures(dir)).toEqual([])
   })
 
   it("verifies another member's Exhibit against the chain its author signed", async () => {
@@ -1320,16 +1570,24 @@ describe('Shared Case export, import and fork (#1511)', () => {
     })
 
     // The Owner's replica with a receipt stamp at index 4, issued by `issuer`
-    // over its merge (index 3), or over `over` when given.
+    // over its merge (index 3), or over `over` when given. `imprint` has the
+    // token attest that hash instead of the one the stamp names. `malformed`
+    // gives the stamp a tsaToken that is not a string.
     function receiptReplica(
       issuer: () => LocalTsa,
-      { over, tokenless = false }: { over?: string; tokenless?: boolean } = {}
+      {
+        over,
+        imprint,
+        tokenless = false,
+        malformed = false
+      }: { over?: string; imprint?: string; tokenless?: boolean; malformed?: boolean } = {}
     ) {
       let receiptToken: Buffer = Buffer.alloc(0)
       const replica = ownerReplica((owner) => {
         const hash = over ?? owner.hashes[owner.hashes.length - 1]
-        receiptToken = issuer().issueToken(hash)
-        owner.append(receiptStamp(hash, tokenless ? null : receiptToken, LOCAL()))
+        receiptToken = issuer().issueToken(imprint ?? hash)
+        const stamp = receiptStamp(hash, tokenless || malformed ? null : receiptToken, LOCAL())
+        owner.append(malformed ? { ...stamp, tsaToken: 7 } : stamp)
       })
       return { ...replica, receiptToken }
     }
@@ -1377,6 +1635,39 @@ describe('Shared Case export, import and fork (#1511)', () => {
           b.code.includes('receipt')
       )
 
+    // The receipt stamps (`subject` entry, with or without a token) a packaged chain holds.
+    const receiptsIn = (zip: Map<string, Buffer>, path: string) =>
+      zip
+        .get(path)!
+        .toString('utf-8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { type: string; subject?: string })
+        .filter((entry) => entry.type === 'timestamp' && entry.subject === 'entry')
+
+    // #2084: runs the receipt block under the harness, and under plain sh and
+    // bash, which have no errexit and no pipefail, so a failure must leave the
+    // block as its own status. Each run prints `lines`; only `passes` exits 0.
+    function expectReceiptBlock(
+      zip: Map<string, Buffer>,
+      dir: string,
+      { passes, lines }: { passes: boolean; lines: string[] }
+    ): void {
+      const blocks = receiptBlocks(zip)
+      expect(blocks).toHaveLength(1)
+      const [block] = blocks
+      const harness = runRunbookBlocks(blocks, { cwd: dir })
+      expect(harness.stdout.trim().split('\n')).toEqual(lines)
+      expect(harness.failedBlock).toBe(passes ? null : `block ${block.ordinal} (${block.section})`)
+      for (const shell of ['sh', 'bash']) {
+        const plain = spawnSync(shell, ['-c', block.code], { cwd: dir, encoding: 'utf-8' })
+        expect(plain.error).toBeUndefined()
+        expect(plain.stdout.trim().split('\n'), shell).toEqual(lines)
+        if (passes) expect(plain.status, `${shell}: ${plain.stderr}`).toBe(0)
+        else expect(plain.status, shell).toBeGreaterThan(0)
+      }
+    }
+
     it.skipIf(!RUNS)('verify.sh verifies the receipt token over the merge Entry Hash', async () => {
       const { owner } = receiptReplica(() => tsa!)
       const { dir, zip } = await exportPackage()
@@ -1396,11 +1687,11 @@ describe('Shared Case export, import and fork (#1511)', () => {
       expect(run.output).toContain("RFC 3161 token over any Exhibit's content")
       expect(run.output).toContain('1 of its 1 receipt token(s) over merge entries')
 
-      const blocks = receiptBlocks(zip)
-      expect(blocks).toHaveLength(1)
-      const runbook = runRunbookBlocks(blocks, { cwd: dir })
-      expect([runbook.failedBlock, runbook.stderr]).toEqual([null, ''])
-      expect(runbook.stdout.trim()).toBe('receipt OK: merge #3 of manifest.jsonl')
+      expect(runRunbookBlocks(receiptBlocks(zip), { cwd: dir }).stderr).toBe('')
+      expectReceiptBlock(zip, dir, {
+        passes: true,
+        lines: ['receipt OK: merge #3 of manifest.jsonl']
+      })
     })
 
     it.skipIf(!RUNS)("verifies a member chain's receipt over that chain's own merge", async () => {
@@ -1415,11 +1706,10 @@ describe('Shared Case export, import and fork (#1511)', () => {
           `the Entry Hash ${peer.hashes[1]}`
       )
       expect(run.output).toContain('2 of its 2 receipt token(s) over merge entries')
-      const runbook = runRunbookBlocks(receiptBlocks(zip), { cwd: dir })
-      expect(runbook.stdout.trim().split('\n')).toEqual([
-        'receipt OK: merge #3 of manifest.jsonl',
-        `receipt OK: merge #1 of ${peerChain}`
-      ])
+      expectReceiptBlock(zip, dir, {
+        passes: true,
+        lines: ['receipt OK: merge #3 of manifest.jsonl', `receipt OK: merge #1 of ${peerChain}`]
+      })
     })
 
     // The package's chains are read together for the content tokens, so a
@@ -1441,8 +1731,10 @@ describe('Shared Case export, import and fork (#1511)', () => {
           `${owner.hashes[3]}), so nothing states what it attests`
       )
       expect(run.output).not.toContain('merge entry 3')
-      const runbook = runRunbookBlocks(receiptBlocks(zip), { cwd: dir })
-      expect(runbook.stdout.trim()).toBe(`RECEIPT NAMES NO MERGE: entry 2 of ${peerChain}`)
+      expectReceiptBlock(zip, dir, {
+        passes: false,
+        lines: [`RECEIPT NAMES NO MERGE: entry 2 of ${peerChain}`]
+      })
     })
 
     it.skipIf(!RUNS)('notes a receipt stamp naming no merge entry of its chain', async () => {
@@ -1457,8 +1749,10 @@ describe('Shared Case export, import and fork (#1511)', () => {
           'nothing states what it attests'
       )
       expect(run.output).not.toContain('receipt token(s) over merge entries')
-      const runbook = runRunbookBlocks(receiptBlocks(zip), { cwd: dir })
-      expect(runbook.stdout.trim()).toBe('RECEIPT NAMES NO MERGE: entry 4 of manifest.jsonl')
+      expectReceiptBlock(zip, dir, {
+        passes: false,
+        lines: ['RECEIPT NAMES NO MERGE: entry 4 of manifest.jsonl']
+      })
     })
 
     it.skipIf(!RUNS)('fails a receipt stamp that names a merge and carries no token', async () => {
@@ -1477,6 +1771,45 @@ describe('Shared Case export, import and fork (#1511)', () => {
         'FAIL [step 6] merge entry 3: its receipt timestamp entry 4 carries no token'
       )
     })
+
+    // #1725: a receipt stamp whose tsaToken is not a string is malformed, so
+    // verify.sh fails it once as such, whether or not it names a merge.
+    const malformedReceipt =
+      'FAIL [step 6] timestamp entry 4: its tsaToken is present but is not a string, so the ' +
+      'entry is malformed'
+    const failLines = (output: string) =>
+      output
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith('FAIL ['))
+
+    it.skipIf(!RUNS)(
+      'fails a receipt stamp whose tsaToken is not a string and names no merge',
+      async () => {
+        receiptReplica(() => tsa!, { over: 'f'.repeat(64), malformed: true })
+        const { dir } = await exportPackage()
+
+        const conformance = checkConformance(dir)
+        expect(conformance).toMatchObject({ binary: 'fail', script: 'fail', scriptSteps: [6] })
+        expect(conformance.binaryFailures[0]).toEqual({
+          name: 'manifest chain',
+          reason: 'Invalid entry shape (at index 4)'
+        })
+        expect(failLines(conformance.scriptOutput)).toEqual([malformedReceipt])
+      }
+    )
+
+    it.skipIf(!RUNS)(
+      'fails a receipt stamp whose tsaToken is not a string and names its merge',
+      async () => {
+        receiptReplica(() => tsa!, { malformed: true })
+        const { dir } = await exportPackage()
+
+        const conformance = checkConformance(dir)
+        expect(conformance).toMatchObject({ binary: 'fail', script: 'fail', scriptSteps: [6] })
+        expect(failLines(conformance.scriptOutput)).toEqual([malformedReceipt])
+      }
+    )
 
     it.skipIf(!RUNS)(
       'counts the receipt among the tokens left unverified without an anchor',
@@ -1506,9 +1839,72 @@ describe('Shared Case export, import and fork (#1511)', () => {
       expect(run.output).toContain(
         'FAIL [step 6] merge entry 3: receipt timestamp entry 4 does not verify to tsa-root.pem'
       )
-      const runbook = runRunbookBlocks(receiptBlocks(zip), { cwd: dir })
-      expect(runbook.stdout.trim()).toBe('RECEIPT FAIL: merge #3 of manifest.jsonl')
+      // The member's chain, read after the Owner's, holds no receipt.
+      expect(zip.has(peerChain)).toBe(true)
+      expect(receiptsIn(zip, peerChain)).toEqual([])
+      expectReceiptBlock(zip, dir, {
+        passes: false,
+        lines: ['RECEIPT FAIL: merge #3 of manifest.jsonl']
+      })
     })
+
+    it.skipIf(!RUNS)('fails a receipt token from the anchor over another hash', async () => {
+      receiptReplica(() => tsa!, { imprint: 'c'.repeat(64) })
+      const { dir, zip } = await exportPackage()
+      expectReceiptBlock(zip, dir, {
+        passes: false,
+        lines: ['RECEIPT FAIL: merge #3 of manifest.jsonl']
+      })
+    })
+
+    // A block that kept only its last chain's result would pass the cases above, where
+    // the failing receipt is the last one read.
+    it.skipIf(!RUNS)(
+      "fails the Owner's receipt when a member chain read after it verifies",
+      async () => {
+        peerReceipt(receiptReplica(() => otherTsa!))
+        const { dir, zip } = await exportPackage()
+        expectReceiptBlock(zip, dir, {
+          passes: false,
+          lines: [
+            'RECEIPT FAIL: merge #3 of manifest.jsonl',
+            `receipt OK: merge #1 of ${peerChain}`
+          ]
+        })
+      }
+    )
+
+    // A chain holds one receipt per merge, so a block that kept only the last receipt's
+    // result in a chain would pass the cases above, where each chain holds one.
+    it.skipIf(!RUNS)(
+      "fails the Owner's first receipt when a second in the same chain verifies",
+      async () => {
+        ownerReplica((owner) => {
+          const { heads } = JSON.parse(owner.lines[3]) as { heads: unknown[] }
+          owner.append(
+            receiptStamp(owner.hashes[3], otherTsa!.issueToken(owner.hashes[3]), LOCAL())
+          )
+          owner.append({
+            type: 'merge',
+            caseId,
+            heads,
+            timestamp: TIME,
+            ...LOCAL(),
+            schemaVersion: 4
+          })
+          owner.append(receiptStamp(owner.hashes[5], tsa!.issueToken(owner.hashes[5]), LOCAL()))
+        })
+        const { dir, zip } = await exportPackage()
+        expect(receiptsIn(zip, 'manifest.jsonl')).toHaveLength(2)
+        expectReceiptBlock(zip, dir, {
+          passes: false,
+          lines: [
+            'RECEIPT FAIL: merge #3 of manifest.jsonl',
+            'receipt OK: merge #5 of manifest.jsonl'
+          ]
+        })
+      }
+    )
 
     it.skipIf(!RUNS)(
       'encloses the certificates the receipt token embeds in tsa-intermediates.pem',
@@ -1715,7 +2111,7 @@ describe('Shared Case export, import and fork (#1511)', () => {
         caseId,
         timestamp: TIME,
         ...PEER,
-        schemaVersion: 6
+        schemaVersion: MANIFEST_SCHEMA_VERSION + 1
       })
       writeFileSync(join(dir, peerChain), peer.jsonl)
       reindex(dir, peerChain)
@@ -1725,8 +2121,9 @@ describe('Shared Case export, import and fork (#1511)', () => {
       expect(findings(run.output, 'FAIL')).toEqual([])
       expect(findings(run.output, 'INCOMPLETE')).toEqual([
         `INCOMPLETE [step 4a] ${peerChain} (member RP): entry 1 is from a newer schema than ` +
-          'this script reads (type exhibit-review, schema version 6; it reads up to schema ' +
-          'version 5), so the chain was checked only up to that entry',
+          `this script reads (type exhibit-review, schema version ${MANIFEST_SCHEMA_VERSION + 1}; ` +
+          `it reads up to schema version ${MANIFEST_SCHEMA_VERSION}), so the chain was checked ` +
+          'only up to that entry',
         'INCOMPLETE [step 4a] merge heads, citations and exclusions were not checked: a member ' +
           'chain was not read to its end'
       ])
@@ -2137,6 +2534,85 @@ describe('Shared Case export, import and fork (#1511)', () => {
       ])
     })
 
+    // #1922: jq reads 01 as 1, NaN as null and {}{} as two values, and
+    // JSON.parse rejects all three. 01 reads as the index it replaces, so the
+    // entry's hash and signature still verify under jq's reading.
+    it('fails a member entry line that holds a value spelled outside JSON', async () => {
+      const { peer } = ownerReplica()
+      document(peer, PEER, { installationId: PEER_ID, memberCode: 'RP' }, 2)
+      writeFileSync(join(caseDir(), peerChain), peer.jsonl)
+      const { dir } = await exportPackage()
+      const exported = readFileSync(join(dir, peerChain), 'utf-8')
+      const merge =
+        `merge entry 3 of ${localId} names installation ${PEER_ID}, whose chain ` +
+        'is not present or did not verify'
+      const respellings = [
+        (line: string) => line.replace(/"index":1(?=[,}])/, '"index":01'),
+        (line: string) => line.replace(/"index":1(?=[,}])/, '"index":NaN'),
+        (line: string) => `${line}{"b":2}`
+      ]
+      for (const respell of respellings) {
+        const lines = exported.split('\n')
+        const respelled = respell(lines[1])
+        expect(respelled).not.toBe(lines[1])
+        lines[1] = respelled
+        writeFileSync(join(dir, peerChain), lines.join('\n'))
+        reindex(dir, peerChain)
+
+        const run = runVerifyScript(dir)
+        expect(run.status, run.output).toBe(1)
+        expect(findings(run.output, 'FAIL'), respelled).toEqual([
+          `FAIL [step 4a] ${peerChain} (member RP): entry 1: Invalid JSON`,
+          `FAIL [step 4a] ${merge}`
+        ])
+        expect(sharedCaseFailures(dir)).toEqual([
+          `chain-broken: chain of ${PEER_ID} (RP): Invalid JSON`,
+          `merge-head-mismatch: ${merge}`
+        ])
+      }
+    })
+
+    // #1725: a timestamp entry whose tsaToken is not a string breaks its member
+    // chain for the package verifier. verify.sh fails the entry in step 6 by
+    // index and chain, and VERIFY.md's by-hand command finds it in that file.
+    it("fails a member chain's timestamp entry whose tsaToken is not a string", async () => {
+      ownerReplica(undefined, (peer, doc) => {
+        const [row] = listExhibits(caseId).filter((e) => e.id === doc)
+        peer.append({
+          type: 'timestamp',
+          caseId,
+          captureContentHash: row.contentHash,
+          timestamp: TIME,
+          tsaToken: 7,
+          ...PEER,
+          schemaVersion: 3
+        })
+      })
+      const { dir } = await exportPackage()
+
+      const conformance = checkConformance(dir)
+      expect(conformance).toMatchObject({ binary: 'fail', script: 'fail', scriptSteps: [6] })
+      // The findings differ by design: verify.sh's step 4a checks each entry's index,
+      // hash link and signature but not its other fields, so it fails only the entry.
+      expect(findings(conformance.scriptOutput, 'FAIL')).toEqual([
+        `FAIL [step 6] timestamp entry 1 of ${PEER_ID}: its tsaToken is present but is not a ` +
+          'string, so the entry is malformed'
+      ])
+      const merge =
+        `merge entry 3 of ${localId} names installation ${PEER_ID}, whose chain ` +
+        'is not present or did not verify'
+      expect(sharedCaseFailures(dir)).toEqual([
+        `chain-broken: chain of ${PEER_ID} (RP): Invalid entry shape`,
+        `merge-head-mismatch: ${merge}`
+      ])
+      const byHand = execFileSync(
+        'jq',
+        ['-r', `${VERIFY_RECIPES.malformedTokenFilter} | .index`, peerChain],
+        { cwd: dir, encoding: 'utf-8' }
+      )
+      expect(byHand).toBe('1\n')
+    })
+
     it('fails a manifest entry line that begins with a byte-order mark', async () => {
       const { peer } = ownerReplica()
       const lateDoc = document(peer, PEER, { installationId: PEER_ID, memberCode: 'RP' }, 2)
@@ -2325,6 +2801,153 @@ describe('Shared Case export, import and fork (#1511)', () => {
         "roster-invalid: no merge in the local chain names the Owner's chain " +
           `(${PEER_ID}), so its key cannot be anchored`
       ])
+    })
+
+    // #2254: VERIFY.md's receipt block requires the member chains verify.sh and the package
+    // verifier require, in this Case and in each Case a fork continues.
+    describe("VERIFY.md's receipt block over the roster (#2254)", () => {
+      // Runs the package's own receipt block under sh and bash, which agree, and returns
+      // what sh printed and its status.
+      function receiptBlock(dir: string, zip: Map<string, Buffer>) {
+        const blocks = extractRunbookBlocks(zip.get('VERIFY.md')!.toString('utf-8')).filter(
+          (b) => b.section.startsWith('Step 6') && b.code.includes('receipt=$(mktemp)')
+        )
+        expect(blocks).toHaveLength(1)
+        const [sh, bash] = ['sh', 'bash'].map((shell) =>
+          spawnSync(shell, ['-c', blocks[0].code], { cwd: dir, encoding: 'utf-8' })
+        )
+        expect([bash.stdout, bash.status]).toEqual([sh.stdout, sh.status])
+        return { stdout: sh.stdout.trim(), status: sh.status }
+      }
+
+      const missing = (id: string, code: string, prefix = '') =>
+        `FAIL [step 4a] ${prefix}no chain supplied for member ${id} (${code})`
+
+      it("fails a package missing a member's chain, as verify.sh does", async () => {
+        ownerReplica()
+        const { dir, zip } = await exportPackage()
+        expect(receiptBlock(dir, zip)).toEqual({ stdout: '', status: 0 })
+        rmSync(join(dir, peerChain))
+
+        expect(receiptBlock(dir, zip)).toEqual({
+          stdout: `MEMBER CHAIN MISSING: ${peerChain} (member RP)`,
+          status: 1
+        })
+        const run = runVerifyScript(dir)
+        expect(run.status).toBe(1)
+        expect(findings(run.output, 'FAIL')).toContain(missing(PEER_ID, 'RP'))
+        expect(sharedCaseFailures(dir)).toContain(
+          `member-chain-missing: no chain supplied for member ${PEER_ID} (RP)`
+        )
+      })
+
+      it('passes a package that holds no chain of a member revoked before any merge', async () => {
+        const unmerged = keyPair()
+        ownerReplica((owner) => {
+          owner.append(
+            memberAdd(
+              'installation-unmerged-0001',
+              unmerged.publicKey,
+              'UM',
+              'Uma',
+              'member',
+              LOCAL()
+            )
+          )
+          owner.append({
+            type: 'member-revoke',
+            caseId,
+            memberInstallationId: 'installation-unmerged-0001',
+            timestamp: TIME,
+            ...LOCAL(),
+            schemaVersion: 4
+          })
+        })
+        const { dir, zip } = await exportPackage()
+
+        expect(receiptBlock(dir, zip)).toEqual({ stdout: '', status: 0 })
+        const run = runVerifyScript(dir)
+        expect(run.status, run.output).toBe(0)
+        expect(sharedCaseFailures(dir)).toEqual([])
+      })
+
+      it('passes a package a member exported, whose own chain is manifest.jsonl', async () => {
+        memberReplica()
+        const { dir, zip } = await exportPackage()
+
+        expect(receiptBlock(dir, zip)).toEqual({ stdout: '', status: 0 })
+        expect(runVerifyScript(dir).status).toBe(0)
+      })
+
+      it("fails a fork missing its source Case's member chain, as verify.sh does", async () => {
+        memberReplica()
+        const out = join(tempDir, 'fork.birdbrain')
+        await exportCaseArchive(caseId, out)
+        deleteCase(caseId)
+        const { newCaseId } = await importCaseArchive(out)
+        const { dir, zip } = await exportPackage(newCaseId)
+        const lineage = lineageChainPath(caseId, localId)
+        expect(receiptBlock(dir, zip)).toEqual({ stdout: '', status: 0 })
+        rmSync(join(dir, lineage))
+
+        expect(receiptBlock(dir, zip)).toEqual({
+          stdout: `MEMBER CHAIN MISSING: ${lineage} (member RP)`,
+          status: 1
+        })
+        const run = runVerifyScript(dir)
+        expect(run.status).toBe(1)
+        expect(findings(run.output, 'FAIL')).toContain(
+          missing(localId, 'RP', `lineage Case ${caseId}: `)
+        )
+      })
+
+      it('fails a fork beside an unsigned chain claiming the Owner, as verify.sh does', async () => {
+        memberReplica()
+        const out = join(tempDir, 'fork.birdbrain')
+        await exportCaseArchive(caseId, out)
+        deleteCase(caseId)
+        const { newCaseId } = await importCaseArchive(out)
+        const { dir, zip } = await exportPackage(newCaseId)
+        const lineage = lineageChainPath(caseId, localId)
+        const forged = 'installation-forged-2254'
+        rmSync(join(dir, lineage))
+        writeFileSync(
+          join(dir, memberChainPath(forged)),
+          `${JSON.stringify({
+            type: 'member-add',
+            role: 'owner',
+            memberInstallationId: forged,
+            memberPublicKeyPem: 'k',
+            index: 0
+          })}\n`
+        )
+
+        expect(receiptBlock(dir, zip)).toEqual({
+          stdout: [
+            `OWNER CHAIN NOT ANCHORED: ${memberChainPath(forged)}`,
+            `MEMBER CHAIN MISSING: ${lineage} (member RP)`
+          ].join('\n'),
+          status: 1
+        })
+        const run = runVerifyScript(dir)
+        expect(run.status).toBe(1)
+        expect(findings(run.output, 'FAIL')).toContain(
+          `FAIL [step 4a] no merge in manifest.jsonl names the Owner's chain (${forged}), ` +
+            'so its key cannot be anchored'
+        )
+      })
+
+      it("fails a member's package missing the Owner's chain, as verify.sh does", async () => {
+        memberReplica()
+        const { dir, zip } = await exportPackage()
+        rmSync(join(dir, memberChainPath(PEER_ID)))
+
+        expect(receiptBlock(dir, zip)).toEqual({
+          stdout: "OWNER CHAIN MISSING: manifest.jsonl is a member's chain",
+          status: 1
+        })
+        expect(runVerifyScript(dir).status).toBe(1)
+      })
     })
   })
 })

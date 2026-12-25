@@ -12,7 +12,9 @@ import {
   routeOfPath,
   screenCountLabel,
   screenSteps,
+  SHARE_MARK_KEY,
   shouldAutoFire,
+  shouldShowShareMark,
   tourSteps,
   type TourChapter
 } from '@renderer/components/onboarding/tourSteps'
@@ -21,7 +23,6 @@ import {
 const EMITTED_ANCHORS = new Set([
   'browser',
   'caseswitcher',
-  'export',
   'linkmap',
   'newcase',
   'noteeditor',
@@ -54,6 +55,20 @@ describe('tourSteps', () => {
     expect(kase[kase.length - 1].final).toBe(true)
   })
 
+  // The Case name opens a menu now, and Export is an item of it, so two steps say so.
+  it('says the Case name opens a menu, and that Export is in it', () => {
+    const onName = (demo: boolean) =>
+      tourSteps('case', { demoCase: demo }).filter((step) => step.target === 'caseswitcher')
+    for (const demo of [false, true]) {
+      const [inside, exportStep] = onName(demo)
+      expect(inside.body).toContain(
+        'Click the name for its menu, where Switch Case… changes cases.'
+      )
+      expect(exportStep.final).toBe(true)
+      expect(exportStep.body).toMatch(/Export is in the menu on the Case name\.$/)
+    }
+  })
+
   it('targets only anchors the app actually emits', () => {
     for (const chapter of ALL_CHAPTERS) {
       for (const step of tourSteps(chapter)) {
@@ -67,6 +82,16 @@ describe('tourSteps', () => {
     const targets = ALL_CHAPTERS.flatMap((c) => tourSteps(c).map((s) => s.target))
     expect(targets).not.toContain('nav-selectors')
     expect(targets).not.toContain('nav-tags')
+  })
+
+  // Passive capture is off in this build, so the step may not say a match logs a page.
+  it('describes Selectors without a claim about auto-capture', () => {
+    for (const demoCase of [false, true]) {
+      const step = tourSteps('case', { demoCase }).find((s) => s.target === 'selectors')
+      expect(step?.body).toBe(
+        'Emails, wallets, panel IPs — matches are highlighted across every capture.'
+      )
+    }
   })
 
   it('walks the case chapter through the four screens in order', () => {
@@ -210,6 +235,48 @@ describe('shouldAutoFire', () => {
     const settings = { isFreshInstall: true, onboardingChapters: { intro: true } }
     expect(shouldAutoFire(settings, 'intro')).toBe(false)
     expect(shouldAutoFire(settings, 'case')).toBe(true)
+  })
+})
+
+// The one exception to the upgrade rule (2026-10-28 handoff, frame A).
+describe('shouldShowShareMark', () => {
+  it('shows once to an existing install, and not again after a dismissal', () => {
+    expect(shouldShowShareMark({ isFreshInstall: false, onboardingChapters: {} })).toBe(true)
+    expect(
+      shouldShowShareMark({ isFreshInstall: false, onboardingChapters: { share: true } })
+    ).toBe(false)
+    expect(shouldShowShareMark(undefined)).toBe(false)
+  })
+
+  it('waits while a fresh install still has an auto-fired chapter due', () => {
+    expect(shouldShowShareMark({ isFreshInstall: true, onboardingChapters: {} })).toBe(false)
+    expect(shouldShowShareMark({ isFreshInstall: true, onboardingChapters: { intro: true } })).toBe(
+      false
+    )
+  })
+
+  // The extension chapter never starts on its own, so finishing the two that do
+  // leaves its key unset for good. The mark must still show.
+  it('shows once a fresh install finishes the intro and case chapters', () => {
+    const afterIntro = completionAfter({}, 'intro', 'finished', true)
+    const afterCase = completionAfter(afterIntro ?? {}, 'case', 'finished', true)
+    expect(afterCase).toEqual({ intro: true, case: true })
+    expect(shouldShowShareMark({ isFreshInstall: true, onboardingChapters: afterCase ?? {} })).toBe(
+      true
+    )
+  })
+
+  it('shows once a fresh install skips the tour', () => {
+    const afterSkip = completionAfter({}, 'intro', 'skipped', true)
+    expect(shouldShowShareMark({ isFreshInstall: true, onboardingChapters: afterSkip ?? {} })).toBe(
+      true
+    )
+  })
+
+  it('records its dismissal under its own key, which completes no chapter', () => {
+    expect(SHARE_MARK_KEY).toBe('share')
+    const settings = { isFreshInstall: true, onboardingChapters: { [SHARE_MARK_KEY]: true } }
+    for (const chapter of ALL_CHAPTERS) expect(shouldAutoFire(settings, chapter)).toBe(true)
   })
 })
 

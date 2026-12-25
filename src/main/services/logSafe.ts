@@ -1,4 +1,5 @@
 import { homedir } from 'node:os'
+import { LEGACY_HTML_PARTITION, MHTML_PARTITION, WAYBACK_PARTITION } from '@shared/constants'
 import {
   ERROR_NAMES,
   LOG_CODES,
@@ -90,6 +91,10 @@ export function code(value: string): LogSafe {
   return CODE.test(value) ? brand(value) : reject('code')
 }
 
+export function channel(value: string): LogSafe {
+  return IPC_CHANNEL_NAMES.test(value) ? brand(value) : reject('channel')
+}
+
 // Electron API vocabularies (values confirmed against the electron/electron
 // docs, not guessed) for the crash-handler call sites this module exists to
 // serve. Both '-gone' events share the same reason set today, per Electron's
@@ -129,6 +134,47 @@ const INSTALL_FORMATS = ['dev', 'nsis', 'mac', 'appimage', 'deb', 'archive', 'un
 // formatted sentence (which carries the measured/max sizes and can never be a
 // vocabulary member — see captureServer.ts's screenshot-too-large call site).
 const SCREENSHOT_DROP_REASONS = ['too_large'] as const
+// The steps of a Background Job in the order they run: the background render's,
+// then the ingest (#2127).
+export const BACKGROUND_JOB_STEPS = [
+  'setup',
+  'load',
+  'network-idle',
+  'scroll',
+  'post-scroll-idle',
+  'settle',
+  'images',
+  'artifacts',
+  'transaction-record',
+  'pdf',
+  'ingest'
+] as const
+export type BackgroundJobStep = (typeof BACKGROUND_JOB_STEPS)[number]
+// Why a Background Job ended `failed` or `skipped`, standing in for the skip
+// reason or the error message, which can name an address or an exclusion
+// pattern. The first five end a job `failed`, the last six `skipped`;
+// `background_jobs` stores the same value in `failure_kind`. `ingest` covers
+// everything after the render, so the Capture may exist. `interrupted` is a
+// job whose run was cut off with no Capture: the app closed during it, the
+// queue stopped under it, or a restore removed the Capture it had stored.
+export const BACKGROUND_JOB_FAILURE_KINDS = [
+  'timeout',
+  'render',
+  'ingest',
+  'link-source-error',
+  'interrupted',
+  'link-source',
+  'excluded',
+  'refused-address',
+  'case',
+  'persona-gone',
+  'persona-session'
+] as const
+export type BackgroundJobFailureKind = (typeof BACKGROUND_JOB_FAILURE_KINDS)[number]
+// The partitions a <webview> may run on, `WEBVIEW_PARTITIONS` in webviewPolicy.ts, for the
+// aggregate line of the requests each one's allow-list refused (#898). Never a refused host:
+// that is attacker-chosen text, and no closed set holds it.
+const WEBVIEW_PARTITION_NAMES = [MHTML_PARTITION, LEGACY_HTML_PARTITION, WAYBACK_PARTITION] as const
 
 // Fixed vocabularies `tag()` may select from. `allowed` as a caller-supplied
 // parameter would let a call site mint its own allowlist —
@@ -143,7 +189,10 @@ const TAG_VOCABULARIES = {
   captureFormat: CAPTURE_FORMATS,
   platform: PLATFORMS,
   installFormat: INSTALL_FORMATS,
-  screenshotDropReason: SCREENSHOT_DROP_REASONS
+  screenshotDropReason: SCREENSHOT_DROP_REASONS,
+  backgroundJobStep: BACKGROUND_JOB_STEPS,
+  backgroundJobFailureKind: BACKGROUND_JOB_FAILURE_KINDS,
+  webviewPartition: WEBVIEW_PARTITION_NAMES
 } as const
 
 export function tag(value: string, vocabulary: keyof typeof TAG_VOCABULARIES): LogSafe {
@@ -214,11 +263,13 @@ export const QUERY_DOMAINS = [
   'cases',
   'db',
   'diagnostics',
+  'egress',
   'exhibits',
   'export',
   'extractedData',
   'identity',
   'investigation',
+  'launchedBrowser',
   'manifest',
   'notes',
   'persona',
@@ -228,6 +279,7 @@ export const QUERY_DOMAINS = [
   'session',
   'settings',
   'sharing',
+  'staging',
   'tags',
   'wayback',
   // queryClient's fallback when a key is empty.
@@ -275,7 +327,22 @@ const CONTEXT_FORMATS: Record<LogContextKey, ContextFormat> = {
   // trusted. An unlisted value records as [invalid] and the entry survives.
   domain: QUERY_DOMAINS,
   boundary: ERROR_BOUNDARIES,
-  channel: IPC_CHANNEL_NAMES
+  channel: IPC_CHANNEL_NAMES,
+  step: BACKGROUND_JOB_STEPS,
+  failureKind: BACKGROUND_JOB_FAILURE_KINDS,
+  timeLeftMs: 'number',
+  setupMs: 'number',
+  loadMs: 'number',
+  networkIdleMs: 'number',
+  scrollMs: 'number',
+  postScrollIdleMs: 'number',
+  settleMs: 'number',
+  imagesMs: 'number',
+  artifactsMs: 'number',
+  transactionRecordMs: 'number',
+  pdfMs: 'number',
+  ingestMs: 'number',
+  partition: WEBVIEW_PARTITION_NAMES
 }
 
 function matchesFormat(value: unknown, format: ContextFormat): boolean {
@@ -443,8 +510,17 @@ const FRAME_FN = String.raw`(?:new\s|async\s)?[\w$.<>[\]]+`
 const FRAME_LOC = String.raw`(?:[/\\][^\s()]*:\d+:\d+|[A-Za-z]:[\\/][^\s()]*:\d+:\d+|[a-z][a-z0-9+.-]*:[^\s()]*:\d+:\d+|<anonymous>|native)`
 const FRAME = new RegExp(String.raw`^\s*at\s(?:${FRAME_FN}\s\(${FRAME_LOC}\)|${FRAME_LOC})\s*$`)
 
-function stackFrames(stack: string): string[] {
-  return stack.split('\n').filter((line) => FRAME.test(line))
+// The location test refuses whitespace, so a frame under an install root or
+// home directory with a space in it ('C:\Users\Jane Doe') would be dropped
+// whole. Both prefixes come from the process, not from an error message, so
+// the test reads each as one spaceless segment; the function name still has
+// to pass on its own, and the next steps strip both prefixes from what is kept.
+function stackFrames(stack: string, knownRoots: string[]): string[] {
+  const roots = knownRoots.filter((root) => /\s/.test(root))
+  return stack.split('\n').filter((line) => {
+    const tested = roots.reduce((text, root) => text.split(root).join('/root'), line)
+    return FRAME.test(tested)
+  })
 }
 
 // Strips the app's own install/checkout root from each frame so what remains
@@ -513,7 +589,7 @@ export function sanitizeError(
   // subclass or library error can assign anything to it, and a non-string
   // truthy value would throw on .split inside stackFrames.
   if (typeof rawStack === 'string' && rawStack.length > 0) {
-    const frames = stackFrames(rawStack)
+    const frames = stackFrames(rawStack, [appRoot, homeDir])
     if (frames.length > 0) {
       const relativized = relativizeStack(frames.join('\n'), appRoot)
       stack = sanitizeText(relativized, homeDir).split('\n').slice(0, MAX_STACK_FRAMES).join('\n')

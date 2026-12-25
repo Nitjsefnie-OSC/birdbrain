@@ -60,10 +60,46 @@ export function normalizeSelection(raw: string): string {
   return (raw || '').replace(/\s+/g, ' ').trim()
 }
 
+/**
+ * Cap on a Quote's body (#1003). `SELECTION_MAX_LENGTH` measures the collapsed
+ * passage, so the raw one it came from is otherwise unbounded: every run of
+ * whitespace counts once there and in full here.
+ */
+export const SELECTION_QUOTE_MAX_LENGTH = 1000
+
+/**
+ * A Quote's body: the selection trimmed and otherwise as the page laid it out,
+ * so an address or code block keeps its lines (#1003). Over the cap it falls
+ * back to the collapsed passage, never a truncated one.
+ */
+export function selectionQuoteText(raw: string): string {
+  const trimmed = (raw || '').trim()
+  return trimmed.length <= SELECTION_QUOTE_MAX_LENGTH ? trimmed : normalizeSelection(trimmed)
+}
+
+/**
+ * Whether `quoteText` is a well-formed Quote body for the passage `text`: what
+ * `selectionQuoteText` returns for it, so trimmed, within the cap, and the same
+ * passage once whitespace is collapsed. An empty pair is not a match.
+ */
+export function isQuoteTextOf(quoteText: string, text: string): boolean {
+  const passage = normalizeSelection(text)
+  return (
+    passage !== '' &&
+    quoteText === quoteText.trim() &&
+    quoteText.length <= SELECTION_QUOTE_MAX_LENGTH &&
+    normalizeSelection(quoteText) === passage
+  )
+}
+
 /** Whether a passage is worth offering an action bar for at all. */
 export function isActionableSelection(raw: string): boolean {
   const text = normalizeSelection(raw)
-  return text.length >= SELECTION_MIN_LENGTH && text.length <= SELECTION_MAX_LENGTH
+  if (text.length < SELECTION_MIN_LENGTH || text.length > SELECTION_MAX_LENGTH) return false
+  // Checked on the derived value rather than per input shape: an empty
+  // pattern is a substring of every capture's text, so a Selector made from
+  // it would match the whole case (#877).
+  return classifySelection(text).value.trim() !== ''
 }
 
 export function classifySelection(raw: string): ClassifiedSelection {
@@ -77,13 +113,16 @@ export function classifySelection(raw: string): ClassifiedSelection {
     // query and no path carries the query into the value otherwise, and a
     // tracking parameter is the one URL rather than the host. Userinfo is a
     // credential, so it goes too. The port stays — `host:8443` is a
-    // different service, not the same host.
+    // different service, not the same host. A fully qualified name's trailing
+    // dot goes, because page text names the host without it. A port with no
+    // host before it derives nothing: `:` alone is in nearly every capture.
     const authority = text.replace(/^https?:\/\//i, '').split(/[/?#]/)[0]
+    const host = authority.slice(authority.lastIndexOf('@') + 1).replace(/\.+(:\d*)?$/, '$1')
     return {
-      value: authority.slice(authority.lastIndexOf('@') + 1),
+      value: /^:\d*$/.test(host) ? '' : host,
       kind: 'domain',
       // A Selector is a case-insensitive substring test over a capture's
-      // extracted text (selectorRepo.selectorMatchesText), never over its URL,
+      // extracted text (selectorMatch.selectorMatchOutcome), never over its URL,
       // so this cannot promise to match every URL on the host.
       note: 'Path stripped — watches for this host anywhere in a page.'
     }

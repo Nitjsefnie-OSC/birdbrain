@@ -15,6 +15,9 @@ export const queryKeys = {
   captureMhtmlUrl: (captureId: string) => ['captures', 'mhtmlUrl', captureId] as const,
   captureHtmlUrl: (captureId: string) => ['captures', 'htmlUrl', captureId] as const,
   captureLinks: (captureId: string) => ['captures', 'links', captureId] as const,
+  captureMhtmlParts: (captureId: string) => ['captures', 'mhtmlParts', captureId] as const,
+  captureMethodFactsAll: ['captures', 'methodFacts'] as const,
+  captureMethodFacts: (captureId: string) => ['captures', 'methodFacts', captureId] as const,
   captureHeld: (captureId: string) => ['captures', 'held', captureId] as const,
   captureMatchingSelectors: (captureId: string) =>
     ['captures', 'matchingSelectors', captureId] as const,
@@ -41,6 +44,12 @@ export const queryKeys = {
   tagsForNote: (noteId: string) => ['tags', 'note', noteId] as const,
   personas: ['persona'] as const,
   personaStorageState: ['persona', 'storageState'] as const,
+  // The launched browser (#1831).
+  launchedBrowserStatus: ['launchedBrowser', 'status'] as const,
+  launchedBrowsers: ['launchedBrowser', 'list'] as const,
+  chosenBrowserRefusal: ['launchedBrowser', 'chosenRefusal'] as const,
+  leftoverBrowsers: ['launchedBrowser', 'leftovers'] as const,
+  launchedBrowserPopOut: ['launchedBrowser', 'popOut'] as const,
   selectors: (caseId: string) => ['selectors', caseId] as const,
   selectorMatchCounts: (caseId: string) => ['selectors', 'matchCounts', caseId] as const,
   selectorCoverage: (caseId: string) => ['selectors', 'coverage', caseId] as const,
@@ -52,7 +61,11 @@ export const queryKeys = {
   notes: (caseId: string) => ['notes', caseId] as const,
   noteCount: (caseId: string) => ['notes', 'count', caseId] as const,
   notesSearch: (caseId: string, query: string) => ['notes', 'search', caseId, query] as const,
+  // Under the note search's prefix, so whatever makes one stale makes the other stale too.
+  pinNoteSearch: (caseId: string, query: string) =>
+    ['notes', 'search', caseId, 'pins', query] as const,
   noteReferenceEdges: (caseId: string) => ['notes', 'referenceEdges', caseId] as const,
+  captureDeletions: (caseId: string) => ['notes', 'captureDeletions', caseId] as const,
   extractedDataCategories: (caseId: string) => ['extractedData', 'categories', caseId] as const,
   extractedDataSubcategories: (caseId: string, category: string) =>
     ['extractedData', 'subcategories', caseId, category] as const,
@@ -61,6 +74,7 @@ export const queryKeys = {
   extractedDataCount: (caseId: string) => ['extractedData', 'count', caseId] as const,
   extractedDataSearch: (caseId: string, query: string) =>
     ['extractedData', 'search', caseId, query] as const,
+  annotationsAll: ['annotations'] as const,
   annotations: (captureId: string) => ['annotations', captureId] as const,
   // The Exhibit model's read paths (ADR-0023). One inventory per case, one
   // manifest snapshot per case; a verify result is keyed per Exhibit so the
@@ -68,7 +82,11 @@ export const queryKeys = {
   exhibitInventory: (caseId: string) => ['exhibits', 'inventory', caseId] as const,
   exhibitVerification: (caseId: string, exhibitId: string) =>
     ['exhibits', 'verification', caseId, exhibitId] as const,
+  storedImage: (caseId: string, id: string) => ['exhibits', 'image', caseId, id] as const,
   manifestSnapshot: (caseId: string) => ['manifest', 'snapshot', caseId] as const,
+  // A pooled file read as a tool report (#2443): one reading per pooled row.
+  stagingToolReport: (caseId: string, stagingId: string) =>
+    ['staging', 'toolReport', caseId, stagingId] as const,
   // Shared Case reads (#1514). The roster and the sync state are keyed per
   // Case so a sharing event can refetch one Case's screens; the invite
   // preview is keyed by the pasted string, which never leaves this process.
@@ -90,6 +108,8 @@ export const queryKeys = {
     ['investigation', 'changes', caseId, runId] as const,
   ownIdentifiers: (caseId: string) => ['investigation', 'ownIdentifiers', caseId] as const,
   waybackLookup: (captureId: string) => ['wayback', 'lookup', captureId] as const,
+  waybackLinkLookup: (captureId: string, url: string) =>
+    ['wayback', 'linkLookup', captureId, url] as const,
   waybackPins: (captureId: string) => ['wayback', 'pins', captureId] as const,
   waybackCasePins: (caseId: string) => ['wayback', 'casePins', caseId] as const,
   settings: ['settings'] as const,
@@ -98,6 +118,7 @@ export const queryKeys = {
   exportPreflight: (caseId: string, captureIds?: string[]) =>
     ['export', 'preflight', caseId, captureIds ?? null] as const,
   recaptureQueue: ['recaptureQueue'] as const,
+  vpnStatus: ['egress', 'vpnStatus'] as const,
   diagnostics: ['diagnostics'] as const,
   unreconciledDeletions: ['diagnostics', 'unreconciledDeletions'] as const,
   dbStats: ['db', 'stats'] as const,

@@ -1877,4 +1877,203 @@ export function runMigrations(db: Database.Database): void {
       db.pragma('user_version = 42')
     })()
   }
+
+  if (version < 43) {
+    db.transaction(() => {
+      // The capture engine's schema-6 fields on a capture entry (docs/plans/2026-10-10-capture-
+      // engine-first-slice.md, D1 and D9), mirrored for queries and in-app display. Checks read
+      // the signed entry, never this row, which Settings → Database can hand-edit. Two hashes,
+      // then JSON or the enum value, as tls_cert_chain holds JSON. No path columns: the
+      // Capture Store derives each path from the Capture id and the type.
+      //
+      // A restored copy marked one version back runs this block again, and SQLite has no
+      // ADD COLUMN IF NOT EXISTS, so a column already present is skipped.
+      const present = new Set(
+        (db.pragma('table_info(captures)') as Array<{ name: string }>).map(({ name }) => name)
+      )
+      for (const column of [
+        'transaction_record_hash',
+        'pdf_hash',
+        'inventory',
+        'scroll_to_load',
+        'bound_tls',
+        'bound_tls_absent'
+      ]) {
+        if (!present.has(column)) db.exec(`ALTER TABLE captures ADD COLUMN ${column} TEXT`)
+      }
+      db.pragma('user_version = 43')
+    })()
+  }
+
+  if (version < 44) {
+    db.transaction(() => {
+      // A link Capture's source (ADR-0040): the Capture whose stored page held the link, that
+      // Capture's Content Hash and the link's address, mirrored from the signed capture entry
+      // so the viewer and the report can show the relationship. The recapture queue reads the
+      // source's hash from its signed entry, never from this row.
+      //
+      // Skips a column already present, as v43 does, because a restored copy marked one
+      // version back runs this block again.
+      const present = new Set(
+        (db.pragma('table_info(captures)') as Array<{ name: string }>).map(({ name }) => name)
+      )
+      for (const column of ['linked_from_capture_id', 'linked_from_content_hash', 'link_href']) {
+        if (!present.has(column)) db.exec(`ALTER TABLE captures ADD COLUMN ${column} TEXT`)
+      }
+      db.pragma('user_version = 44')
+    })()
+  }
+
+  if (version < 45) {
+    db.transaction(() => {
+      // The Persona an ingest signed (ADR-0030), with the label as passed at acquisition. A
+      // Capture received into a Shared Case takes both from its author's signed entry
+      // (receivedEvidence.ts). Checks read the signed entry, never this row. No foreign key to
+      // personas: an imported Capture can name a Persona registered on another installation.
+      //
+      // Skips a column already present, as v43 does, because a restored copy marked one
+      // version back runs this block again.
+      const present = new Set(
+        (db.pragma('table_info(captures)') as Array<{ name: string }>).map(({ name }) => name)
+      )
+      for (const column of ['persona_id', 'persona_label']) {
+        if (!present.has(column)) db.exec(`ALTER TABLE captures ADD COLUMN ${column} TEXT`)
+      }
+      db.pragma('user_version = 45')
+    })()
+  }
+
+  if (version < 46) {
+    db.transaction(() => {
+      // When a Persisted Match was found and what found it (#1069): an ISO 8601 time and one
+      // of MATCH_ORIGINS. Existing rows stay NULL in both, with no default: no value is known
+      // for them, and a guessed one would be a false provenance claim.
+      //
+      // Skips a column already present, as v43 does, because a restored copy marked one
+      // version back runs this block again.
+      const present = new Set(
+        (db.pragma('table_info(selector_matches)') as Array<{ name: string }>).map(
+          ({ name }) => name
+        )
+      )
+      for (const column of ['matched_at', 'match_origin']) {
+        if (!present.has(column)) db.exec(`ALTER TABLE selector_matches ADD COLUMN ${column} TEXT`)
+      }
+      db.pragma('user_version = 46')
+    })()
+  }
+
+  if (version < 47) {
+    db.transaction(() => {
+      // The background job queue's state, one row per accepted URL (docs/specs/2026-11-09-batch-
+      // capture-throughput-design.md, "Stored job table"). A row is not evidence: no Manifest,
+      // Case Archive, export or verifier reads it. No foreign key on capture_id or
+      // linked_from_capture_id, so deleting a Capture keeps the job's history. `resumed_at` puts a
+      // resumed Batch behind the jobs already queued; `queued_at` keeps when it was accepted.
+      //
+      // IF NOT EXISTS, because a restored copy marked one version back runs this block again.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS background_jobs (
+          id TEXT PRIMARY KEY,
+          batch_id TEXT NOT NULL,
+          case_id TEXT NOT NULL,
+          url TEXT NOT NULL,
+          supersedes_capture_id TEXT,
+          linked_from_capture_id TEXT,
+          link_href TEXT,
+          state TEXT NOT NULL CHECK (state IN (
+            'queued', 'held', 'running', 'stored', 'skipped', 'failed', 'cancelled'
+          )),
+          phase TEXT,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          queued_at TEXT NOT NULL,
+          resumed_at TEXT,
+          started_at TEXT,
+          finished_at TEXT,
+          capture_id TEXT,
+          failure_kind TEXT,
+          error TEXT,
+          warning TEXT,
+          FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_background_jobs_state ON background_jobs(state, queued_at);
+        CREATE INDEX IF NOT EXISTS idx_background_jobs_batch ON background_jobs(batch_id);
+      `)
+      db.pragma('user_version = 47')
+    })()
+  }
+
+  if (version < 48) {
+    db.transaction(() => {
+      // The Persona a background job was queued with (#1499): the queue renders the job on that
+      // Persona's session and stamps its Capture with the Persona it reads when the job starts.
+      // The id only, never the label. Null is a job with no Persona, which every existing row
+      // is. No foreign key to personas: a restored copy can hold a job whose Persona it lacks,
+      // and the queue ends that job without rendering it.
+      //
+      // Skips a column already present, as v45 does, because a restored copy marked one
+      // version back runs this block again.
+      const present = new Set(
+        (db.pragma('table_info(background_jobs)') as Array<{ name: string }>).map(
+          ({ name }) => name
+        )
+      )
+      if (!present.has('persona_id'))
+        db.exec('ALTER TABLE background_jobs ADD COLUMN persona_id TEXT')
+      db.pragma('user_version = 48')
+    })()
+  }
+
+  if (version < 49) {
+    db.transaction(() => {
+      // Annotations on an image Exhibit (#2552, docs/specs/2026-12-17-annotation-storage-
+      // design.md): an annotation layer per Exhibit per author and its pins, with the columns of
+      // `annotations` and `annotation_pins` keyed by the Exhibit, and the four sync columns.
+      // No key names `exhibits`, as none has named it since v41 (#1877): the writers check it.
+      // `table_row_cursors` is each member's sync cursor for one such table in one Case. It is
+      // local, never synced, and moves past a row only when a rule of this release refuses it.
+      // No existing table changes.
+      //
+      // IF NOT EXISTS, because a restored copy marked one version back runs this block again.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS exhibit_annotations (
+          exhibit_id TEXT NOT NULL,
+          schema_version INTEGER NOT NULL,
+          shapes_json TEXT NOT NULL,
+          image_width INTEGER NOT NULL,
+          image_height INTEGER NOT NULL,
+          updated_at TEXT NOT NULL,
+          updated_by TEXT,
+          author_installation_id TEXT,
+          version INTEGER NOT NULL DEFAULT 0,
+          deleted_at TEXT,
+          row_signature TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_exhibit_annotations_exhibit_author
+          ON exhibit_annotations(exhibit_id, COALESCE(author_installation_id, ''));
+        CREATE TABLE IF NOT EXISTS exhibit_annotation_pins (
+          id TEXT PRIMARY KEY,
+          exhibit_id TEXT NOT NULL,
+          number INTEGER NOT NULL,
+          body TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          author_installation_id TEXT,
+          version INTEGER NOT NULL DEFAULT 0,
+          deleted_at TEXT,
+          row_signature TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_exhibit_annotation_pins_exhibit
+          ON exhibit_annotation_pins(exhibit_id, number);
+        CREATE TABLE IF NOT EXISTS table_row_cursors (
+          case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+          author_installation_id TEXT NOT NULL,
+          table_name TEXT NOT NULL,
+          version INTEGER NOT NULL CHECK (version >= 0),
+          PRIMARY KEY (case_id, author_installation_id, table_name)
+        );
+      `)
+      db.pragma('user_version = 49')
+    })()
+  }
 }

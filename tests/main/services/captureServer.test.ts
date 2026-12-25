@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { existsSync, mkdtempSync, rmSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'path'
@@ -31,6 +31,12 @@ import { matchCaseExclusion } from '@main/services/exclusionPolicy'
 import { createSessionService, type SessionService } from '@main/services/session'
 import { createSelectorLifecycle } from '@main/services/selectorLifecycle'
 import { getManifestHead } from '@main/services/manifest'
+import { fetchCertChain } from '@main/services/tlsCertChain'
+import {
+  createVpnWarningService,
+  networkHash,
+  type VpnWarningService
+} from '@main/services/vpnWarning'
 import { MAX_SCREENSHOT_SIZE, MANIFEST_FILENAME } from '@shared/constants'
 
 // Keep ingest hermetic: the corroboration-only TLS re-fetch (#123) would
@@ -241,6 +247,29 @@ describe('captureServer', () => {
     expect(sessionService.snapshot().extensionLastSeen).toBeGreaterThan(0)
   })
 
+  // #631: the status check carries the extension's version, so the app can flag a stale copy
+  // when it connects. One that sends none, or an empty one, is passed on as reporting none.
+  it.each([
+    ['?extensionVersion=1.0.1-beta.20', '1.0.1-beta.20'],
+    ['?includeCases=0&extensionVersion=1.0.1', '1.0.1'],
+    ['', null],
+    ['?extensionVersion=', null]
+  ])('GET /api/status%s from the extension reports version %s', async (query, version) => {
+    const touch = vi.spyOn(sessionService, 'touchExtension')
+    await fetch(`${baseUrl}/api/status${query}`, {
+      headers: { Origin: 'chrome-extension://abcdef1234567890' }
+    })
+    expect(touch).toHaveBeenCalledExactlyOnceWith(version)
+  })
+
+  it('GET /api/status ignores a version sent from another origin', async () => {
+    const touch = vi.spyOn(sessionService, 'touchExtension')
+    await fetch(`${baseUrl}/api/status?extensionVersion=1.0.1`, {
+      headers: { Origin: 'https://evil.example.com' }
+    })
+    expect(touch).not.toHaveBeenCalled()
+  })
+
   it('POST endpoints reject requests without a valid token', async () => {
     const testCase = createCase({ name: 'Auth Test' })
     const missing = await fetch(`${baseUrl}/api/cases/${testCase.id}/activate`, { method: 'POST' })
@@ -277,6 +306,53 @@ describe('captureServer', () => {
 
     const state = sessionService.snapshot()
     expect(state.activeCaseId).toBe(testCase.id)
+  })
+
+  // The known answer for #2337: the Case the answer names, the app's Active Case and the Case a
+  // Capture is stored in are one Case, whether or not a launched browser pins it.
+  it.each([
+    { pinned: true, status: 'refused', holds: 'Nightjar' },
+    { pinned: false, status: 'ok', holds: 'Kestrel' }
+  ])(
+    'answers a switch to another Case with $status and the Case held when pinned is $pinned',
+    async ({ pinned, status, holds }) => {
+      const ids: Record<string, string> = {
+        Nightjar: createCase({ name: 'Nightjar' }).id,
+        Kestrel: createCase({ name: 'Kestrel' }).id
+      }
+      const other = holds === 'Nightjar' ? 'Kestrel' : 'Nightjar'
+      await serverPost(`/api/cases/${ids.Nightjar}/activate`)
+      sessionService.start()
+      if (pinned) sessionService.pinActiveCase()
+
+      const res = await serverPost(`/api/cases/${ids.Kestrel}/activate`)
+      const answer = await readJson(res)
+
+      // A popup from before the refusal throws on any other status, and reads `case` on this one.
+      expect(res.status).toBe(200)
+      expect(answer).toEqual({ status, case: { id: ids[holds], name: holds } })
+      const read = await readJson(await fetch(`${baseUrl}/api/status`))
+      expect(read.activeCase).toEqual(answer.case)
+
+      const sent = await postCapture({
+        source: 'manual',
+        caseId: answer.case.id,
+        url: 'https://example.com/crew'
+      })
+      expect(sent.status).toBe(200)
+      expect(listCaptures(ids[holds])).toHaveLength(1)
+      expect(listCaptures(ids[other])).toHaveLength(0)
+    }
+  )
+
+  it('answers a refused switch with no Case when the pinned one is gone', async () => {
+    const { id } = createCase({ name: 'Kestrel' })
+    sessionService.activateCase('gone')
+    sessionService.pinActiveCase()
+
+    const answer = await readJson(await serverPost(`/api/cases/${id}/activate`))
+
+    expect(answer).toEqual({ status: 'refused', case: null })
   })
 
   it('POST /api/cases/:id/activate returns 404 for unknown case', async () => {
@@ -519,6 +595,19 @@ describe('captureServer', () => {
     expect(data.error).toContain('Invalid source')
   })
 
+  // #600, criterion 2: the everyday browser takes no Capture without a click, so its upload cannot
+  // name either route of the browser Birdbrain launched.
+  it.each(['launched', 'launched-passive'])(
+    'refuses an upload whose source is %s, and stores nothing',
+    async (source) => {
+      const testCase = createCase({ name: `Upload as ${source}` })
+      const res = await postCapture({ source, caseId: testCase.id, url: 'https://example.com/' })
+      expect(res.status).toBe(400)
+      expect((await readJson(res)).error).toContain('Invalid source')
+      expect(listCaptures(testCase.id)).toEqual([])
+    }
+  )
+
   it('answers 500 when the lifecycle reports a failed ingest', async () => {
     const testCase = createCase({ name: 'Failed Ingest' })
     // Rebind the server to a lifecycle whose admission fails — the injection
@@ -748,6 +837,25 @@ describe('captureServer', () => {
     const rows = listCaptures(c.id)
     expect(rows).toHaveLength(1)
     expect(rows[0].format).toBe('mhtml')
+  })
+
+  it('stores the extension version the upload carries, release string and all (#726)', async () => {
+    const c = createCase({ name: 'Version Test' })
+    const res = await postCapture(
+      {
+        source: 'manual',
+        caseId: c.id,
+        url: 'https://example.com/version',
+        title: 'Version Page',
+        timestamp: new Date().toISOString(),
+        textContent: 'version test',
+        extensionVersion: '1.0.1-beta.26'
+      },
+      '<html><body>version test</body></html>'
+    )
+
+    expect(res.status).toBe(200)
+    expect(listCaptures(c.id)[0].extensionVersion).toBe('1.0.1-beta.26')
   })
 
   it('round-trips a headers form field into the stored capture (#119)', async () => {
@@ -1944,5 +2052,210 @@ describe('startCaptureServer bind failure', () => {
     } finally {
       await release()
     }
+  })
+})
+
+// The VPN warning before a Capture from the popup (#2060, ADR-0032). The routes run the app's own
+// VpnWarningService for the site occasion; what the popup does with the answer is pinned in
+// tests/components/extension/popupVpnWarning.test.tsx.
+describe('the VPN warning routes', () => {
+  const NETWORK = { name: 'Example Network', routerMac: '00:00:5e:00:53:02' }
+  const OTHER_NETWORK = { name: 'Harbour Wi-Fi', routerMac: '00:00:5e:00:53:03' }
+  let tempDir: string
+  let baseUrl: string
+  let vpnWarning: VpnWarningService
+  let muted: string[]
+  // The network the next reading sees.
+  let network: typeof NETWORK
+
+  beforeEach(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'birdbrain-vpn-route-test-'))
+    await initDatabase(':memory:')
+    initStorage(join(tempDir, 'captures'))
+    initSettings(tempDir)
+    updateSettings({ operatorName: 'Test Operator' })
+    resetInstallationId()
+    initInstallationId(tempDir)
+    sessionService = createSessionService()
+    muted = []
+    network = NETWORK
+    vpnWarning = createVpnWarningService({
+      detect: async () => ({ vpnSeen: false, network }),
+      egressKind: () => 'direct',
+      mutedNetworks: () => muted,
+      muteNetwork: (hash) => {
+        muted.push(hash)
+      }
+    })
+    const selectorLifecycle = createSelectorLifecycle({ emitRematched: () => {} })
+    const captureLifecycle = createCaptureLifecycle({ selectorLifecycle, sessionService })
+    await startCaptureServer(
+      { selectorLifecycle, captureLifecycle, token: TEST_TOKEN, sessionService, vpnWarning },
+      0
+    )
+    baseUrl = `http://127.0.0.1:${getCaptureServerPort()}`
+  })
+
+  afterEach(async () => {
+    await stopCaptureServer()
+    closeDatabase()
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  function postJson(path: string, body: unknown): Promise<Response> {
+    return fetch(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: { 'X-Birdbrain-Token': TEST_TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+  }
+
+  const check = async (caseId: string): Promise<JsonBody> =>
+    readJson(await postJson('/api/vpn-warning/check', { caseId }))
+
+  it('warns once per Case, recording the answer in the service the app shares', async () => {
+    const { id } = createCase({ name: 'Ferry Line' })
+
+    expect(await check(id)).toEqual({
+      caseId: id,
+      warn: true,
+      canMute: true,
+      network: networkHash(NETWORK)
+    })
+    const answered = await postJson('/api/vpn-warning/answer', { caseId: id, choice: 'continue' })
+    expect(answered.status).toBe(200)
+    expect(await readJson(answered)).toEqual({ ok: true })
+
+    expect(await check(id)).toMatchObject({ warn: false })
+    // Main hands this instance to the IPC handlers too, so the app's own warning is quiet.
+    expect(await vpnWarning.check(id, 'site')).toMatchObject({ warn: false })
+    // The popup answers the site warning only; a Capture Session start still warns (rule 3).
+    expect(await vpnWarning.check(id, 'session')).toMatchObject({ warn: true })
+    expect(muted).toEqual([])
+  })
+
+  it('stops warning on the network the warning was raised on', async () => {
+    const first = createCase({ name: 'Ferry Line' })
+    const second = createCase({ name: 'Harbour' })
+
+    const { network } = await check(first.id)
+    await postJson('/api/vpn-warning/answer', {
+      caseId: first.id,
+      choice: 'mute-network',
+      network
+    })
+
+    expect(muted).toEqual([networkHash(NETWORK)])
+    expect(await check(second.id)).toMatchObject({ warn: false })
+  })
+
+  // A second check for the Case, after the network changed, replaces the network the app holds
+  // for its warning. The mute names the network the Operator was shown, so it mutes neither.
+  it('mutes nothing when the network shown is not the one a later check holds', async () => {
+    const { id } = createCase({ name: 'Ferry Line' })
+
+    const shown = await check(id)
+    network = OTHER_NETWORK
+    expect(await check(id)).toMatchObject({ warn: true, network: networkHash(OTHER_NETWORK) })
+    const answered = await postJson('/api/vpn-warning/answer', {
+      caseId: id,
+      choice: 'mute-network',
+      network: shown.network
+    })
+
+    expect(answered.status).toBe(200)
+    expect(muted).toEqual([])
+  })
+
+  it('answers that no warning is due inside a Capture Session recording into the Case', async () => {
+    const recorded = createCase({ name: 'Ferry Line' })
+    const other = createCase({ name: 'Harbour' })
+    sessionService.activateCase(recorded.id)
+    sessionService.start()
+
+    expect(await check(recorded.id)).toEqual({ caseId: recorded.id, warn: false, canMute: false })
+    // A session recording into another Case was not warned for this one.
+    expect(await check(other.id)).toMatchObject({ warn: true })
+
+    // Read at each check, so a session stopped after the popup opened is honoured.
+    sessionService.stop()
+    expect(await check(recorded.id)).toMatchObject({ warn: true })
+  })
+
+  // ADR-0032 rule 4: the warning is not evidence. A check and an answer write no Capture and no
+  // Manifest Entry, and contact no site; the Capture the popup sends afterwards is the contact.
+  it('leaves no Capture, no Manifest Entry and no certificate fetch', async () => {
+    const { id } = createCase({ name: 'Ferry Line' })
+    vi.mocked(fetchCertChain).mockClear()
+
+    await check(id)
+    await postJson('/api/vpn-warning/answer', { caseId: id, choice: 'continue' })
+
+    expect(listCaptures(id)).toHaveLength(0)
+    expect(existsSync(join(tempDir, 'captures', id, MANIFEST_FILENAME))).toBe(false)
+    expect(fetchCertChain).not.toHaveBeenCalled()
+
+    // Self-proving: the Capture sent after Continue does fetch, through the mock watched above.
+    const form = new FormData()
+    form.append('source', 'manual')
+    form.append('caseId', id)
+    form.append('url', 'https://example.com/crew')
+    form.append('mhtml', new Blob(['<html>crew</html>'], { type: 'multipart/related' }), 'c.mhtml')
+    const sent = await fetch(`${baseUrl}/api/captures`, {
+      method: 'POST',
+      body: form,
+      headers: { 'X-Birdbrain-Token': TEST_TOKEN }
+    })
+    expect(sent.status).toBe(200)
+    expect(listCaptures(id)).toHaveLength(1)
+    expect(fetchCertChain).toHaveBeenCalledExactlyOnceWith('https://example.com/crew')
+  })
+
+  it('refuses an unknown Case, a malformed request and a request without the token', async () => {
+    const { id } = createCase({ name: 'Ferry Line' })
+
+    expect((await postJson('/api/vpn-warning/check', { caseId: 'missing' })).status).toBe(404)
+    const unknown = { caseId: 'missing', choice: 'continue' }
+    expect((await postJson('/api/vpn-warning/answer', unknown)).status).toBe(404)
+    expect((await postJson('/api/vpn-warning/check', {})).status).toBe(400)
+    const stop = { caseId: id, choice: 'stop' }
+    expect((await postJson('/api/vpn-warning/answer', stop)).status).toBe(400)
+    const anonymous = await fetch(`${baseUrl}/api/vpn-warning/check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ caseId: id })
+    })
+    expect(anonymous.status).toBe(401)
+
+    // None of the refusals reached the service.
+    expect(await check(id)).toMatchObject({ warn: true })
+  })
+})
+
+// `src/main/index.ts` is outside the unit runner, so its wiring is read from source. The IPC
+// handlers and the capture server must share one VpnWarningService: with two, a Case answered in
+// the popup would be warned again in the app this run, and the other way round (#2060).
+describe('the VPN warning service at launch', () => {
+  const boot = readFileSync(join(process.cwd(), 'src/main/index.ts'), 'utf-8')
+
+  function objectArgumentOf(call: string): string {
+    expect(boot.split(call)).toHaveLength(2)
+    const open = boot.indexOf('{', boot.indexOf(call))
+    let depth = 0
+    for (let at = open; at < boot.length; at++) {
+      if (boot[at] === '{') depth++
+      else if (boot[at] === '}' && --depth === 0) return boot.slice(open, at + 1)
+    }
+    throw new Error(`no object argument after ${call}`)
+  }
+
+  it('is created once and handed to both the IPC handlers and the capture server', () => {
+    expect(boot.match(/createVpnWarningService\(/g)).toHaveLength(1)
+    const created = /const (\w+) = createVpnWarningService\(\)/.exec(boot)
+    expect(created).not.toBeNull()
+    const handedOver = new RegExp(`\\bvpnWarning(: ${created![1]})?[,\\s}]`)
+
+    expect(objectArgumentOf('registerIpcHandlers({')).toMatch(handedOver)
+    expect(objectArgumentOf('await startCaptureServer(')).toMatch(handedOver)
   })
 })

@@ -1,8 +1,8 @@
 import { useState, useCallback, useEffect } from 'react'
 import type { QueryClient } from '@tanstack/react-query'
-import { useSettingsMutations } from '@renderer/lib/queries'
-import { settingsQueryOptions } from '@renderer/lib/api/settings'
+import { settingsQueryOptions, useSettingsMutations } from '@renderer/lib/api/settings'
 import { queryKeys } from '@renderer/lib/api/keys'
+import { birdbrain } from '@renderer/lib/birdbrain'
 
 type Theme = 'light' | 'dark'
 
@@ -39,7 +39,19 @@ export async function reconcilePersistedTheme(queryClient: QueryClient): Promise
   const theme = getInitialTheme()
   const persisted = await queryClient.fetchQuery(settingsQueryOptions)
   if (persisted.theme === theme) return
-  queryClient.setQueryData(queryKeys.settings, await window.birdbrain.settings.update({ theme }))
+  queryClient.setQueryData(queryKeys.settings, await birdbrain.settings.update({ theme }))
+}
+
+// The Capture Session pop-out is a second page on the main window's origin and shares its
+// localStorage, so a toggle there reaches the pop-out as a storage event. Returns a function that
+// stops listening.
+export function followStoredTheme(win: Window = window): () => void {
+  const onStorage = ({ key, newValue }: StorageEvent): void => {
+    if (key !== 'theme') return
+    applyTheme(newValue === 'dark' || newValue === 'light' ? newValue : DEFAULT_THEME)
+  }
+  win.addEventListener('storage', onStorage)
+  return () => win.removeEventListener('storage', onStorage)
 }
 
 function prefersReducedMotion(): boolean {

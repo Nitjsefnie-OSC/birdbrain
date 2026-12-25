@@ -10,17 +10,18 @@ Open source web investigation & capture tool. Electron desktop app with a compan
 - `pnpm typecheck` - Typechecks all six tsconfig projects, tests included; see "Testing" below
 - `pnpm lint:boundaries` - Packages under `src/packages/` are importable only through their root files, and no import cycles
 - `pnpm lint:agents-md` - Advisory, never fails. `CLAUDE.md` and `AGENTS.md` are normally the same document: edit `CLAUDE.md`, then copy it over `AGENTS.md` (no symlink: `core.symlinks=false` checkouts turn it into a one-line file)
-- `pnpm preflight` - The full verify block: refuses a dirty tree and a non-20.x Node, runs lint, typecheck, unit tests, build, coverage thresholds and diff coverage, and writes `.preflight/verification.md`
+- `pnpm preflight` - The full verify block: refuses a dirty tree and a non-24.x Node, runs lint, typecheck, unit tests, build, coverage thresholds and diff coverage, and writes `.preflight/verification.md`
 - `pnpm check` - The loop between edits: runs on a dirty tree, picks lint, typecheck, related tests, boundaries and Vale from what changed since `origin/main`, and runs them in parallel. It skips build and coverage, so its summary in `.preflight/check.md` is not a Verification block; `--dry-run` prints the plan
 - `pnpm test:reliability` - Reverts the branch's source changes and mutates its changed lines, rerunning the related unit tests each time, to find tests that would not fail if the change were wrong. It edits tracked files while it runs, so it refuses a dirty tree; see "Test reliability probe" in [Testing](docs/agents/testing.md)
+- `pnpm test:mutation` - Whole-module mutation score from StrykerJS, on demand and never a gate. The default scope is `src/packages/`; for another module pass `--mutate '<glob>'` with `--tests <dir or test file>`. It mutates a sandbox copy, so a dirty tree is fine; see "Mutation baseline" in [Testing](docs/agents/testing.md)
 - `pnpm build:test-sharp` - Linux only: build sharp against the system libvips for the test runner, then run tests with `BIRDBRAIN_TEST_SYSTEM_SHARP=1`. Works around a SIGSEGV in tests that use sharp under Electron; see "sharp under Electron on Linux" in [Testing](docs/agents/testing.md)
 - `pnpm db:migration:new <slug>` - Scaffold the next schema migration: appends a fail-closed `if (version < N)` block to `migrations.ts` and bumps `LATEST_SCHEMA_VERSION` in `core.ts` in one run, refusing when the two already disagree
 - `pnpm test:e2e` - Runs `pnpm build` first
-- `scripts/setup-worktree.sh` - Installs dependencies in a fresh worktree; run it when `node_modules` is missing
+- `scripts/setup-worktree.sh` - Readies a fresh worktree or cloud container on a Linux or macOS host: the pinned Node and Vale (through mise, or without root into a per-user cache, `~/.cache/birdbrain/tools` by default, by `scripts/install-tools.sh`), then dependencies. Run it when `node_modules` or `vale` is missing, and give it to a cloud agent environment as its setup command
 
 Docs site commands run from `website/content/` through `pnpm dlx` (see "Documentation site"): `pnpm dlx mint dev`, `pnpm dlx mint broken-links`.
 
-**Run everything on Node 20.** `.nvmrc` and `.mise.toml` pin it, and CI reads `.nvmrc` (`node-version-file`). `engines.node` is only a floor (`>=20.19.0`) — Node 24 satisfies it, so engines will not keep you off the broken version. `.mise.toml` exists because mise ignores `.nvmrc` by default, so shells and agent worktrees would otherwise land on whatever Node is newest. Under Node 24 Electron's postinstall silently fails to extract the binary (extract-zip's promise never settles): install exits 0 but leaves `node_modules/electron/dist` broken, which is what `scripts/ensure-electron.mjs` now backstops. If Electron is mysteriously missing, check `node --version` first.
+**Run everything on Node 24.** `.nvmrc` and `.mise.toml` pin it, and CI reads `.nvmrc` (`node-version-file`). It is the major Electron 45 bundles, so the toolchain and the unit tests (which run inside Electron with `ELECTRON_RUN_AS_NODE=1`) share one Node; revisit the pin when an Electron bump moves its bundled Node. `engines.node` is only a floor (`>=24.0.0`): Node 26 satisfies it, so preflight's major check is what holds the pin. `.mise.toml` exists because mise ignores `.nvmrc` by default, so shells and agent worktrees would otherwise land on whatever Node is newest. Electron's own postinstall can exit 0 without extracting its binary (extract-zip's promise never settles on some hosts); `scripts/ensure-electron.mjs` backstops that with the platform's archive tool. If Electron is mysteriously missing, check `node --version` first.
 
 **Test shell behaviour under `bash -c`, never in the agent tool shell.** Hooks (`.claude/hooks/*.sh`) and workflow `run:` steps are bash, but the tool named `Bash` is not always bash: on the maintainer's machine it is zsh, where unquoted parameter expansion does not word-split, so an argument-splitting check passes there and proves nothing about CI.
 
@@ -34,23 +35,22 @@ Before adding or importing a deep-module package, read [Packages](src/packages/R
 
 ## Documentation conventions
 
-All design docs, specs, and implementation plans live under `docs/` per the layout in `docs/README.md`. Canonical paths:
+Use the canonical paths in `docs/README.md` for tracked documentation.
 
 - **Specs / design briefs / spikes** → `docs/specs/YYYY-MM-DD-<slug>-design.md` (or `-spike.md`, `-brief.md`, `-assessment.md`) — **tracked**
-- **Implementation plans / checklists** → `docs/plans/YYYY-MM-DD-<slug>.md` — **tracked**
 - **Long-lived reference** → `website/content/docs/<topic>.mdx` (no date prefix) — **tracked**, and published to the docs site
 - **Architecture decisions** → `docs/adr/NNNN-<slug>.md` — **tracked**
 - **Superseded** → `docs/archive/` (preserve original filename) — **tracked**
 
 Adding a long-lived reference page, and the Vale setup for prose linting, are described in `docs/README.md`. Check the docs you changed with `.claude/hooks/vale-prose.sh --base origin/main`: it reports Vale errors on the lines the branch changed, and preflight runs it. A whole-file `vale <file>` also reports errors that predate your edit.
 
-**Writing style.** `docs/agents/writing-guide.md` is the adopted writing standard for all repo prose: Diataxis structure for published pages plus a mechanical rulebook (voice, ordering, formatting). CodeRabbit reads it as review criteria for `docs/**`, `website/content/docs/**`, and root Markdown.
+**Writing style.** `docs/agents/writing-guide.md` is the adopted writing standard for all repo prose: Diataxis structure for published pages plus a mechanical rulebook (voice, ordering, formatting).
 
-**`docs/plans/` is tracked (since July 2026).** Plans are still author-time working notes: they get checked off and go stale, and staleness is expected. ADRs, `CONTEXT.md`, the threat model and the code outrank any plan; read a plan as what someone intended, not as current behaviour. What a plan in a public repository must leave out is in `docs/README.md`.
+**Working plans.** Keep the shared plan in its [tracking issue](docs/agents/issue-tracker.md#working-plans). Keep scratch drafts and mock bundles outside the worktree. See [Documentation conventions](docs/README.md) when citing a historical plan.
 
-**Docs may ship in the same PR as the code they describe.** The repository does not require specs, plans, ADRs, or reference docs to have their own PR or commit. Bundling a doc with the `src/**` change it documents is normal and preferred — a guide for a feature that has not merged yet is worth less on its own, and the split costs more than it returns.
+**Docs may ship in the same PR as the code they describe.** The repository does not require specs, ADRs, or reference docs to have their own PR or commit. Bundling a doc with the `src/**` change it documents is normal and preferred — a guide for a feature that has not merged yet is worth less on its own, and the split costs more than it returns.
 
-**Override for agentic tooling:** When a skill or agent specifies a different default path (e.g. Superpowers' `docs/superpowers/specs/` and `docs/superpowers/plans/`), treat the canonical paths above as the user-preference override. Write specs to `docs/specs/` and plans to `docs/plans/`. The legacy `docs/superpowers/` tree is frozen — do not add new files there.
+Use these paths when a skill suggests a different destination for tracked docs. Keep working plans outside the worktree even when a skill suggests a repository path.
 
 ## Documentation site
 
@@ -84,7 +84,7 @@ Issues live as GitHub Issues in `thebristolsound/birdbrain`, accessed via the `g
 
 Two `gh` traps that produce wrong numbers rather than errors. **`gh api --jq` rejects `-r`**, and **`gh issue comment` has no `-q`** — in both cases the command fails, and a pipeline that ends in `| tail -1` swallows the failure and reports success. Never derive a count through a pipe whose exit status you have not checked. Separately, **the label-filtered issue search (`issues?labels=…`) reads GitHub's search index and lags a direct label read by seconds**, so never treat it as authoritative for a decision; read `issues/<n>/labels` for that.
 
-**File a defect only when it is user-visible or evidence-affecting, and file at most two per PR** (ADR-0028). Every other finding (process, tooling, CI, docs wording, a comment that overclaims, style) goes in the PR body's findings list or the review comment and is discarded when the PR merges. When you do file, say in the issue why it was kept out of the change that found it, and report it as filed with the number.
+**File a defect only when it is user-visible or evidence-affecting, and file at most two per PR** (ADR-0028). Every other finding (process, tooling, CI, docs wording, a comment that overclaims, style) goes in the PR body's Review findings section (ADR-0060) or the review comment and is discarded when the PR merges. When you do file, say in the issue why it was kept out of the change that found it, and report it as filed with the number.
 
 **Do not write that something "is filed" until it is.** File first, then reference the number you actually got back.
 
@@ -92,7 +92,7 @@ Two `gh` traps that produce wrong numbers rather than errors. **`gh api --jq` re
 
 Five canonical triage roles using their default label strings (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
 
-Two further labels gate dispatch (ADR-0028). `queued` is the maintainer's hand-picked dispatch list: the frontier is `ready-for-agent` and `queued` together, never `ready-for-agent` alone. `process` marks work about the agent pipeline itself (dispatch, gates, ADRs, Vale, CI, skills) and is frozen: never queue it, never dispatch it. `.github/workflows/stale-agent-issues.yml` warns on machine-filed issues untouched for 7 days and closes them at the next weekly run, except those carrying `queued`, `agent-wip`, `evidence-affecting`, `security`, `court-admissibility`, `blocker`, `severity:blocking`, `ready-for-human` or `needs-triage` (ADR-0053).
+Two further labels gate dispatch (ADR-0028). `queued` is the maintainer's hand-picked dispatch list: the frontier is `ready-for-agent` and `queued` together, never `ready-for-agent` alone. `process` marks work about the agent pipeline itself (dispatch, gates, ADRs, Vale, CI, skills) and is frozen: never queue it, never dispatch it. `.github/workflows/stale-agent-issues.yml` warns on machine-filed issues untouched for 7 days and closes them at the next weekly run. See `.github/scripts/stale/run.sh` for the exempt labels (ADR-0053, ADR-0065).
 
 ### Domain docs
 
@@ -100,16 +100,40 @@ Single-context layout: `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/ag
 
 ### Background jobs (project-local carve-out)
 
-Scheduled Dispatch runs every hour with two slots, under the spend cap; Scheduled PR review
-reviews one maintainer PR an hour under its own cap (ADR-0046); Doc curator is paused. Before
-restarting Doc curator or adding automation machinery, read
+Scheduled Dispatch runs every hour with two slots, under the spend cap.
+A weekly T3 Code task on the maintainer's machine runs the `curate-friction` skill, which opens at
+most one pull request of wording and hook fixes and never merges
+([ADR-0062](docs/adr/0062-a-weekly-task-drafts-the-friction-fixes.md)).
+The review fleet is off (`REVIEW_FLEET_ENABLED` is `false`). A session that opens a PR runs one
+`birdbrain-reviewer` pre-pass at its head, and a session the maintainer started runs one
+`sol-loop` round as well when the PR changes a blocking-tier file. Whether the fleet is on or off,
+`merge-gate` needs a finished review of the head by a model from another provider than the
+author's, and no open Codex P0 or P1 thread
+([ADR-0067](docs/adr/0067-nothing-merges-without-a-second-family-review.md)). Codex does not read a
+draft: mark the PR ready when your own review step starts (Dispatch waits for the pre-pass), and follow "The second-family review" in
+[Background jobs](docs/agents/background-jobs.md). Turned back on, the fleet runs four Claude passes and a Codex review on
+each push to a non-draft PR that carries the `review:fleet` label, and posts the `review/fleet`
+status that `merge-gate` then requires
+([ADR-0057](docs/adr/0057-a-two-family-review-fleet-reads-every-pr-and-gates-the-merge.md)). Its
+limits are the `REVIEW_FLEET_*` repository variables. PR review runs when the maintainer
+applies `review:requested`, and every hour as one light read-only pass over a PR he opened
+while the `PR_REVIEW_SCHEDULE_ENABLED` repository variable is `true` (ADR-0046). A weekly Repo health run measures the codebase
+and rewrites one `repo-health` issue; it holds no stored credential, calls no model, and never
+fails on a finding
+([ADR-0058](docs/adr/0058-a-weekly-report-shows-repository-health-and-never-fails-a-build.md)).
+A half-hourly Roadmap status run rewrites one `roadmap-status` issue from the roadmap's tree of
+sub-issues, also with no stored credential and no model; `pnpm roadmap` prints the same status,
+and `--json` gives it to an agent
+([ADR-0066](docs/adr/0066-the-roadmap-is-a-tree-of-sub-issues-and-its-status-is-computed.md)).
+Before adding automation machinery, read
 [ADR-0029](docs/adr/0029-measure-before-expanding-agent-automation.md): verify basic spending
 limits and obtain explicit maintainer authorization.
 
 Unattended jobs working a `ready-for-agent` issue, and any session that opens or labels an agent
 PR, follow [Background jobs](docs/agents/background-jobs.md): the wait-for-confirmation opt-out,
-the `agent-authored` / `agent-pr` / `evidence-affecting` labels, diff coverage, PR bodies computed
-at head (ADR-0018), and the ADR-0005 gates. Interactive sessions are not covered by that opt-out.
+the `agent-authored` / `agent-pr` labels, diff coverage, PR bodies computed at head (ADR-0018),
+and the evidence-path review rule (ADR-0064). Interactive sessions are not covered by that
+opt-out.
 
 ### Interactive sessions: standing approvals (project-local carve-out)
 
@@ -146,10 +170,18 @@ Commit messages, PR bodies and issue or PR comments each have one shape, held wi
 in a skill: `.claude/skills/post-commit-message/`, `post-pr-body/`, `post-comment/`. Write the
 text to a file, run the skill's `scripts/check.sh <file>`, then pass the file (`git commit -F`,
 `--body-file`, `--input`). The maintainer merges by applying the `merge` label, which enables
-auto-merge with the composed message once the `merge-gate` check passes; an `evidence-affecting`
-PR also needs the maintainer's approving review or `approved` label at head (ADR-0041). Scripted
+auto-merge with the composed message once the `merge-gate` check passes; a PR from another
+account that changes a release-credential file also needs the maintainer's approving review or
+`approved` label at head (ADR-0048), a PR the review fleet covers needs `review/fleet` success at head (ADR-0057), and every PR needs
+the second-family review (ADR-0067). The maintainer's `break-glass` label stands in for both reviews. Scripted
 merges, the dispatcher's included, go through `.claude/skills/merge-pr/scripts/merge.sh <n>`
 (ADR-0022).
+
+**Work that changes what a user sees ships with screenshots.** Every PR whose change shows on
+screen in the app, the extension's pages, or a docs site page attaches before and after images
+to its description through GitHub's file attachment; a change with no visual effect, such as a
+refactor that renders the same, carries none. "Screenshots for visual changes" in
+`.claude/skills/post-pr-body/SKILL.md` gives the capture and upload steps.
 
 ### Worktrees
 
@@ -166,3 +198,40 @@ of tree: [Worktrees](docs/agents/worktrees.md).
 - When a decision is deferred to the maintainer, restate the actual question in the message that
   defers it. Never reference an earlier question by position or as "your call" without restating
   it.
+
+## Code Review Rules
+
+Codex's GitHub reviewer reads this section; every reviewer applies it.
+
+### Evidence path
+
+- A change to a `blocking` file in the include list of
+  `docs/specs/2026-07-31-evidence-affecting-paths-assessment.md` can change what a capture, hash,
+  signature, timestamp, manifest chain, export or verification proves. Flag it when neither a
+  known-answer test nor a written justification in the PR description covers the changed
+  behaviour, or when a package exported by an earlier version would stop verifying. Safe path:
+  both covered (ADR-0004, ADR-0064). No label or sign-off is involved.
+
+### Missing input fails
+
+- A check, verifier, reconciliation or runbook step that meets missing input (an unset
+  variable, an absent file, an empty manifest or list) reports failure. Flag code where absence
+  reads as a pass: two empty hashes comparing equal, an empty chain verifying as valid, a
+  skipped item counted as checked, an exit status of 0 after a mismatch. Safe path: absence is
+  its own failure, with its own message.
+
+### Description at head
+
+- The PR description describes the diff at its head commit (ADR-0018). Flag a sentence the diff
+  does not support: a fix, guard or test said to be present that is absent, or a count that
+  does not match. Safe path: correct the sentence, or land the change it describes.
+
+### Workflow trust
+
+- A workflow that runs on `pull_request_target`, `issue_comment` or `workflow_run`, or that names
+  the `paid-runs` or `codex-relay` environment, holds credentials while a PR's author controls
+  its input. Flag a step that runs code from the PR's tree (installing its dependencies, running
+  its scripts or tests, loading its `.claude/` settings) in a job that holds a secret, or that
+  interpolates PR text such as a title, body, branch name or comment into a `run:` script. Safe
+  path: scripts come from the default branch, the PR's tree is only read, and PR text reaches a
+  script through an environment variable.

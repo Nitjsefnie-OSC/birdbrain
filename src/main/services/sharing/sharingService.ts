@@ -34,6 +34,7 @@ import {
 import {
   MAX_HANDSHAKE_FRAME_BYTES,
   MessageReader,
+  PeerByeError,
   ProtocolError
 } from '@main/services/sharing/messages'
 import {
@@ -52,9 +53,11 @@ import {
 } from '@main/services/sharing/syncState'
 import {
   PeerUnreachableError,
+  TransportError,
   type ByteStream,
   type Connection,
-  type Transport
+  type Transport,
+  type TransportFailure
 } from '@main/services/sharing/transport'
 
 // The sharing service (#1810): one per process, behind the `sharing:*`
@@ -183,6 +186,30 @@ function replayed(stream: ByteStream, chunks: Uint8Array[]): ByteStream {
   }
 }
 
+// How the network ends a teammate's stream in ordinary use. These log at
+// info with no toast, since the teammate's side reports the sync session it
+// was running and the next round retries. Everything else warns: a peer that
+// closes with a nonzero code (this app always closes with 0), a peer's QUIC
+// stack aborting the connection, a connection lost any other way, an error the
+// transport cannot name, and a failure in this app's own code.
+const ORDINARY_DISCONNECTS: ReadonlySet<TransportFailure> = new Set<TransportFailure>([
+  'PEER_CLOSED',
+  'TIMED_OUT',
+  'LOCALLY_CLOSED',
+  'CONNECTION_RESET',
+  'STREAM_STOPPED',
+  'STREAM_RESET',
+  'STREAM_CLOSED'
+])
+
+export function logStreamFailure(err: unknown): void {
+  if (err instanceof TransportError && ORDINARY_DISCONNECTS.has(err.code)) {
+    logger.info('sharing', 'sharing.stream_failed', undefined, err)
+  } else {
+    logger.warn('sharing', 'sharing.stream_failed', undefined, err)
+  }
+}
+
 // Hands an incoming stream to the handler its first message names: `join`
 // to the join server, `hello` to the sync session. Anything else, a stream
 // that ends before its first frame, a first frame that is not a message, and
@@ -213,6 +240,19 @@ export async function routeIncomingStream(
   if (first?.t === 'join') return handlers.join(replayed(stream, recorded), peerNodeId)
   if (first?.t === 'hello') return handlers.hello(replayed(stream, recorded), peerNodeId)
   stream.close()
+}
+
+// The join handshake's error for a connection that ended before the join did:
+// a stream that closed or sent something other than an answer, a peer that said
+// `bye`, or the network. The join card names it by this code, so what ended the
+// connection goes to the log, at info: the card already tells the Operator.
+// Any other error is returned as it is.
+function asJoinInterrupted(err: unknown): unknown {
+  const interrupted =
+    err instanceof ProtocolError || err instanceof PeerByeError || err instanceof TransportError
+  if (!interrupted) return err
+  logger.info('sharing', 'sharing.stream_failed', undefined, err)
+  return new SharingError('join-interrupted', err.message)
 }
 
 interface Started {
@@ -293,9 +333,7 @@ export class SharingService {
             ticketNodeId: (ticket) => transport.nodeIdOf(ticket),
             rememberTicket: rememberPeerTicket
           })
-      }).catch((err: unknown) => {
-        logger.warn('sharing', 'sharing.stream_failed', undefined, err)
-      })
+      }).catch(logStreamFailure)
     })
     return { transport, joins }
   }
@@ -358,7 +396,14 @@ export class SharingService {
     const { caseId, operatorName: ownerName } = invite
     const step = (s: SharingJoinProgressEvent['step']): void =>
       this.deps.emitJoinProgress?.({ caseId, ownerName, step: s })
-    const { welcome, connection } = await requestJoin({ transport, invite, identity, onStep: step })
+    const { welcome, connection } = await requestJoin({
+      transport,
+      invite,
+      identity,
+      onStep: step
+    }).catch((err: unknown) => {
+      throw asJoinInterrupted(err)
+    })
     try {
       step('adopting')
       const result = adoptWelcome(welcome, invite.ticket)

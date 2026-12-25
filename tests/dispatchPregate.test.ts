@@ -1,9 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { spawnSync } from 'child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 import { HAS_JQ } from './helpers/jq'
+
+// 60 s, not the 15 s in vitest.config.ts: this suite crosses 15 s when several agent
+// sessions share the cores, and a timeout here turns a local preflight into a false fail.
+vi.setConfig({ testTimeout: 60_000 })
 
 const SCRIPT = resolve(__dirname, '..', '.github', 'scripts', 'dispatch', 'pregate.sh')
 const REPO = 'o/r'
@@ -22,6 +26,11 @@ const BRANCH = 'agent/7-fix'
 // the key "<method> <endpoint>".
 const GH_STUB = `#!/usr/bin/env bash
 set -euo pipefail
+if [ "$1 $2" = 'pr ready' ]; then
+  echo "$*" >> "$GH_STUB_DIR/writes"
+  [ "\${GH_READY_FAILS:-}" != true ] || [ "\${*: -1}" = --undo ] || exit 1
+  exit 0
+fi
 [ "$1" = api ] || { echo "stub gh: unsupported command $*" >&2; exit 2; }
 shift
 endpoint='' expr='' method='' fields=''
@@ -44,7 +53,7 @@ body="$(jq -c --arg k "$endpoint" '.[$k] // error("stub gh: no fixture for \\($k
 if [ -n "$expr" ]; then jq -r "$expr" <<<"$body"; else printf '%s\\n' "$body"; fi
 `
 
-type Comment = { login: string; at: string; type?: 'User' | 'Bot' }
+type Comment = { login: string; at: string; type?: 'User' | 'Bot'; body?: string }
 
 const HEAD_AT = '2026-09-20T10:00:00Z'
 const VERDICT_AT = '2026-09-20T11:00:00Z'
@@ -57,6 +66,8 @@ const REPRO_REMOVED = '2026-09-20T09:40:00Z'
 const OLD_SHA = '0123456789abcdef0123456789abcdef01234567'
 
 type Status = {
+  // The status context; agent/pre-pass when left out.
+  context?: string
   state: 'success' | 'failure' | 'pending' | 'error'
   by: string | null
   at: string
@@ -73,7 +84,6 @@ const GATE_LABELS = [
   'agent-pr',
   'agent-wip',
   'awaiting-maintainer',
-  'evidence-affecting',
   'ready-for-agent',
   'queued',
   'process'
@@ -135,7 +145,8 @@ const fixtures = ({
   events = [],
   headAt = HEAD_AT,
   draft = true,
-  reapplyFails = false
+  reapplyFails = false,
+  body = ''
 }: {
   labels: string[]
   comments: Comment[]
@@ -160,6 +171,8 @@ const fixtures = ({
   draft?: boolean
   // Whether the pre-gate's label writes fail.
   reapplyFails?: boolean
+  // The PR description.
+  body?: string
 }) => ({
   ...lists({
     pulls: [
@@ -167,6 +180,7 @@ const fixtures = ({
         number: PR,
         head: { sha: SHA, ref: BRANCH },
         draft,
+        body,
         user: { login: author },
         labels: labels.map((name) => ({ name }))
       }
@@ -228,7 +242,8 @@ const fixtures = ({
   ],
   [`repos/${REPO}/issues/${PR}/comments?per_page=100`]: comments.map((c) => ({
     user: user(c),
-    created_at: c.at
+    created_at: c.at,
+    body: c.body ?? ''
   })),
   [`repos/${REPO}/pulls/${PR}/comments?per_page=100`]: reviewComments.map((c) => ({
     user: user(c),
@@ -427,7 +442,7 @@ const woken = (at = LABEL_AFTER_PARK) =>
 describe.skipIf(!HAS_JQ)('pregate.sh on a PR parked for the maintainer', () => {
   it.each([
     ['the pipeline', PIPELINE, 'User'],
-    ['a review bot', 'coderabbitai[bot]', 'Bot'],
+    ['a review bot', 'chatgpt-codex-connector[bot]', 'Bot'],
     ['another collaborator', COLLABORATOR, 'User'],
     ['the maintainer', MAINTAINER, 'User']
   ] as const)('stays parked when %s comments after the label', (_, login, type) => {
@@ -487,6 +502,33 @@ describe.skipIf(!HAS_JQ)('pregate.sh on a PR parked for the maintainer', () => {
       reason: `PR #${PR} has activity at ${VERDICT_AT} newer than its head (${HEAD_AT})`
     })
   })
+
+  it.each([
+    ['state comment', PIPELINE, '<!-- review-fleet:state {"v":1} -->'],
+    ['relay comment', MAINTAINER, '@codex review\n\n<!-- review-fleet:relay abc -->']
+  ] as const)("does not count the review fleet's %s as activity", (_, login, body) => {
+    const counted = run(fixtures({ labels: UNPARKED, comments: [{ login, at: VERDICT_AT }] }))
+    const fleet = run(fixtures({ labels: UNPARKED, comments: [{ login, at: VERDICT_AT, body }] }))
+    expect(counted.outputs.run).toBe('true')
+    expect(fleet.status, fleet.stderr).toBe(0)
+    expect(fleet.outputs.run).toBe('false')
+  })
+
+  // A marker only marks a fleet comment from the account that posts that kind: anyone can
+  // type one, and a comment hidden from the activity read would never wake a cycle.
+  it.each([
+    ['state marker', MAINTAINER, '<!-- review-fleet:state {"v":1} -->'],
+    ['relay marker', PIPELINE, '@codex review\n\n<!-- review-fleet:relay abc -->']
+  ] as const)(
+    'counts a comment quoting a %s from the other account as activity',
+    (_, login, body) => {
+      const quoted = run(
+        fixtures({ labels: UNPARKED, comments: [{ login, at: VERDICT_AT, body }] })
+      )
+      expect(quoted.status, quoted.stderr).toBe(0)
+      expect(quoted.outputs.run).toBe('true')
+    }
+  )
 
   // Parked by the pipeline after its request-changes verdict, then unlabelled by `by`.
   const removedBy = (by: string | null): Args => ({
@@ -578,6 +620,90 @@ describe.skipIf(!HAS_JQ)('pregate.sh on a PR parked for the maintainer', () => {
     expect(result.outputs).toEqual({
       run: 'true',
       reason: `PR #${PR} has activity at ${later} newer than the pipeline's last comment (${AFTER_WAKE})`
+    })
+  })
+
+  // ADR-0060: a review/fleet failure posted after the woken cycle answered is owed a cycle.
+  it('runs for a review/fleet failure posted after the woken cycle answered', () => {
+    const failed = '2026-09-21T11:00:00Z'
+    const prepass: Status = {
+      state: 'success',
+      by: PIPELINE,
+      at: VERDICT_AT,
+      description: 'Approved for human review.'
+    }
+    const answered: Args = {
+      ...removedBy(MAINTAINER),
+      comments: [
+        { login: PIPELINE, at: VERDICT_AT },
+        { login: PIPELINE, at: AFTER_WAKE }
+      ]
+    }
+    const quiet = run(fixtures({ ...answered, statuses: [prepass] }))
+    expect(quiet.outputs).toEqual({ run: 'false', reason: NOTHING_OWED })
+    const result = run(
+      fixtures({
+        ...answered,
+        statuses: [prepass, { context: 'review/fleet', state: 'failure', by: PIPELINE, at: failed }]
+      })
+    )
+    expect(result.outputs).toEqual({
+      run: 'true',
+      reason: `PR #${PR} has review/fleet failing at its head since ${failed}, newer than its head (${HEAD_AT})`
+    })
+  })
+
+  it('runs for a review/fleet failure the woken cycle had not read when it replied', () => {
+    const read = '2026-09-21T09:50:00Z'
+    const failed = '2026-09-21T09:55:00Z'
+    const result = run(
+      fixtures({
+        ...removedBy(MAINTAINER),
+        body: `## Review findings\n\n<!-- review findings answered through ${read} -->\n`,
+        comments: [
+          { login: PIPELINE, at: VERDICT_AT },
+          { login: PIPELINE, at: AFTER_WAKE }
+        ],
+        statuses: [
+          {
+            state: 'success',
+            by: PIPELINE,
+            at: VERDICT_AT,
+            description: 'Approved for human review.'
+          },
+          { context: 'review/fleet', state: 'failure', by: PIPELINE, at: failed }
+        ]
+      })
+    )
+    expect(result.outputs).toEqual({
+      run: 'true',
+      reason: `PR #${PR} has review/fleet failing at its head since ${failed}, newer than the review findings answered through ${read}`
+    })
+  })
+
+  it('compares a fleet failure on a woken PR with no recorded read against its head', () => {
+    const failed = '2026-09-21T09:55:00Z'
+    const result = run(
+      fixtures({
+        ...removedBy(MAINTAINER),
+        comments: [
+          { login: PIPELINE, at: VERDICT_AT },
+          { login: PIPELINE, at: AFTER_WAKE }
+        ],
+        statuses: [
+          {
+            state: 'success',
+            by: PIPELINE,
+            at: VERDICT_AT,
+            description: 'Approved for human review.'
+          },
+          { context: 'review/fleet', state: 'failure', by: PIPELINE, at: failed }
+        ]
+      })
+    )
+    expect(result.outputs).toEqual({
+      run: 'true',
+      reason: `PR #${PR} has review/fleet failing at its head since ${failed}, newer than its head (${HEAD_AT})`
     })
   })
 
@@ -733,7 +859,6 @@ type Surface = 'comments' | 'reviewComments' | 'reviews'
 
 // Each bot where it posts: REST shows the Copilot reviewer's inline comments as `Copilot`.
 const REVIEW_BOTS: [string, Surface][] = [
-  ['coderabbitai[bot]', 'comments'],
   ['chatgpt-codex-connector[bot]', 'reviews'],
   ['Copilot', 'reviewComments'],
   ['copilot-pull-request-reviewer[bot]', 'reviews']
@@ -794,6 +919,229 @@ describe.skipIf(!HAS_JQ)('pregate.sh trust list', () => {
       fixtures({ labels: UNPARKED, state: 'success', ...botActivity(login, surface) })
     )
     expect(result.outputs).toEqual({ run: 'true', reason: RAN })
+  })
+
+  // ADR-0060: a round answered without a push leaves the head where it was, and the Review
+  // findings section records when that round read the reviews.
+  const ANSWERED = '2026-09-20T13:00:00Z'
+  const LATER = '2026-09-20T14:00:00Z'
+  const marker = (at: string) =>
+    `## Review findings\n\n<!-- review findings answered through ${at} -->\n`
+  const plus = (base: ReturnType<typeof botActivity>, entry: Comment, surface: Surface) => ({
+    comments: [...base.comments, ...(surface === 'comments' ? [entry] : [])],
+    reviewComments: [...base.reviewComments, ...(surface === 'reviewComments' ? [entry] : [])],
+    reviews: [...base.reviews, ...(surface === 'reviews' ? [entry] : [])]
+  })
+
+  it.each(REVIEW_BOTS)(
+    'does not run again for %s feedback a round answered without a push',
+    (login, surface) => {
+      const bot = botActivity(login, surface)
+      const quiet = run(
+        fixtures({ labels: UNPARKED, state: 'success', body: marker(ANSWERED), ...bot })
+      )
+      expect(quiet.status, quiet.stderr).toBe(0)
+      expect(quiet.outputs).toEqual({ run: 'false', reason: NOTHING_OWED })
+
+      const newer = run(
+        fixtures({
+          labels: UNPARKED,
+          state: 'success',
+          body: marker(ANSWERED),
+          ...plus(bot, { login, at: LATER, type: 'Bot' }, surface)
+        })
+      )
+      expect(newer.outputs).toEqual({
+        run: 'true',
+        reason: `PR #${PR} has activity at ${LATER} newer than the review findings answered through ${ANSWERED}`
+      })
+    }
+  )
+
+  it('does not run again for a maintainer comment a round answered without a push', () => {
+    const asked = { login: MAINTAINER, at: AFTER_HEAD }
+    const quiet = run(
+      fixtures({ labels: UNPARKED, state: 'success', body: marker(ANSWERED), comments: [asked] })
+    )
+    expect(quiet.outputs).toEqual({ run: 'false', reason: NOTHING_OWED })
+    const again = run(
+      fixtures({
+        labels: UNPARKED,
+        state: 'success',
+        body: marker(ANSWERED),
+        comments: [asked, { login: MAINTAINER, at: LATER }]
+      })
+    )
+    expect(again.outputs).toEqual({
+      run: 'true',
+      reason: `PR #${PR} has activity at ${LATER} newer than the review findings answered through ${ANSWERED}`
+    })
+  })
+
+  it('runs for feedback posted while a fix round ran, though it is older than the head', () => {
+    const read = '2026-09-20T09:30:00Z'
+    const during = '2026-09-20T09:45:00Z'
+    const result = run(
+      fixtures({
+        labels: UNPARKED,
+        state: 'success',
+        body: marker(read),
+        comments: [{ login: 'chatgpt-codex-connector[bot]', at: during, type: 'Bot' }]
+      })
+    )
+    expect(result.outputs).toEqual({
+      run: 'true',
+      reason: `PR #${PR} has activity at ${during} newer than the review findings answered through ${read}`
+    })
+  })
+
+  it('does not let a pipeline comment stand for an answer: only the recorded time does', () => {
+    const result = run(
+      fixtures({
+        labels: UNPARKED,
+        state: 'success',
+        comments: [
+          { login: 'chatgpt-codex-connector[bot]', at: AFTER_HEAD, type: 'Bot' },
+          { login: PIPELINE, at: ANSWERED }
+        ]
+      })
+    )
+    expect(result.outputs).toEqual({ run: 'true', reason: RAN })
+  })
+
+  it('reads the answered-through time under a heading with trailing spaces', () => {
+    const result = run(
+      fixtures({
+        labels: UNPARKED,
+        state: 'success',
+        body: `## Review findings  \n\n<!-- review findings answered through ${ANSWERED} -->\n`,
+        ...botActivity('chatgpt-codex-connector[bot]', 'comments')
+      })
+    )
+    expect(result.outputs).toEqual({ run: 'false', reason: NOTHING_OWED })
+  })
+
+  it('reads the answered-through time only inside Review findings', () => {
+    const quoted = '2026-09-20T15:00:00Z'
+    const result = run(
+      fixtures({
+        labels: UNPARKED,
+        state: 'success',
+        body: `${marker(ANSWERED)}\n## Proof\n\n<!-- review findings answered through ${quoted} -->\n`,
+        comments: [{ login: 'chatgpt-codex-connector[bot]', at: LATER, type: 'Bot' }]
+      })
+    )
+    expect(result.outputs).toEqual({
+      run: 'true',
+      reason: `PR #${PR} has activity at ${LATER} newer than the review findings answered through ${ANSWERED}`
+    })
+  })
+
+  it('ignores an answered-through time that has not happened yet', () => {
+    const result = run(
+      fixtures({
+        labels: UNPARKED,
+        state: 'success',
+        body: marker('2099-01-01T00:00:00Z'),
+        ...botActivity('chatgpt-codex-connector[bot]', 'comments')
+      })
+    )
+    expect(result.outputs).toEqual({ run: 'true', reason: RAN })
+  })
+
+  // The body check accepts one spelling of the line at write time (ANSWERED_MARKER in
+  // lint-body.mjs). A line in any other form is no record here, so the head stays the cutoff.
+  const spelt = (time: string) => `<!-- review findings answered through ${time} -->`
+  it.each([
+    ['a numeric zone', spelt('2026-09-20T13:00:00+00:00')],
+    ['no zone', spelt('2026-09-20T13:00:00')],
+    ['a lowercase zone', spelt('2026-09-20T13:00:00z')],
+    ['no seconds', spelt('2026-09-20T13:00Z')],
+    ['fractional seconds', spelt('2026-09-20T13:00:00.000Z')],
+    ['a space for the T', spelt('2026-09-20 13:00:00Z')],
+    ['no space inside the comment', `<!--review findings answered through ${ANSWERED}-->`],
+    ['a capital letter', `<!-- Review findings answered through ${ANSWERED} -->`],
+    ['other words', `<!-- review findings read through ${ANSWERED} -->`]
+  ])('does not read an answered-through line with %s', (_form, line) => {
+    const result = run(
+      fixtures({
+        labels: UNPARKED,
+        state: 'success',
+        body: `## Review findings\n\n${line}\n`,
+        ...botActivity('chatgpt-codex-connector[bot]', 'comments')
+      })
+    )
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.outputs).toEqual({ run: 'true', reason: RAN })
+  })
+
+  // The section starts at a heading on a line of its own from the first column and ends at the
+  // next line that starts with "## ". The body check refuses each body at write time
+  // (fail-review-findings-indented.md, -heading-tail.md and -comment-heading.md).
+  it.each([
+    ['under an indented heading', ` ${marker(ANSWERED)}`],
+    [
+      'under a heading with a comment after it',
+      `## Review findings <!-- round 2 -->\n\n${spelt(ANSWERED)}\n`
+    ],
+    [
+      'after a comment line that starts like a heading',
+      `## Review findings\n\n<!-- kept\n## old notes\n-->\n\n${spelt(ANSWERED)}\n`
+    ]
+  ])('reads no answered-through time %s', (_where, body) => {
+    const result = run(
+      fixtures({
+        labels: UNPARKED,
+        state: 'success',
+        body,
+        ...botActivity('chatgpt-codex-connector[bot]', 'comments')
+      })
+    )
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.outputs).toEqual({ run: 'true', reason: RAN })
+  })
+
+  it('runs once for a review/fleet failure posted after the last answer', () => {
+    const statuses: Status[] = [
+      { state: 'success', by: PIPELINE, at: VERDICT_AT, description: 'Approved for human review.' },
+      { context: 'review/fleet', state: 'failure', by: PIPELINE, at: LATER }
+    ]
+    const failing = run(
+      fixtures({ labels: UNPARKED, statuses, body: marker(ANSWERED), comments: [] })
+    )
+    expect(failing.status, failing.stderr).toBe(0)
+    expect(failing.outputs).toEqual({
+      run: 'true',
+      reason: `PR #${PR} has review/fleet failing at its head since ${LATER}, newer than the review findings answered through ${ANSWERED}`
+    })
+    const answered = run(
+      fixtures({ labels: UNPARKED, statuses, body: marker('2026-09-20T15:00:00Z'), comments: [] })
+    )
+    expect(answered.outputs).toEqual({ run: 'false', reason: NOTHING_OWED })
+  })
+
+  it('does not count a review/fleet failure from outside the trust list', () => {
+    const statuses: Status[] = [
+      { state: 'success', by: PIPELINE, at: VERDICT_AT, description: 'Approved for human review.' },
+      { context: 'review/fleet', state: 'failure', by: COLLABORATOR, at: LATER }
+    ]
+    const result = run(
+      fixtures({ labels: UNPARKED, statuses, body: marker(ANSWERED), comments: [] })
+    )
+    expect(result.outputs).toEqual({ run: 'false', reason: NOTHING_OWED })
+  })
+
+  // CodeRabbit left the trust list on 2026-11-27 (#1112), so its comment starts no cycle.
+  it('does not run for a review bot that left the trust list', () => {
+    const result = run(
+      fixtures({
+        labels: UNPARKED,
+        state: 'success',
+        ...botActivity('coderabbitai[bot]', 'comments')
+      })
+    )
+    expect(result.outputs).toEqual({ run: 'false', reason: NOTHING_OWED })
+    expect(result.summary).toContain(`not counted: coderabbitai[bot] at ${AFTER_HEAD}`)
   })
 
   it.each(REVIEW_BOTS)(
@@ -1126,7 +1474,7 @@ type Subject = {
   untrustedAdd?: Outcome
 }
 
-const MERGE = `PR #${PR} is approved, ready and non-evidence; section 2a may merge it`
+const MERGE = `PR #${PR} is approved and ready; section 2a may merge it`
 const PARKED_TIMES: [string, string] = [PARKED_AT, LABEL_AFTER_PARK]
 
 const SUBJECTS: Record<string, Subject> = {
@@ -1184,26 +1532,6 @@ const SUBJECTS: Record<string, Subject> = {
     remover: MAINTAINER,
     strip: true,
     times: PARKED_TIMES
-  },
-  'evidence-affecting': {
-    noun: 'PR',
-    n: PR,
-    world: (events, on) =>
-      fixtures({
-        labels: on ? [...UNPARKED, 'evidence-affecting'] : UNPARKED,
-        state: 'success',
-        draft: false,
-        events,
-        comments: []
-      }),
-    whenOn: { run: 'false', reason: NOTHING_OWED },
-    whenOff: { run: 'true', reason: MERGE },
-    adder: PIPELINE,
-    remover: MAINTAINER,
-    strip: false,
-    times: ['2026-09-19T09:00:00Z', LABEL_AFTER_PARK],
-    // The pre-gate leaves the label on, and merge.sh refuses a PR that carries it.
-    untrustedAdd: { run: 'false', reason: NOTHING_OWED }
   },
   'ready-for-agent': {
     noun: 'Issue',
@@ -1341,36 +1669,12 @@ describe.skipIf(!HAS_JQ)('pregate.sh reads every label in its trusted state', ()
     if (summary) expect(result.summary).toContain(summary)
   })
 
-  // Review round 4's own body on #1629: removing evidence-affecting from an approved, ready
-  // agent PR made the pre-gate run section 2a on every fire, and 2a could merge it.
-  it('does not run section 2a after another account removes evidence-affecting', () => {
-    const opened: LabelEvent = {
-      event: 'labeled',
-      label: 'evidence-affecting',
-      by: PIPELINE,
-      at: '2026-09-19T09:00:00Z'
-    }
-    const removed: LabelEvent = {
-      event: 'unlabeled',
-      label: 'evidence-affecting',
-      by: COLLABORATOR,
-      at: LABEL_AFTER_PARK
-    }
-    const approved = (labels: string[], events: LabelEvent[]) =>
-      fixtures({ labels, state: 'success', draft: false, comments: [], events })
-    const first = run(approved(UNPARKED, [opened, removed]))
-    expect(first.status, first.stderr).toBe(0)
-    expect(first.outputs).toEqual({ run: 'false', reason: NOTHING_OWED })
-    expect(first.writes).toEqual([
-      `POST repos/${REPO}/issues/${PR}/labels labels[]=evidence-affecting`
-    ])
-    expect(first.summary).toContain(`PR #${PR} is evidence-affecting; section 2a never merges it`)
-    const putBack: LabelEvent = { ...opened, at: APPLIED_AGAIN_AT }
-    for (let fire = 0; fire < 2; fire++) {
-      const next = run(approved([...UNPARKED, 'evidence-affecting'], [opened, removed, putBack]))
-      expect(next.outputs).toEqual({ run: 'false', reason: NOTHING_OWED })
-      expect(next.writes).toEqual([])
-    }
+  it('runs section 2a on an approved, ready PR that carries evidence-affecting', () => {
+    const labels = [...UNPARKED, 'evidence-affecting']
+    const result = run(fixtures({ labels, state: 'success', draft: false, comments: [] }))
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.outputs).toEqual({ run: 'true', reason: MERGE })
+    expect(result.writes).toEqual([])
   })
 
   it('reads a second page of recent label events while the first is all recent', () => {
@@ -1417,7 +1721,7 @@ describe.skipIf(!HAS_JQ)('pregate.sh reads every label in its trusted state', ()
 describe.skipIf(!HAS_JQ)('pregate.sh counts agent/pre-pass only from trusted creators', () => {
   const FORGED_AT = '2026-09-20T12:30:00Z'
   const INTERRUPTED = 'Dispatch run ended (failure) before the pre-pass reported.'
-  const MERGE = `PR #${PR} is approved, ready and non-evidence; section 2a may merge it`
+  const MERGE = `PR #${PR} is approved and ready; section 2a may merge it`
   const RETRY = `PR #${PR} head ${SHA.slice(0, 8)} has a pre-pass an earlier run interrupted; the review is owed a retry`
   const owed = (state: string) =>
     `PR #${PR} head ${SHA.slice(0, 8)} has agent/pre-pass=${state}; a verdict is owed`
@@ -1430,7 +1734,7 @@ describe.skipIf(!HAS_JQ)('pregate.sh counts agent/pre-pass only from trusted cre
     at: VERDICT_AT,
     description: '1 blocking: a false claim'
   }
-  // A ready, non-evidence agent PR whose head the pipeline pushed.
+  // A ready agent PR whose head the pipeline pushed.
   const ready = (statuses: Status[]) =>
     run(fixtures({ labels: UNPARKED, statuses, draft: false, comments: [] }))
 
@@ -1498,7 +1802,7 @@ describe.skipIf(!HAS_JQ)('pregate.sh counts agent/pre-pass only from trusted cre
 // a failing check run under any name. Deciding section 2a over one ran a cycle on every fire.
 describe.skipIf(!HAS_JQ)('pregate.sh holds section 2a while merge.sh would refuse', () => {
   const MAIN_SHA = 'feedc0de00000000000000000000000000000000'
-  const MERGE = `PR #${PR} is approved, ready and non-evidence; section 2a may merge it`
+  const MERGE = `PR #${PR} is approved and ready; section 2a may merge it`
   type Check = { name: string; status?: string; conclusion?: string | null }
   const green = (name: string): Check => ({ name, conclusion: 'success' })
   // Main green with lint and test required, and the PR head's check runs and combined status.
@@ -1544,7 +1848,7 @@ describe.skipIf(!HAS_JQ)('pregate.sh holds section 2a while merge.sh would refus
         })
   })
   const held = (checks: string) =>
-    `PR #${PR} is approved, ready and non-evidence, but merge.sh would refuse it: required check(s) ${checks} not green at its head`
+    `PR #${PR} is approved and ready, but merge.sh would refuse it: required check(s) ${checks} not green at its head`
 
   it('re-runs a stale merge-gate instead of holding the PR on it', () => {
     const fx = withChecks([
@@ -1564,6 +1868,159 @@ describe.skipIf(!HAS_JQ)('pregate.sh holds section 2a while merge.sh would refus
     expect(result.status, result.stderr).toBe(0)
     expect(result.writes).toContain(`POST repos/${REPO}/actions/runs/4242/rerun`)
     expect(result.summary).toContain('merge-gate was stale, so its run 4242 was re-run')
+  })
+
+  // The status counts only from the workflow token, as the ruleset has it (ADR-0041).
+  const withGate = (gate: { by: string; state: string; description?: string }[]) => {
+    const fx = withChecks([green('lint'), green('test')])
+    const rules = fx[`repos/${REPO}/rules/branches/main`] as Array<{ parameters?: unknown }>
+    rules[0].parameters = {
+      required_status_checks: [{ context: 'lint' }, { context: 'test' }, { context: 'merge-gate' }]
+    }
+    const key = `repos/${REPO}/commits/${SHA}/statuses?per_page=100`
+    return {
+      ...fx,
+      [key]: [
+        ...gate.map(({ by, state, description }) => ({
+          context: 'merge-gate',
+          state,
+          description,
+          creator: { login: by },
+          created_at: AFTER_WAKE
+        })),
+        ...fx[key]
+      ],
+      [`repos/${REPO}/commits/${SHA}/status?per_page=100`]: {
+        statuses: gate.slice(0, 1).map(({ state }) => ({ context: 'merge-gate', state }))
+      }
+    }
+  }
+  const DISPATCH = `POST repos/${REPO}/actions/workflows/merge-gate-status.yml/dispatches`
+
+  it('runs section 2a on a merge-gate status the workflow token posted', () => {
+    const result = run(withGate([{ by: 'github-actions[bot]', state: 'success' }]))
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.outputs).toEqual({ run: 'true', reason: MERGE })
+  })
+
+  it('runs section 2a on a newest success over the placeholder posted before it', () => {
+    const result = run(
+      withGate([
+        { by: 'github-actions[bot]', state: 'success' },
+        { by: 'github-actions[bot]', state: 'pending' }
+      ])
+    )
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.outputs).toEqual({ run: 'true', reason: MERGE })
+  })
+
+  it.each([
+    ['a pending verdict', [{ by: 'github-actions[bot]', state: 'pending' }]],
+    ['no verdict', []],
+    ['a success the machine account posted', [{ by: PIPELINE, state: 'success' }]]
+  ])('asks for a fresh merge-gate verdict on %s', (_, gate) => {
+    const result = run({ ...withGate(gate), [DISPATCH]: {} })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.writes).toContain(`${DISPATCH} ref=main inputs[sha]=${SHA}`)
+    expect(result.summary).toContain('merge-gate was not green, so it is judged again')
+    expect(result.outputs.run).not.toBe('true')
+  })
+
+  // The pre-gate asks Codex itself, because no session starts on a PR that only waits (ADR-0067).
+  const UNREAD = 'Blocked: no second-family review of this commit: '
+  const EVENTS = `repos/${REPO}/issues/${PR}/events?per_page=100`
+  const ASK = [`pr ready ${PR} -R ${REPO} --undo`, `pr ready ${PR} -R ${REPO}`]
+  const waiting = (
+    detail: string,
+    { events = [] as { event: string; at: string; by?: string }[], head = HEAD_AT } = {}
+  ) => {
+    const fx = withGate([
+      { by: 'github-actions[bot]', state: 'pending', description: `${UNREAD}${detail}` }
+    ]) as Record<string, unknown>
+    return {
+      ...fx,
+      [DISPATCH]: {},
+      [`repos/${REPO}/commits/${SHA}`]: { commit: { committer: { date: head } } },
+      [EVENTS]: [
+        ...(fx[EVENTS] as unknown[]),
+        ...events.map(({ event, at, by = PIPELINE }) => ({
+          event,
+          actor: { login: by },
+          created_at: at
+        }))
+      ]
+    }
+  }
+
+  it.each(['Codex last read bbbbbbbbb', 'Codex has not read it', 'the Codex review failed'])(
+    'asks Codex once more when the gate waits on it: %s',
+    (detail) => {
+      const result = run(waiting(detail))
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.writes).toEqual(ASK)
+      expect(result.summary).toContain('asked it again')
+      expect(result.outputs.run).not.toBe('true')
+    }
+  )
+
+  it.each([
+    ['OpenAI wrote the change', waiting('OpenAI wrote it, so Codex does not count')],
+    ['the author is unknown', waiting('the description names no model')],
+    ['the head is new', waiting('Codex has not read it', { head: hoursAgo(0.25) })],
+    [
+      'the PR was just marked ready',
+      waiting('Codex has not read it', {
+        events: [{ event: 'ready_for_review', at: hoursAgo(0.25) }]
+      })
+    ],
+    [
+      'Codex was asked again for this head',
+      waiting('Codex has not read it', {
+        events: [
+          { event: 'convert_to_draft', at: hoursAgo(2) },
+          { event: 'ready_for_review', at: hoursAgo(1.9) }
+        ]
+      })
+    ]
+  ])('does not ask Codex again when %s, and has the gate judged instead', (_, fx) => {
+    const result = run(fx)
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.writes).toEqual([`${DISPATCH} ref=main inputs[sha]=${SHA}`])
+  })
+
+  it('marks a PR ready again when a request to Codex left it a draft', () => {
+    const failed = run(waiting('Codex has not read it'), { GH_READY_FAILS: 'true' })
+    expect(failed.status, failed.stderr).toBe(0)
+    expect(failed.writes).toEqual([...ASK, ASK[1]])
+    expect(failed.summary).toContain('could not be marked ready')
+
+    const drafted = (by: string) => {
+      const fx = waiting('Codex has not read it', {
+        events: [{ event: 'convert_to_draft', at: hoursAgo(1), by }]
+      }) as Record<string, unknown>
+      const open = `repos/${REPO}/pulls?state=open&per_page=100`
+      const pulls = fx[open] as Array<{ draft?: boolean }>
+      return { ...fx, [open]: pulls.map((pull) => ({ ...pull, draft: true })) }
+    }
+    expect(run(drafted(PIPELINE)).writes).toEqual([ASK[1]])
+    // A draft someone else made is theirs to end.
+    expect(run(drafted(MAINTAINER)).writes).toEqual([])
+  })
+
+  it('judges the status again rather than re-running a merge-gate run still in progress', () => {
+    const fx = withGate([{ by: 'github-actions[bot]', state: 'pending' }])
+    const runs = fx[`repos/${REPO}/commits/${SHA}/check-runs?per_page=100`] as {
+      check_runs: Array<Record<string, unknown>>
+    }
+    runs.check_runs.push({
+      name: 'merge-gate',
+      status: 'in_progress',
+      conclusion: null,
+      details_url: `https://github.com/${REPO}/actions/runs/4242/job/1`
+    })
+    const result = run({ ...fx, [DISPATCH]: {} })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.writes).toEqual([`${DISPATCH} ref=main inputs[sha]=${SHA}`])
   })
 
   it('runs section 2a when every required check is green at the head', () => {
@@ -1605,9 +2062,8 @@ describe.skipIf(!HAS_JQ)('pregate.sh holds section 2a while merge.sh would refus
     expect(result.outputs).toEqual({ run: 'true', reason: MERGE })
   })
 
-  // Review round 5 on #1629, R2: evidence-affecting on the linked issue, which the pre-gate does
-  // not read, so this is the approved, ready, green PR it would merge on every fire. The spend
-  // cap now bounds it.
+  // Review round 5 on #1629, R2: an approved, ready, green PR the pre-gate would start section 2a
+  // for on every fire. The spend cap bounds it.
   it('bounds the review round 5 reproduction R2 with the spend cap', () => {
     expectCapped(withChecks([green('lint'), green('test')]), MERGE)
   })
@@ -1708,6 +2164,88 @@ describe.skipIf(!HAS_JQ)('pregate.sh spend cap', () => {
     const result = run({ ...OWED, ...paidHistory([...others(2, 5, 8, 11, 14), last]) })
     expect(result.outputs.run).toBe('false')
     expect(result.outputs.reason).toContain(TOTAL)
+  })
+
+  // A local host (scripts/dispatch-workflow/phase.sh) has no Actions run to count, so it
+  // records each paid cycle it starts in a ledger the pre-gate reads beside the run list.
+  const ledger = (entries: { hoursAgo: number; targets: number[] | null }[] | string) => {
+    const path = join(dir, 'ledger.jsonl')
+    writeFileSync(
+      path,
+      typeof entries === 'string'
+        ? entries
+        : entries
+            .map(
+              (e, i) =>
+                JSON.stringify({
+                  at: hoursAgo(e.hoursAgo),
+                  targets: e.targets,
+                  mode: 'cycle',
+                  run: `run-${i}`
+                }) + '\n'
+            )
+            .join('')
+    )
+    return { DISPATCH_LOCAL_LEDGER: path }
+  }
+  const UNREAD = `could not read the local host's record of its paid cycles, so the spend cap holds this one: ${ACTIVITY}`
+
+  it('counts the cycles a local host recorded toward the total', () => {
+    const listed = paidHistory(others(2, 5, 8, 11, 14))
+    expect(run({ ...OWED, ...listed }, ledger([])).outputs).toEqual({
+      run: 'true',
+      reason: ACTIVITY
+    })
+
+    const result = run({ ...OWED, ...listed }, ledger([{ hoursAgo: 1, targets: [200] }]))
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.outputs.run).toBe('false')
+    expect(result.outputs.reason).toContain(TOTAL)
+    expect(result.stdout).not.toContain(NOTICE)
+  })
+
+  it('holds a PR for a local cycle recorded against it, and not for one 7 hours old', () => {
+    const held = run(OWED, ledger([{ hoursAgo: 5, targets: [PR] }]))
+    expect(held.outputs).toEqual({ run: 'false', reason: HELD_PR })
+    const free = run(OWED, ledger([{ hoursAgo: 7, targets: [PR] }]))
+    expect(free.outputs).toEqual({ run: 'true', reason: ACTIVITY })
+  })
+
+  it('holds every target for a local cycle that recorded none', () => {
+    const result = run(OWED, ledger([{ hoursAgo: 5, targets: null }]))
+    expect(result.outputs).toEqual({ run: 'false', reason: HELD_PR })
+  })
+
+  it('leaves a local cycle older than 24 hours out of the count', () => {
+    const result = run(
+      { ...OWED, ...paidHistory(others(2, 5, 8, 11, 14)) },
+      ledger([{ hoursAgo: 25, targets: [PR] }])
+    )
+    expect(result.outputs).toEqual({ run: 'true', reason: ACTIVITY })
+  })
+
+  it.each([
+    ['holds a line that is not JSON', 'not json\n'],
+    ['holds a line with no time', '{"targets":[7]}\n'],
+    ['holds a time that is not a UTC timestamp', '{"at":"yesterday","targets":null}\n'],
+    ['holds targets that are not numbers', `{"at":"${hoursAgo(1)}","targets":"7"}\n`],
+    ['holds a line that is not a record', '[]\n']
+  ])('holds when the ledger %s', (_label, text) => {
+    const result = run(OWED, ledger(text))
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.outputs).toEqual({ run: 'false', reason: UNREAD })
+  })
+
+  it('holds when the ledger it was given does not exist', () => {
+    const result = run(OWED, { DISPATCH_LOCAL_LEDGER: join(dir, 'no-such-ledger.jsonl') })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.outputs).toEqual({ run: 'false', reason: UNREAD })
+  })
+
+  it('holds report mode on a ledger it cannot read too', () => {
+    const result = run(OWED, ledger('not json\n'), 'report')
+    expect(result.outputs.run).toBe('false')
+    expect(result.outputs.reason).toContain("could not read the local host's record")
   })
 
   it('holds a PR that had a cycle 5 hours ago, and names it', () => {
@@ -1839,6 +2377,30 @@ describe.skipIf(!HAS_JQ)('pregate.sh spend cap', () => {
         }),
         reason
       )
+    }
+  )
+})
+
+// The pre-gate starts a cycle for activity newer than the answered-through time though a later
+// push made it older than the head ("runs for feedback posted while a fix round ran", above). A
+// skill class that measured from the head alone would call that PR waiting and write nothing,
+// so the same activity would start a cycle on every fire.
+describe('the dispatch skill sorts an open PR by the cutoff the pre-gate uses', () => {
+  const SKILL = resolve(__dirname, '..', '.claude', 'skills', 'dispatch', 'SKILL.md')
+  const occupied =
+    readFileSync(SKILL, 'utf8')
+      .split(/^## /m)
+      .find((section) => section.startsWith('2. Occupied slot')) ?? ''
+  const classOf = (name: string) =>
+    (occupied.split(/^- \*\*/m).find((entry) => entry.startsWith(`${name}**`)) ?? '').replace(
+      /\s+/g,
+      ' '
+    )
+
+  it.each(['Awaiting review', 'Feedback to address'])(
+    'measures "%s" from the answered-through line',
+    (name) => {
+      expect(classOf(name)).toContain("the description's answered-through line")
     }
   )
 })

@@ -4,19 +4,31 @@ import {
   app,
   BrowserWindow,
   dialog,
+  globalShortcut,
+  ipcMain,
+  nativeTheme,
   safeStorage,
   shell,
   session as electronSession,
   webContents as electronWebContents,
   webFrameMain
 } from 'electron'
+import { availableParallelism } from 'os'
 import { join, resolve } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { initDatabase, closeDatabase } from '@main/services/db/core'
 import { removeOrphanedPartitions } from '@main/services/persona/personaSessions'
 import { PreMigrationSnapshotError } from '@main/services/db/dbSnapshots'
+import {
+  createUnreadableDatabaseRecovery,
+  startupDatabaseState,
+  startupRecoveryFailure
+} from '@main/services/db/dbStartupRecovery'
+import { dbRecoveryHandlers } from '@main/ipc/dbRecoveryHandlers'
+import { registerHandlers } from '@main/ipc/handlers'
 import { initStorage } from '@main/services/storage'
 import { seedDemoCaseIfNeeded } from '@main/services/demoCase'
+import { sweepPipelineSelfTestResidue } from '@main/services/pipelineSelfTest'
 import { syncPackagedExtension } from '@main/services/extensionPath'
 import {
   CaptureServerBindError,
@@ -27,6 +39,8 @@ import {
   stopExtensionConnectionCheck
 } from '@main/services/captureServer'
 import { registerIpcHandlers } from '@main/ipcHandlers'
+import { resolveToolVersion } from '@main/services/toolVersion'
+import { getCapture } from '@main/services/db/captureRepo'
 import { resolveWindowSize, MIN_WINDOW_SIZE } from '@main/windowSize'
 import { CAPTURE_SERVER_PORT_OVERRIDE, resolveCaptureServerPort } from '@main/captureServerPort'
 import { revealWhenReady } from '@main/windowReveal'
@@ -45,6 +59,10 @@ import {
   WEBVIEW_PARTITIONS
 } from '@main/webviewPolicy'
 import { forwardGuestMouseDown } from '@main/guestMouseDown'
+import { forwardGuestFindPins } from '@main/guestFindPins'
+import { createBlockedRequestCounter } from '@main/webviewBlockedRequests'
+import { createAttachedUrlRegistry } from '@main/webviewAttachedUrls'
+import { storageRootUrl } from '@main/storageRootUrl'
 import { initSettings, getSettings, onEgressChange, onThemeChange } from '@main/services/settings'
 import {
   createRoutedSession,
@@ -52,7 +70,17 @@ import {
   webRtcPolicyFor,
   type RoutedSession
 } from '@main/services/egress'
-import { titleBarOptions, titleBarOverlay, windowBackgroundColor } from '@main/windowChrome'
+import { createVpnWarningService } from '@main/services/vpnWarning'
+import {
+  popOutBackgroundColor,
+  popOutTitleBarOverlay,
+  popOutWindowOptions,
+  recoveryTitleBarOverlay,
+  recoveryWindowOptions,
+  titleBarOptions,
+  titleBarOverlay,
+  windowBackgroundColor
+} from '@main/windowChrome'
 import { initInstallationId, getInstallationId } from '@main/services/installationId'
 import { initSigningKey, SigningKeyUnacknowledgedError } from '@main/services/signingKey'
 import { initServerToken } from '@main/services/serverToken'
@@ -72,10 +100,18 @@ import {
   type SyncService
 } from '@main/services/sharing/syncService'
 import { createTimestampWorker } from '@main/services/timestampWorker'
-import { runExhibitBackfill } from '@main/services/exhibitBackfill'
+import { runExhibitBackfill, runHeldSigningWork } from '@main/services/exhibitBackfill'
+import { runImportedPathRepair } from '@main/services/importedPathRepair'
+import { emptyUnsharedDeletedPinText, writeOwnPinNotes } from '@main/services/annotations'
 import { createSelectorLifecycle } from '@main/services/selectorLifecycle'
 import { createRecaptureService } from '@main/services/recapture'
+import { resolveBackgroundWorkers } from '@main/services/backgroundJobPool'
 import { createSessionService } from '@main/services/session'
+import {
+  createLaunchedBrowserService,
+  type LaunchedBrowserService
+} from '@main/services/launchedBrowser/service'
+import { sweepLaunchedBrowsersAtStartup } from '@main/services/launchedBrowser/profiles'
 import { createUpdaterService, type UpdaterService } from '@main/services/updater'
 import { renderPageInHiddenWindow } from '@main/services/backgroundRenderer'
 import { DEEP_LINK_SCHEME, parseDeepLink, findDeepLinkInArgv } from '@main/services/deepLink'
@@ -86,14 +122,24 @@ import {
   disposeLogger,
   setMainWindow as setLoggerWindow
 } from '@main/services/logger'
-import { ident, tag } from '@main/services/logSafe'
+import { code, ident, tag } from '@main/services/logSafe'
 import { detectInstallFormat } from '@main/services/diagnostics'
-import { markCleanExit, startSession } from '@main/services/sessionLog'
-import { IPC_CHANNELS, type DeepLinkTarget, type SelectorRematchedEvent } from '@shared/ipc'
-import type { EgressSetting } from '@shared/types'
+import { markCleanExit, markCrashed, startSession } from '@main/services/sessionLog'
+import {
+  IPC_CHANNELS,
+  type DeepLinkTarget,
+  type IpcEventChannel,
+  type IpcEventContract,
+  type SelectorRematchedEvent
+} from '@shared/ipc'
+import type { CaptureEvent, EgressSetting } from '@shared/types'
 import { sendEvent } from '@main/ipcWrap'
 
 let mainWindow: BrowserWindow | null = null
+// Birdbrain's own windows, the ones that load its preload. The session, extension and launched
+// browser events go to each of them; the hidden windows a recapture or a PDF export renders in
+// get none.
+const appWindows = new Set<BrowserWindow>()
 
 // One listener per live window; the previous window's is dropped on recreate (macOS).
 let windowThemeWatcher: (() => void) | null = null
@@ -111,12 +157,32 @@ let sharingService: SharingService | null = null
 // When Shared Case sessions run (#1881); owns the sharing transport's
 // lifetime, so stopping it on quit closes the transport.
 let syncService: SyncService | null = null
+// The launched browser (#1831), killed on quit.
+let launchedBrowserService: LaunchedBrowserService | null = null
+// The Capture Session panel in a window of its own (`1g`), or null while it is docked.
+let popOutWindow: BrowserWindow | null = null
+
+function sendToAppWindows<C extends IpcEventChannel>(
+  channel: C,
+  payload: IpcEventContract[C]
+): void {
+  for (const win of appWindows) {
+    if (!win.isDestroyed()) sendEvent(win.webContents, channel, payload)
+  }
+}
+
+function sessionLogDir(): string {
+  return join(process.env.BIRDBRAIN_USER_DATA || app.getPath('userData'), 'logs')
+}
 
 // Registered before whenReady so a failure during startup is still captured.
 // logger.* is a no-op until initLogger runs, which is safe by construction.
 process.on('uncaughtException', (err) => {
   logger.error('app', 'app.uncaught_exception', undefined, err)
   flushSync()
+  // The leftover lock alone no longer raises the prompt (End task leaves one
+  // too), so the crash has to say so itself.
+  markCrashed(sessionLogDir())
   dialog.showErrorBox(
     'Birdbrain encountered a fatal error',
     'The app must close. A diagnostic log has been saved — you can attach it to a bug report from Settings → Diagnostics after restarting.'
@@ -208,6 +274,10 @@ app.on('child-process-gone', (_event, details) => {
 // `activate` path) would stack a duplicate listener on a Session that is
 // already hardened.
 let webviewSessionsHardened = false
+// What the request filter below refused, per partition and per guest (#898).
+const blockedRequests = createBlockedRequestCounter()
+// The src each guest was admitted on, which its request filter admits (#896).
+const attachedUrls = createAttachedUrlRegistry()
 
 // Gates the Wayback partition on the Egress; set at startup, before any window.
 let waybackRoute: RoutedSession | null = null
@@ -237,14 +307,19 @@ function hardenWebviewSessions(): void {
     // Every request the guest issues, not only the navigations `will-navigate`
     // sees (#886, #810). No filter argument, so subresources are in scope: that
     // is the whole gap, since an <img>, a font or a fetch from script raises no
-    // navigation event. Denials are deliberately not logged — one replay page
-    // can issue hundreds and the fact worth keeping is the allow-list, which is
-    // written down in webviewPolicy.ts rather than inferred from a log.
+    // navigation event. Denials are deliberately not logged one by one — one replay
+    // page can issue hundreds and the fact worth keeping is the allow-list, which is
+    // written down in webviewPolicy.ts rather than inferred from a log. What the
+    // allow-list refuses is counted instead, after the answer is given (#898):
+    // webviewBlockedRequests.ts says which counts leave it and how often. A cancel
+    // while the Wayback route is not ready is not the allow-list's, and is not counted.
     guestSession.webRequest.onBeforeRequest((details, callback) => {
       const unrouted = partition === WAYBACK_PARTITION && waybackRoute?.allowsRequests() === false
-      callback({
-        cancel: unrouted || decideWebviewRequest({ partition, url: details.url }) === 'block'
-      })
+      const attachedUrl = attachedUrls.urlOf(details.webContentsId)
+      const refused =
+        !unrouted && decideWebviewRequest({ partition, url: details.url, attachedUrl }) === 'block'
+      callback({ cancel: unrouted || refused })
+      if (refused) blockedRequests.record(partition, details)
     })
   }
 }
@@ -284,13 +359,19 @@ function createWindow(): BrowserWindow {
   })
 
   mainWindow = win
+  appWindows.add(win)
 
   // Not a bare ready-to-show handler: that event can never fire under Wayland on
   // Electron 38+, which strands the window hidden forever (#643).
   revealWhenReady(win)
 
   win.on('closed', () => {
-    if (mainWindow === win) mainWindow = null
+    appWindows.delete(win)
+    if (mainWindow === win) {
+      mainWindow = null
+      // Left open, the pop-out would keep 'window-all-closed' from firing.
+      dockPopOut()
+    }
   })
 
   // Recolour the native window controls when the renderer switches theme, so the
@@ -312,15 +393,23 @@ function createWindow(): BrowserWindow {
   })
 
   // Nothing attaches as a guest without a partition this app recognises and a `src`
-  // inside that partition's allow-list, and every guest gets its webPreferences
-  // rewritten on the way in — the renderer's attributes are a request, not the
-  // setting. Electron reads the object it handed us, so the sanitizer mutates.
+  // inside that partition's allow-list (or, for an evidence viewer, inside the storage
+  // root), and every guest gets its webPreferences rewritten on the way in — the
+  // renderer's attributes are a request, not the setting. Electron reads the object it
+  // handed us, so the sanitizer mutates. The admitted src is recorded for the guest
+  // Electron creates next: its request filter admits that URL and no other `file:` URL
+  // (#896).
   win.webContents.on('will-attach-webview', (event, webPreferences, params) => {
     const partition = resolveAttachPartition(
       params as unknown as Record<string, unknown>,
       webPreferences as unknown as Record<string, unknown>
     )
-    const decision = decideWebviewAttach({ partition, src: params.src })
+    const decision = decideWebviewAttach({
+      partition,
+      src: params.src,
+      storageRootUrl: storageRootUrl()
+    })
+    attachedUrls.attaching(decision.allowed ? params.src : null)
     if (!decision.allowed) {
       // Code only, no context: the refusal reason is one of two closed values and
       // neither is worth a new entry in the log context-key allowlist.
@@ -353,6 +442,168 @@ function createWindow(): BrowserWindow {
   }
 
   return win
+}
+
+function popOutIsOpen(): boolean {
+  return popOutWindow !== null && !popOutWindow.isDestroyed()
+}
+
+function announcePopOut(): void {
+  sendToAppWindows(IPC_CHANNELS.LAUNCHED_BROWSER_POP_OUT_CHANGED, { poppedOut: popOutIsOpen() })
+}
+
+// The panel's window loads the main window's preload and the app's own page, so it holds the
+// same trust and the IPC handlers do not ask which window called them. It loads nothing else: it
+// opens no window, navigates nowhere, and has no webview tag.
+function openPopOut(): boolean {
+  if (popOutWindow && !popOutWindow.isDestroyed()) {
+    popOutWindow.show()
+    return true
+  }
+  const win = new BrowserWindow({
+    ...popOutWindowOptions(getSettings().theme),
+    ...(process.platform === 'linux' || process.platform === 'win32'
+      ? { icon: join(__dirname, '../../resources/icon.png') }
+      : {}),
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webviewTag: false
+    }
+  })
+  popOutWindow = win
+  appWindows.add(win)
+  revealWhenReady(win)
+
+  // Its own listener, beside the main window's single slot.
+  const stopThemeWatch = onThemeChange((theme) => {
+    if (win.isDestroyed()) return
+    win.setBackgroundColor(popOutBackgroundColor(theme))
+    const overlay = popOutTitleBarOverlay(theme)
+    if (overlay) win.setTitleBarOverlay(overlay)
+  })
+  win.on('closed', () => {
+    stopThemeWatch()
+    appWindows.delete(win)
+    if (popOutWindow === win) popOutWindow = null
+    announcePopOut()
+  })
+
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', (event) => event.preventDefault())
+
+  if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
+    win.loadURL(`${process.env['ELECTRON_RENDERER_URL']}/pop-out.html`)
+  } else {
+    win.loadFile(join(__dirname, '../renderer/pop-out.html'))
+  }
+  announcePopOut()
+  return true
+}
+
+// show() alone. Electron documents that on Wayland focus() may show a notification or flash the
+// app icon and that moveTop() is not supported, so whether the window comes to the front is the
+// desktop's decision.
+function showPopOut(): void {
+  if (popOutWindow && !popOutWindow.isDestroyed()) popOutWindow.show()
+}
+
+function dockPopOut(): void {
+  if (popOutWindow && !popOutWindow.isDestroyed()) popOutWindow.close()
+}
+
+// The window startup opens in place of the main window when the database file is present and
+// unreadable (#1739). Resolves, with the window still open, once the operator has restored a
+// copy; quitting or closing it ends the app, so this never rejects. The file is then as it was
+// unless a restore failed, which can leave it changed with the original in the kept copy
+// (tests/main/services/dbStartupRecovery.test.ts).
+// It follows the operating system's theme: this runs before startup reads the saved theme.
+// `afterEndedRestore`: the window opened for the marker of a restore that ended a recovery
+// on an earlier launch, and also resolves when the operator chooses the file as it is.
+function recoverUnreadableDatabase(
+  dbPath: string,
+  afterEndedRestore: boolean
+): Promise<BrowserWindow> {
+  return new Promise((resolve) => {
+    const osTheme = (): 'dark' | 'light' => (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
+    const win = new BrowserWindow({
+      ...recoveryWindowOptions(osTheme()),
+      ...(process.platform === 'linux' || process.platform === 'win32'
+        ? { icon: join(__dirname, '../../resources/icon.png') }
+        : {}),
+      webPreferences: {
+        preload: join(__dirname, '../preload/index.js'),
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        webviewTag: false
+      }
+    })
+    revealWhenReady(win)
+
+    let restored = false
+    const start = (
+      logCode: 'db.startup_restored' | 'db.startup_readable' | 'db.startup_started_as_is'
+    ): void => {
+      restored = true
+      logger.info('db', logCode)
+      // registerIpcHandlers registers these channels again, as refusals.
+      for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel)
+      resolve(win)
+    }
+    const handlers = dbRecoveryHandlers(dbPath, {
+      recovery: createUnreadableDatabaseRecovery(
+        dbPath,
+        (step, err) => {
+          const { errorCode, error } = startupRecoveryFailure(step, err)
+          logger.warn('db', 'db.startup_recovery_failed', { errorCode: code(errorCode) }, error)
+        },
+        afterEndedRestore
+      ),
+      afterEndedRestore,
+      openPath: (path) => shell.openPath(path),
+      homeDir: app.getPath('home'),
+      onRestored: () => start('db.startup_restored'),
+      onReadable: () => start('db.startup_readable'),
+      onStartedAsIs: () => start('db.startup_started_as_is'),
+      quit: () => app.quit()
+    })
+    registerHandlers(handlers)
+
+    const followOsTheme = (): void => {
+      win.setBackgroundColor(recoveryWindowOptions(osTheme()).backgroundColor as string)
+      const overlay = recoveryTitleBarOverlay(osTheme())
+      if (overlay) win.setTitleBarOverlay(overlay)
+    }
+    nativeTheme.on('updated', followOsTheme)
+    // Closed with nothing restored, the window is the operator quitting. After a restore it
+    // stays until the main window opens, so its close cannot leave the app with no window.
+    // A quit still closes it: refusing that close would cancel the quit.
+    let quitting = false
+    const noteQuit = (): void => {
+      quitting = true
+    }
+    app.on('before-quit', noteQuit)
+    win.on('close', (event) => {
+      if (restored && !quitting) event.preventDefault()
+    })
+    win.on('closed', () => {
+      app.off('before-quit', noteQuit)
+      nativeTheme.off('updated', followOsTheme)
+      if (!restored) app.quit()
+    })
+
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    win.webContents.on('will-navigate', (event) => event.preventDefault())
+
+    if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
+      win.loadURL(`${process.env['ELECTRON_RENDERER_URL']}/recovery.html`)
+    } else {
+      win.loadFile(join(__dirname, '../renderer/recovery.html'))
+    }
+  })
 }
 
 // Bring the existing window to the foreground (used when a deep link arrives).
@@ -396,10 +647,13 @@ function registerProtocolClient(): void {
 app.on('web-contents-created', (_event, contents) => {
   if (contents.getType() !== 'webview') return
   const partition = webviewPartitionOf(contents)
+  attachedUrls.bind(contents)
   contents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  blockedRequests.watchGuest(contents)
   if (partition === WAYBACK_PARTITION) {
     contents.setWebRTCIPHandlingPolicy(webRtcPolicyFor(getSettings().egress))
   }
+  forwardGuestFindPins(contents)
   // The stored-page viewer closes its link menu on a press in the guest (#1708).
   if (partition === MHTML_PARTITION) forwardGuestMouseDown(contents)
   if (webviewPolicyFor(partition)?.allowSubsequentNavigation === false) {
@@ -532,11 +786,31 @@ if (!gotSingleInstanceLock) {
         packaged: app.isPackaged
       })
 
+      // A file that is present and is not a database never reaches initDatabase, which
+      // would migrate an empty schema into it (#1739). A missing file is a first launch.
+      const dbPath = join(userDataPath, 'birdbrain.db')
+      let recoveryWindow: BrowserWindow | null = null
+      const startupState = startupDatabaseState(dbPath)
+      if (startupState === 'unreadable') {
+        logger.warn('db', 'db.startup_unreadable')
+        recoveryWindow = await recoverUnreadableDatabase(dbPath, false)
+      } else if (startupState === 'restore_ended') {
+        // A restore that ended a recovery can leave a file that passes the check.
+        logger.warn('db', 'db.startup_restore_ended_earlier')
+        recoveryWindow = await recoverUnreadableDatabase(dbPath, true)
+      }
+
       // Awaited: initDatabase takes the pre-migration snapshot (#413) before it
       // migrates, and the snapshot is an async online backup.
-      await initDatabase(join(userDataPath, 'birdbrain.db'))
+      await initDatabase(dbPath)
       // Before anything opens a persona session, so an orphan's folder can go.
       removeOrphanedPartitions(userDataPath)
+      // Before any launch, so every throwaway browser profile found is an earlier run's. One a
+      // browser still holds stays, and the check it returns backs state 13.
+      const checkLeftoverBrowsers = sweepLaunchedBrowsersAtStartup(
+        userDataPath,
+        app.getPath('sessionData')
+      )
       initSettings(userDataPath)
       initInstallationId(userDataPath)
       // Splitting this into a second entry is the cost of initialising the
@@ -565,6 +839,10 @@ if (!gotSingleInstanceLock) {
         initStorage(defaultCapturesDir)
       }
 
+      // The temp roots earlier self-tests left (#1183). Before the capture
+      // server, so no self-test can be running. It removes no case.
+      sweepPipelineSelfTestResidue()
+
       // Seed the bundled demonstration case (#405). Strictly after the storage
       // root and the signing key, because it imports a real Case Archive and
       // signs an import custody entry for it; awaited so the case exists before
@@ -591,6 +869,17 @@ if (!gotSingleInstanceLock) {
       // from a backfill pass, so running first would leave the Case the tour is
       // about waiting for the second launch to get them.
       await runExhibitBackfill({ toolVersion: app.getVersion() })
+      // Imported rows left naming the Case folder (#1610). After storage init for
+      // the reason the backfill above gives; it changes only row paths.
+      runImportedPathRepair()
+      // A deleted pin's note in a Case nobody shared, kept only so Undo can bring it back within
+      // the sitting (#2538). After the signing key, which re-signs the emptied rows, and before
+      // the sync service, which offers rows to members.
+      emptyUnsharedDeletedPinText()
+      // Each of this installation's pins from before #2540 gets its Note, which holds its text.
+      // After the signing key, which signs the Notes, and before the sync service, which offers
+      // them; a migration cannot do it, because migrations run before the key loads.
+      writeOwnPinNotes()
 
       // Build the Selector Lifecycle. Its emitter broadcasts rematched events
       // to every renderer; injecting via factory keeps Electron out of the
@@ -613,30 +902,36 @@ if (!gotSingleInstanceLock) {
       // these callbacks so the service itself stays Electron-free.
       const sessionService = createSessionService({
         emitSessionChange: (payload) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            sendEvent(mainWindow.webContents, IPC_CHANNELS.SESSION_STATE_CHANGED, payload)
-          }
+          sendToAppWindows(IPC_CHANNELS.SESSION_STATE_CHANGED, payload)
+          launchedBrowserService?.sessionChanged()
         },
-        emitExtensionConnection: (connected) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            sendEvent(mainWindow.webContents, IPC_CHANNELS.EXTENSION_CONNECTION, { connected })
-          }
-        }
+        emitExtensionConnection: (connected, version) => {
+          sendToAppWindows(IPC_CHANNELS.EXTENSION_CONNECTION, {
+            connected,
+            version,
+            appVersion: app.getVersion()
+          })
+        },
+        // A Capture Session that stops closes its launched browser (D20).
+        onSessionEnded: () => launchedBrowserService?.sessionEnded()
       })
 
       // The Capture Lifecycle admits every extension route into a case, so it
       // holds the session (Active Case, capture count) and broadcasts capture
       // activity to the (lazily created) main window the way the recapture
       // service below does.
+      // One feed for capture activity, whoever reports it: the lifecycle's admission events and
+      // the recapture queue's job events.
+      const emitCaptureActivity = (event: CaptureEvent): void => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          sendEvent(mainWindow.webContents, IPC_CHANNELS.CAPTURE_ACTIVITY, event)
+        }
+      }
       const captureLifecycle = createCaptureLifecycle({
         selectorLifecycle,
         enqueueTimestamp: (captureId) => timestampWorker.enqueue(captureId),
         sessionService,
-        emitCaptureEvent: (event) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            sendEvent(mainWindow.webContents, IPC_CHANNELS.CAPTURE_ACTIVITY, event)
-          }
-        },
+        emitCaptureEvent: emitCaptureActivity,
         emitNewCapture: (capture) => {
           if (mainWindow && !mainWindow.isDestroyed()) {
             sendEvent(mainWindow.webContents, IPC_CHANNELS.NEW_CAPTURE, capture)
@@ -649,22 +944,55 @@ if (!gotSingleInstanceLock) {
       // (#1786). Not awaited: a delete that runs first recovers its own Case.
       void captureLifecycle.recoverPendingDeletes()
 
+      // One launched browser at a time, inside a Capture Session (#1831). Its clicked Captures
+      // go through the Capture Lifecycle's launched route (#1832).
+      launchedBrowserService = createLaunchedBrowserService({
+        session: sessionService,
+        sessionDataPath: app.getPath('sessionData'),
+        emitStatus: (status) => {
+          sendToAppWindows(IPC_CHANNELS.LAUNCHED_BROWSER_STATUS_CHANGED, status)
+          // The panel pops out to sit beside the browser, so it docks once the browser has gone.
+          if (status.state !== 'open' && status.state !== 'closing') dockPopOut()
+        },
+        captures: {
+          sink: captureLifecycle,
+          birdbrainVersion: resolveToolVersion(),
+          citationOf: (captureId, exhibitNumber) =>
+            getCapture(captureId)?.exhibitCitation ??
+            (exhibitNumber !== undefined ? String(exhibitNumber) : ''),
+          // The live Selector check (#2423) evaluates its patterns in the extraction process.
+          selectorCheck: { client: extractionProcess },
+          // Passive Captures (#600) go through the lifecycle's passive route, for a launch whose
+          // start dialog chose a passive rule.
+          passiveSink: captureLifecycle
+        },
+        shortcut: {
+          register: (accelerator, onPress) => globalShortcut.register(accelerator, onPress),
+          unregister: (accelerator) => globalShortcut.unregister(accelerator)
+        },
+        emitPickTab: () => sendToAppWindows(IPC_CHANNELS.LAUNCHED_BROWSER_PICK_TAB, null)
+      })
+
       // Background recapture queue (#recapture). Renders pages in a hidden window
       // and reuses the capture pipeline's observability events.
       const recaptureService = createRecaptureService({
         renderPage: renderPageInHiddenWindow,
         captureLifecycle,
-        emitEvent: (event) => {
+        emitEvent: emitCaptureActivity,
+        emitJob: (job) => {
           if (mainWindow && !mainWindow.isDestroyed()) {
-            sendEvent(mainWindow.webContents, IPC_CHANNELS.CAPTURE_ACTIVITY, event)
+            sendEvent(mainWindow.webContents, IPC_CHANNELS.RECAPTURE_JOB, job)
           }
         },
-        emitNewCapture: (capture) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            sendEvent(mainWindow.webContents, IPC_CHANNELS.NEW_CAPTURE, capture)
-          }
-        }
+        concurrency: resolveBackgroundWorkers(
+          process.env.BIRDBRAIN_BACKGROUND_WORKERS,
+          availableParallelism()
+        )
       })
+      // Before any IPC handler or the capture server can queue a job: a job an earlier session
+      // left running is marked stored when its Capture landed and interrupted when it did not,
+      // its queued jobs are held, and old stored rows go.
+      recaptureService.recoverStoredJobs()
 
       // Update-delivery service (notify/check-only). Broadcasts status transitions
       // to the renderer; reads the release channel + auto-check policy from settings.
@@ -723,15 +1051,28 @@ if (!gotSingleInstanceLock) {
         switchedOff: sharingSwitchedOff(process.env[E2E_SHARING_OFF_SWITCH], !app.isPackaged)
       })
 
+      // One VPN warning for the app and the extension popup, so a Case answered in either is not
+      // warned again in the other this run (#2060).
+      const vpnWarning = createVpnWarningService()
+
       // Register IPC handlers
       registerIpcHandlers({
+        vpnWarning,
         selectorLifecycle,
         captureLifecycle,
         recaptureService,
         updaterService,
         sessionService,
+        launchedBrowser: launchedBrowserService,
+        checkLeftoverBrowsers,
+        popOut: { open: openPopOut, show: showPopOut, dock: dockPopOut, isOpen: popOutIsOpen },
         sharingService,
-        enqueueExhibitTimestamp: (exhibitId) => timestampWorker.enqueueExhibit(exhibitId)
+        enqueueExhibitTimestamp: (exhibitId) => timestampWorker.enqueueExhibit(exhibitId),
+        onOperatorNameSet: () =>
+          runHeldSigningWork({
+            toolVersion: app.getVersion(),
+            processPendingTimestamps: () => timestampWorker.processPending()
+          })
       })
 
       // Start capture server and extension connection monitor. A failed bind
@@ -739,7 +1080,7 @@ if (!gotSingleInstanceLock) {
       // the extension has into a case, so a window opened without it would
       // present as ready to capture while silently receiving nothing.
       await startCaptureServer(
-        { selectorLifecycle, captureLifecycle, sessionService },
+        { selectorLifecycle, captureLifecycle, sessionService, vpnWarning },
         resolveCaptureServerPort(process.env[CAPTURE_SERVER_PORT_OVERRIDE], !app.isPackaged)
       )
       startExtensionConnectionCheck()
@@ -775,6 +1116,8 @@ if (!gotSingleInstanceLock) {
       const win = createWindow()
       setMainWindow(win)
       setLoggerWindow(win)
+      // destroy, not close: the recovery window refuses a close once it has restored.
+      recoveryWindow?.destroy()
 
       // Arm the updater once the window exists so status events have a target.
       updaterService.start()
@@ -854,8 +1197,9 @@ if (!gotSingleInstanceLock) {
           'A diagnostic log has been saved. You can attach it to a bug report — see the logs folder in your Birdbrain data directory.'
         )
       }
-      // Same reasoning as the uncaughtException handler above: exit, not quit,
-      // so before-quit does not clear the lock on a startup crash.
+      // Same reasoning as the uncaughtException handler above: mark the crash,
+      // then exit, not quit, so before-quit does not clear the lock.
+      markCrashed(sessionLogDir())
       app.exit(1)
     })
 
@@ -869,8 +1213,14 @@ if (!gotSingleInstanceLock) {
     // markCleanExit MUST run first and synchronously. Electron does not await
     // an async before-quit listener, so anything sequenced after `await
     // stopCaptureServer()` may never run — which would leave session.lock in
-    // place and make every ordinary quit look like a crash on next launch.
-    markCleanExit(join(process.env.BIRDBRAIN_USER_DATA || app.getPath('userData'), 'logs'))
+    // place and record every ordinary quit as unclean on next launch.
+    markCleanExit(sessionLogDir())
+    // Also before the first await, for the same reason: the launched browser is killed outright
+    // rather than asked to close.
+    launchedBrowserService?.killForQuit()
+    launchedBrowserService?.dispose()
+    // Refusals not yet in a line of their own (#898), written while the logger is still open.
+    blockedRequests.writePendingLines()
     disposeLogger()
 
     stopExtensionConnectionCheck()

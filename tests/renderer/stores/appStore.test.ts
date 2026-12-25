@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest'
-import type { FieldHit } from '@shared/types'
+import type { CaptureEvent, FieldHit } from '@shared/types'
 import { useAppStore } from '@renderer/stores/appStore'
 
 describe('appStore', () => {
@@ -7,6 +7,7 @@ describe('appStore', () => {
     useAppStore.setState({
       sessionActive: false,
       connectedToExtension: false,
+      extensionVersions: null,
       selectedCaptureId: null,
       selectedCaptureIds: new Set(),
       selectedNoteId: null,
@@ -18,7 +19,8 @@ describe('appStore', () => {
       activeTagFilters: [],
       tagFilteredCaptureIds: null,
       captureEvents: [],
-      captureStats: { successCount: 0, failCount: 0, skipCount: 0 }
+      captureStats: { successCount: 0, failCount: 0, skipCount: 0 },
+      captureTrail: []
     })
   })
 
@@ -29,6 +31,57 @@ describe('appStore', () => {
       expect(state.sessionActive).toBe(false)
       expect(state.connectedToExtension).toBe(false)
       expect(state.searchQuery).toBe('')
+    })
+  })
+
+  // Annotating holds only on the selected Capture's Screenshot tab (#2530).
+  describe('annotating', () => {
+    beforeEach(() => {
+      useAppStore.setState({ annotating: false, activeViewerTab: 'screenshot', viewerTabs: {} })
+    })
+
+    it('starts on the Screenshot tab of a selected Capture, and nowhere else', () => {
+      const { setAnnotating, selectCapture, setActiveViewerTab } = useAppStore.getState()
+      setAnnotating(true)
+      expect(useAppStore.getState().annotating).toBe(false)
+
+      selectCapture('cap-1')
+      setActiveViewerTab('page')
+      setAnnotating(true)
+      expect(useAppStore.getState().annotating).toBe(false)
+
+      setActiveViewerTab('screenshot')
+      setAnnotating(true)
+      expect(useAppStore.getState().annotating).toBe(true)
+      setAnnotating(false)
+      expect(useAppStore.getState().annotating).toBe(false)
+    })
+
+    it('ends when the tab changes, or when no Capture is selected', () => {
+      const { setAnnotating, selectCapture, setActiveViewerTab, setSelectedCaptureId } =
+        useAppStore.getState()
+      selectCapture('cap-1')
+      setAnnotating(true)
+      setActiveViewerTab('text')
+      expect(useAppStore.getState().annotating).toBe(false)
+
+      setActiveViewerTab('screenshot')
+      setAnnotating(true)
+      setSelectedCaptureId(null)
+      expect(useAppStore.getState().annotating).toBe(false)
+    })
+
+    it('carries on to the next Capture only when that one opens on its screenshot', () => {
+      const { setAnnotating, selectCapture, setActiveViewerTab } = useAppStore.getState()
+      selectCapture('cap-2')
+      setActiveViewerTab('links')
+      selectCapture('cap-1')
+      setAnnotating(true)
+
+      selectCapture('cap-3')
+      expect(useAppStore.getState().annotating).toBe(true)
+      selectCapture('cap-2')
+      expect(useAppStore.getState().annotating).toBe(false)
     })
   })
 
@@ -63,6 +116,165 @@ describe('appStore', () => {
       setViewerHit(hit)
       setViewerHit(hit)
       expect(useAppStore.getState().viewerHitOpening).toBe(before + 2)
+    })
+  })
+
+  describe('viewer tab per capture', () => {
+    const tab = () => useAppStore.getState().activeViewerTab
+
+    beforeEach(() => {
+      useAppStore.setState({ activeViewerTab: 'screenshot', viewerTabs: {} })
+    })
+
+    it('opens a capture that has not been viewed on the Screenshot tab', () => {
+      const { selectCapture, setActiveViewerTab } = useAppStore.getState()
+      selectCapture('cap-1')
+      setActiveViewerTab('wayback')
+      selectCapture('cap-2')
+      expect(tab()).toBe('screenshot')
+    })
+
+    it('reopens each capture on the tab it was left on', () => {
+      const { selectCapture, setSelectedCaptureId, followCaptureLink, setActiveViewerTab } =
+        useAppStore.getState()
+      selectCapture('cap-1')
+      setActiveViewerTab('wayback')
+      selectCapture('cap-2')
+      setActiveViewerTab('links')
+
+      setSelectedCaptureId('cap-1')
+      expect(tab()).toBe('wayback')
+      followCaptureLink('cap-2')
+      expect(tab()).toBe('links')
+      useAppStore.getState().goBackInTrail(new Set(['cap-1']))
+      expect(tab()).toBe('wayback')
+    })
+
+    // #1735: a link clicked in the Page or Links tab opens its Capture on that tab.
+    it.each(['page', 'links'] as const)(
+      'opens a followed capture that has not been viewed on the %s tab the link was in',
+      (source) => {
+        const { selectCapture, followCaptureLink, setActiveViewerTab } = useAppStore.getState()
+        selectCapture('cap-1')
+        setActiveViewerTab(source)
+        followCaptureLink('cap-2')
+        expect(useAppStore.getState().selectedCaptureId).toBe('cap-2')
+        expect(tab()).toBe(source)
+      }
+    )
+
+    it('returns to a capture opened from a link on the tab it opened on, with Back', () => {
+      const { selectCapture, followCaptureLink, setActiveViewerTab } = useAppStore.getState()
+      selectCapture('cap-1')
+      setActiveViewerTab('links')
+      followCaptureLink('cap-2')
+      followCaptureLink('cap-3')
+      useAppStore.getState().goBackInTrail(new Set(['cap-1', 'cap-2', 'cap-3']))
+      expect(useAppStore.getState().selectedCaptureId).toBe('cap-2')
+      expect(tab()).toBe('links')
+    })
+
+    it('reopens a capture opened from a link on the tab it opened on, from the list', () => {
+      const { selectCapture, followCaptureLink, setActiveViewerTab } = useAppStore.getState()
+      selectCapture('cap-1')
+      setActiveViewerTab('links')
+      followCaptureLink('cap-2')
+      selectCapture('cap-1')
+      selectCapture('cap-2')
+      expect(tab()).toBe('links')
+    })
+
+    it('keeps a tab chosen with nothing selected off every capture', () => {
+      const { selectCapture, setSelectedCaptureId, setActiveViewerTab } = useAppStore.getState()
+      setSelectedCaptureId(null)
+      setActiveViewerTab('text')
+      selectCapture('cap-1')
+      expect(tab()).toBe('screenshot')
+    })
+  })
+
+  // #1735, plan A3.
+  describe('link trail', () => {
+    const state = () => useAppStore.getState()
+
+    it('pushes the viewed Capture on a link click and selects the destination', () => {
+      state().selectCapture('a')
+      state().followCaptureLink('b')
+      state().followCaptureLink('c')
+
+      expect(state().selectedCaptureId).toBe('c')
+      expect(state().captureTrail).toEqual(['a', 'b'])
+    })
+
+    it('pushes nothing on a link to the viewed Capture or with none selected', () => {
+      state().followCaptureLink('a')
+      expect(state().selectedCaptureId).toBeNull()
+
+      state().selectCapture('a')
+      state().followCaptureLink('a')
+      expect(state().captureTrail).toEqual([])
+    })
+
+    it('drops a search hit on another Capture when a link click leaves it', () => {
+      state().selectCapture('a')
+      state().setViewerHit({ exhibitId: 'a', fieldId: 1 } as FieldHit)
+      state().followCaptureLink('b')
+
+      expect(state().viewerHit).toBeNull()
+    })
+
+    it('pops the trail on Back, selecting the Capture it came from', () => {
+      state().selectCapture('a')
+      state().followCaptureLink('b')
+      state().followCaptureLink('c')
+
+      state().goBackInTrail(new Set(['a', 'b', 'c']))
+      expect(state().selectedCaptureId).toBe('b')
+      expect(state().captureTrail).toEqual(['a'])
+
+      state().goBackInTrail(new Set(['a', 'b', 'c']))
+      expect(state().selectedCaptureId).toBe('a')
+      expect(state().captureTrail).toEqual([])
+    })
+
+    it('pops past a Capture deleted since it was pushed', () => {
+      state().selectCapture('a')
+      state().followCaptureLink('b')
+      state().followCaptureLink('c')
+
+      state().goBackInTrail(new Set(['a', 'c']))
+      expect(state().selectedCaptureId).toBe('a')
+      expect(state().captureTrail).toEqual([])
+    })
+
+    it('empties the trail and keeps the selection when every pushed Capture is gone', () => {
+      state().selectCapture('a')
+      state().followCaptureLink('b')
+
+      state().goBackInTrail(new Set(['b']))
+      expect(state().selectedCaptureId).toBe('b')
+      expect(state().captureTrail).toEqual([])
+    })
+
+    it('clears on any other selection', () => {
+      for (const select of [
+        () => state().selectCapture('x'),
+        () => state().setSelectedCaptureId('x')
+      ]) {
+        state().selectCapture('a')
+        state().followCaptureLink('b')
+        select()
+        expect(state().captureTrail).toEqual([])
+      }
+    })
+
+    // CaseWorkspace's reset on a Case change goes through setSelectedCaptureId(null).
+    it('clears on a Case change', () => {
+      state().selectCapture('a')
+      state().followCaptureLink('b')
+
+      state().setSelectedCaptureId(null)
+      expect(state().captureTrail).toEqual([])
     })
   })
 
@@ -214,6 +426,21 @@ describe('appStore', () => {
     it('sets connectedToExtension', () => {
       useAppStore.getState().setConnectedToExtension(true)
       expect(useAppStore.getState().connectedToExtension).toBe(true)
+    })
+
+    // #631: the connection event carries the versions the warning compares.
+    it('keeps the versions a connection reports, and drops them on a disconnection', () => {
+      const { setExtensionConnection } = useAppStore.getState()
+      setExtensionConnection({ connected: true, version: '0.9.2', appVersion: '0.9.4' })
+      expect(useAppStore.getState()).toMatchObject({
+        connectedToExtension: true,
+        extensionVersions: { version: '0.9.2', appVersion: '0.9.4' }
+      })
+      setExtensionConnection({ connected: false, version: null, appVersion: '0.9.4' })
+      expect(useAppStore.getState()).toMatchObject({
+        connectedToExtension: false,
+        extensionVersions: null
+      })
     })
   })
 
@@ -414,6 +641,154 @@ describe('appStore', () => {
       })
       const events = useAppStore.getState().captureEvents
       expect(events).toHaveLength(2)
+    })
+
+    // Slice 2 of docs/specs/2026-11-09-batch-capture-throughput-design.md (#2128).
+    describe('background jobs', () => {
+      const url = 'https://example.com/same'
+      const jobEvent = (jobId: string, type: CaptureEvent['type']): CaptureEvent => ({
+        type,
+        source: 'recapture',
+        url,
+        timestamp: new Date().toISOString(),
+        jobId,
+        batchId: 'batch-1'
+      })
+      const add = (event: CaptureEvent) => useAppStore.getState().addCaptureEvent(event)
+      const rows = () =>
+        useAppStore.getState().captureEvents.map(({ jobId, type }) => [jobId, type])
+
+      it('keeps one row per job, replaced by each of its events', () => {
+        add(jobEvent('job-a', 'queued'))
+        add(jobEvent('job-b', 'queued'))
+        expect(rows()).toEqual([
+          ['job-b', 'queued'],
+          ['job-a', 'queued']
+        ])
+
+        add(jobEvent('job-a', 'received'))
+        expect(rows()).toEqual([
+          ['job-a', 'received'],
+          ['job-b', 'queued']
+        ])
+      })
+
+      it('clears only its own row when two jobs for one address end', () => {
+        add(jobEvent('job-a', 'queued'))
+        add(jobEvent('job-b', 'queued'))
+        add(jobEvent('job-a', 'received'))
+        add(jobEvent('job-a', 'stored'))
+        expect(rows()).toEqual([
+          ['job-a', 'stored'],
+          ['job-b', 'queued']
+        ])
+
+        add(jobEvent('job-b', 'received'))
+        expect(rows()).toEqual([
+          ['job-b', 'received'],
+          ['job-a', 'stored']
+        ])
+        add(jobEvent('job-b', 'failed'))
+        expect(rows()).toEqual([
+          ['job-b', 'failed'],
+          ['job-a', 'stored']
+        ])
+      })
+
+      it('leaves a job row to an event with no job, and a row with no job to a job', () => {
+        // The enqueue-time exclusion skip is from the queue's source and names no job.
+        const noJob: CaptureEvent = {
+          type: 'received',
+          source: 'recapture',
+          url,
+          timestamp: new Date().toISOString()
+        }
+        add(jobEvent('job-a', 'received'))
+        add({ ...noJob, type: 'skipped', skipReason: 'Blacklisted: example.com' })
+        expect(rows()).toEqual([
+          [undefined, 'skipped'],
+          ['job-a', 'received']
+        ])
+
+        useAppStore.setState({ captureEvents: [noJob] })
+        add(jobEvent('job-b', 'stored'))
+        expect(rows()).toEqual([
+          ['job-b', 'stored'],
+          [undefined, 'received']
+        ])
+      })
+
+      it('keeps a running job in the feed past the cap, dropping the oldest other rows', () => {
+        const running = { ...jobEvent('job-a', 'received'), supersedesCaptureId: 'cap-a' }
+        add(jobEvent('job-a', 'queued'))
+        add(running)
+        for (let i = 0; i < 60; i++) {
+          add({ ...jobEvent(`job-b${i}`, 'queued'), url: `https://example.com/${i}` })
+        }
+
+        const events = useAppStore.getState().captureEvents
+        expect(events).toHaveLength(50)
+        expect(events).toContain(running)
+        expect(events.filter(({ type }) => type === 'queued').map(({ jobId }) => jobId)).toEqual(
+          Array.from({ length: 49 }, (_, i) => `job-b${59 - i}`)
+        )
+      })
+
+      it('drops the oldest running rows once the feed holds nothing else', () => {
+        for (let i = 0; i < 55; i++) {
+          add({ ...jobEvent(`job-${i}`, 'received'), url: `https://example.com/${i}` })
+        }
+        expect(useAppStore.getState().captureEvents.map(({ url }) => url)).toEqual(
+          Array.from({ length: 50 }, (_, i) => `https://example.com/${54 - i}`)
+        )
+      })
+
+      it('lets a received row that belongs to no job age out with the other rows', () => {
+        // The pipeline self-test emits 'received' and, when it fails, no terminal event.
+        const selfTest: CaptureEvent = {
+          type: 'received',
+          source: 'manual',
+          url: 'https://example.com/self-test',
+          timestamp: ''
+        }
+        add(selfTest)
+        for (let i = 0; i < 50; i++) {
+          add({ type: 'stored', source: 'auto', url: `https://example.com/${i}`, timestamp: '' })
+        }
+
+        const events = useAppStore.getState().captureEvents
+        expect(events).toHaveLength(50)
+        expect(events).not.toContain(selfTest)
+      })
+
+      it('keeps the event just added when every row in the feed is a running job', () => {
+        for (let i = 0; i < 50; i++) {
+          add({ ...jobEvent(`job-${i}`, 'received'), url: `https://example.com/${i}` })
+        }
+        const stored: CaptureEvent = {
+          type: 'stored',
+          source: 'auto',
+          url: 'https://example.com/other',
+          timestamp: ''
+        }
+        add(stored)
+
+        const events = useAppStore.getState().captureEvents
+        expect(events).toHaveLength(50)
+        expect(events[0]).toBe(stored)
+        expect(events.map(({ jobId }) => jobId)).not.toContain('job-0')
+        expect(useAppStore.getState().captureStats.successCount).toBe(1)
+      })
+
+      // A guard on the statistics for the type this slice adds, not a change to how they count.
+      it('leaves the capture statistics unchanged for a queued event', () => {
+        add(jobEvent('job-a', 'queued'))
+        expect(useAppStore.getState().captureStats).toEqual({
+          successCount: 0,
+          failCount: 0,
+          skipCount: 0
+        })
+      })
     })
 
     it('clears events and stats', () => {

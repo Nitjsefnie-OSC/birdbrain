@@ -7,15 +7,16 @@
 //   - a dirty working tree: the stamp must name a real commit, and on a clean
 //     tree `coverage:diff`'s working-tree scoring (#508) equals the committed
 //     diff CI measures;
-//   - a Node major other than 20: Electron's postinstall breaks silently on
-//     24, and a non-interactive shell does not activate mise (CLAUDE.md "Run
-//     everything on Node 20").
+//   - a Node major other than 24: the toolchain and Electron's test runtime
+//     share that major, and a non-interactive shell does not activate mise
+//     (CLAUDE.md "Run everything on Node 24").
 // A block left by an earlier run is removed before either check, so a refusal
 // never leaves an older block at the documented path to paste.
 //
 // Steps, in order. Every step runs even after an earlier failure, so a failing
 // run still produces a complete, honest block (success-only emission would
 // recreate the incentive to claim success):
+//   bash scripts/check-working-plans.sh
 //   pnpm lint
 //   pnpm format:check        Prettier over the code folders; ESLint checks no formatting
 //   pnpm lint:boundaries
@@ -35,25 +36,42 @@
 // The block is written to .preflight/verification.md (gitignored) and belongs
 // in the PR body only: a committed block moves HEAD and is stale by construction.
 //
-// Usage: node scripts/preflight.mjs [--base <ref>] [--out <path>]
+// --carry is the instrument for ADR-0021. A run that finishes also writes
+// .preflight/verification.json, the record of what it measured. With --carry, when that
+// record passed at another commit and `git diff <base>...<that commit>` is byte-identical
+// to `git diff <base>...HEAD` (a clean merge of the base, or the same tree on another
+// lineage), no step runs: the recorded block is written again for HEAD, marked
+// `source=carried`, with a line naming the commit it was measured at and the diff hash.
+// When the diff differs or is empty, the record was scored against another base, or there is
+// no passing record, it says why and runs every step. A carried block says nothing ran on the
+// tree at HEAD: the required checks there are the precondition ADR-0021 names, and the
+// implementer's stop hook does not take a carried block for a run.
+//
+// Usage: node scripts/preflight.mjs [--base <ref>] [--out <path>] [--carry]
 
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL, URL } from 'node:url'
 
 export const BLOCK_VERSION = 1
-export const REQUIRED_NODE_MAJOR = 20
+export const REQUIRED_NODE_MAJOR = 24
 export const DEFAULT_OUT = join('.preflight', 'verification.md')
 
 const parseArgs = (argv) => {
-  const args = { base: process.env.COVERAGE_DIFF_BASE || 'origin/main', out: DEFAULT_OUT }
+  const args = {
+    base: process.env.COVERAGE_DIFF_BASE || 'origin/main',
+    out: DEFAULT_OUT,
+    carry: false
+  }
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--base') args.base = argv[(i += 1)]
     else if (argv[i] === '--out') args.out = argv[(i += 1)]
+    else if (argv[i] === '--carry') args.carry = true
     else
       throw new Error(
-        `Unknown argument "${argv[i]}". Usage: preflight [--base <ref>] [--out <path>]`
+        `Unknown argument "${argv[i]}". Usage: preflight [--base <ref>] [--out <path>] [--carry]`
       )
   }
   return args
@@ -69,7 +87,7 @@ export const nodeVersionProblem = (version) => {
   return (
     `Node v${version} is not the pinned ${REQUIRED_NODE_MAJOR}.x. .nvmrc and .mise.toml pin it, ` +
     'but a non-interactive shell does not activate mise; run `mise exec -- pnpm preflight` ' +
-    'or `nvm use` first (CLAUDE.md "Run everything on Node 20").'
+    'or `nvm use` first (CLAUDE.md "Run everything on Node 24").'
   )
 }
 
@@ -113,12 +131,75 @@ export const summarizeDiffCoverage = (result) => {
   )
 }
 
-export const formatVerificationBlock = ({ sha, nodeVersion, base, mergeBase, steps }) => {
+// The record of a finished run sits beside its block: verification.md -> verification.json.
+export const recordPathFor = (outPath) => outPath.replace(/(\.md)?$/, '.json')
+
+const EMPTY_DIFF_SHA256 = createHash('sha256').update('').digest('hex')
+
+// sha256 of `git diff <base>...<sha>`, the pull request's authored content (ADR-0021). Git's
+// own diff of the stored bytes: a machine's external diff tool or textconv filter prints what
+// it likes, and can print two different changes alike.
+export const diffHash = (cwd, base, sha) =>
+  createHash('sha256')
+    .update(
+      execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', `${base}...${sha}`], {
+        cwd,
+        maxBuffer: 1024 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore']
+      })
+    )
+    .digest('hex')
+
+// Whether the recorded run still describes `head` against `base`. Returns the diff hash both
+// commits share, or the reason the record cannot be carried forward. Absence is a reason, never
+// a pass. The record's own scope is checked first: a run scored against another base, or
+// against a merge base the measured commit no longer has, never checked this diff.
+export const carryForward = (record, { head, base }, { hashAt, mergeBaseAt }) => {
+  if (!record) return { reason: 'no record of an earlier run' }
+  if (record.version !== BLOCK_VERSION || !/^[0-9a-f]{40}$/.test(record.sha ?? '')) {
+    return { reason: 'the record of the earlier run is not one this version wrote' }
+  }
+  if (record.status !== 'pass') return { reason: `the run at ${record.sha} did not pass` }
+  if (record.base !== base) {
+    return {
+      reason: `the run at ${record.sha} scored its diff against ${record.base}, not ${base}`
+    }
+  }
+  let measured
+  try {
+    if (mergeBaseAt(record.sha) !== record.mergeBase) {
+      return { reason: `${base} no longer meets ${record.sha} where the run scored its diff` }
+    }
+    measured = hashAt(record.sha)
+  } catch {
+    return { reason: `commit ${record.sha} is no longer in this repository` }
+  }
+  // Two empty diffs hash alike and say nothing about the code at either commit.
+  if (measured === EMPTY_DIFF_SHA256) {
+    return { reason: `the diff against ${base} is empty at ${record.sha}, so no content matches` }
+  }
+  if (measured !== hashAt(head)) {
+    return { reason: `the diff against the base changed since ${record.sha}` }
+  }
+  return { diffSha256: measured }
+}
+
+const readRecord = (path) => {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+export const formatVerificationBlock = ({ sha, nodeVersion, base, mergeBase, steps, carried }) => {
   const status = steps.some((step) => step.status === 'fail') ? 'fail' : 'pass'
   // The step list is collapsed under a plain-language summary line: the PR body's top layer
   // carries no commands, ids or figures (post-pr-body), and the block is pasted verbatim.
+  // A carried block is stamped with the head it now describes; `sha` stays the measured commit.
   const lines = [
-    `<!-- preflight v${BLOCK_VERSION} sha=${sha} status=${status} -->`,
+    `<!-- preflight v${BLOCK_VERSION} sha=${carried ? carried.head : sha} status=${status}` +
+      `${carried ? ' source=carried' : ''} -->`,
     '## Verification',
     '',
     '<details>',
@@ -128,6 +209,15 @@ export const formatVerificationBlock = ({ sha, nodeVersion, base, mergeBase, ste
       `\`${base}\` (merge base \`${mergeBase.slice(0, 9)}\`). Result: **${status}**.`,
     ''
   ]
+  if (carried) {
+    lines.push(
+      `Carried forward to \`${carried.head}\` without a new run (ADR-0021): ` +
+        `\`git diff ${base}...${sha}\` and \`git diff ${base}...${carried.head}\` are ` +
+        `byte-identical (sha256 \`${carried.diffSha256.slice(0, 12)}\`). The steps below ran at ` +
+        `\`${sha}\`; the required checks at \`${carried.head}\` are what cover the tree there.`,
+      ''
+    )
+  }
   for (const step of steps) {
     const result = step.status === 'skipped' ? 'skipped' : `${step.status} (exit ${step.exitCode})`
     lines.push(`- \`${step.command}\` - ${result}${step.detail ? ` - ${step.detail}` : ''}`)
@@ -206,10 +296,12 @@ const main = async () => {
   const cwd = process.cwd()
   const args = parseArgs(process.argv.slice(2))
   const outPath = resolve(cwd, args.out)
+  const recordPath = recordPathFor(outPath)
   const nodeVersion = process.versions.node
 
   // Clear any earlier block first: a refusal must not leave a pasteable block
-  // for a sha this run never checked.
+  // for a sha this run never checked. The record stays: it names the commit it measured,
+  // and only --carry reads it, against the diff at that commit.
   rmSync(outPath, { force: true })
 
   const problems = [dirtyTreeProblem(cwd), nodeVersionProblem(nodeVersion)].filter(Boolean)
@@ -220,6 +312,37 @@ const main = async () => {
   }
 
   const sha = git(cwd, 'rev-parse', 'HEAD').trim()
+  if (args.carry) {
+    const record = readRecord(recordPath)
+    const carried = carryForward(
+      record,
+      { head: sha, base: args.base },
+      {
+        hashAt: (commit) => diffHash(cwd, args.base, commit),
+        mergeBaseAt: (commit) =>
+          execFileSync('git', ['merge-base', args.base, commit], {
+            cwd,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore']
+          }).trim()
+      }
+    )
+    if (carried.reason) {
+      console.log(`preflight: not carried forward, ${carried.reason}; running every step`)
+    } else {
+      const block =
+        record.sha === sha
+          ? formatVerificationBlock(record)
+          : formatVerificationBlock({ ...record, carried: { head: sha, ...carried } })
+      mkdirSync(dirname(outPath), { recursive: true })
+      writeFileSync(outPath, block)
+      console.log(`\n${block}`)
+      console.log(
+        `preflight: no step ran; the block measured at ${record.sha} was written to ${args.out}.`
+      )
+      return
+    }
+  }
   let mergeBase
   try {
     mergeBase = git(cwd, 'merge-base', args.base, 'HEAD').trim()
@@ -244,6 +367,8 @@ const main = async () => {
     })
   }
 
+  const planCheck = fileURLToPath(new URL('./check-working-plans.sh', import.meta.url))
+  await run('bash', [planCheck], 'bash scripts/check-working-plans.sh')
   await run('pnpm', ['lint'], 'pnpm lint')
   await run('pnpm', ['format:check'], 'pnpm format:check')
   await run('pnpm', ['lint:boundaries'], 'pnpm lint:boundaries')
@@ -288,9 +413,15 @@ const main = async () => {
     )
   }
 
-  const block = formatVerificationBlock({ sha, nodeVersion, base: args.base, mergeBase, steps })
+  const measured = { sha, nodeVersion, base: args.base, mergeBase, steps }
+  const block = formatVerificationBlock(measured)
   mkdirSync(dirname(outPath), { recursive: true })
   writeFileSync(outPath, block)
+  const status = steps.some((step) => step.status === 'fail') ? 'fail' : 'pass'
+  writeFileSync(
+    recordPath,
+    JSON.stringify({ version: BLOCK_VERSION, status, ...measured }, null, 2) + '\n'
+  )
   console.log(`\n${block}`)
   console.log(
     `preflight: block written to ${args.out}; paste it as the PR body's Verification section.`

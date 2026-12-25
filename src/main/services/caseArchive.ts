@@ -14,6 +14,7 @@ import { dirname, join } from 'path'
 import {
   withTransaction,
   hasRowWithId,
+  isPinTable,
   ID_PROBE_TABLES,
   type ImportCtx
 } from '@main/services/db/core'
@@ -36,7 +37,12 @@ import {
   collectAnnotationsForCase,
   collectAnnotationPinsForCase,
   importAnnotationRows,
-  importAnnotationPinRows
+  importAnnotationPinRows,
+  writeImportedPinNotes,
+  collectExhibitAnnotationsForCase,
+  collectExhibitAnnotationPinsForCase,
+  importExhibitAnnotationRows,
+  importExhibitAnnotationPinRows
 } from '@main/services/annotations'
 import { getStorageRoot } from '@main/services/storage'
 import {
@@ -44,6 +50,7 @@ import {
   defaultCaptureStore,
   EXHIBIT_KIND_SUBDIRECTORIES,
   parseArtifactFilename,
+  splitArtifactFilename,
   STAGING_SUBDIRECTORY
 } from '@main/services/captureStore'
 import { getSettings } from '@main/services/settings'
@@ -100,6 +107,36 @@ import type {
   CaseArchiveCounts
 } from '@shared/types'
 
+// 17 since manifest schema 8 (#2350, #2378): a chain may carry entries stamped
+// 8. A Birdbrain at version 8 to 16 stops at the first entry above its manifest
+// ceiling and checks that entry under the archive's own key only, so an entry
+// another member signed, inside an imported part of a re-exported Case, reads
+// as 'Invalid signature' instead of too old, and its import dialog offers the
+// tamper override (#1199, shape 1). The gate refuses instead. Nothing in the
+// archive changed shape, so an archive written before this bump imports as it
+// did.
+// 16 since selector match provenance (#1069, schema v46): data.json's
+// selectorMatches carry `matched_at` and `match_origin`, and the import keeps
+// both. A Birdbrain from before them drops both columns without an error, so
+// the imported match no longer says when or how it was found. The gate refuses
+// instead. An archive written before this bump imports with both NULL.
+// 15 since the Persona columns (#1498, schema v45): data.json's captures carry
+// `persona_id` and `persona_label`, copied as they are. A Birdbrain from before
+// them drops both columns without an error, so the imported row no longer
+// mirrors the Persona its signed entry names. The gate refuses instead.
+// 14 since link Capture provenance (ADR-0040, schema v44): data.json's
+// captures carry `linked_from_capture_id`, `linked_from_content_hash` and
+// `link_href`, and the import remaps `linked_from_capture_id`. A Birdbrain from
+// before them drops the three columns without an error, so a link Capture
+// loses the source the viewer and report show. The gate refuses instead.
+// 13 since the capture engine's columns and files (#1907 and #1925, schema
+// v43): data.json's captures carry `transaction_record_hash`, `pdf_hash`,
+// `inventory`, `scroll_to_load`, `bound_tls` and `bound_tls_absent`, and the
+// zip carries a Capture's Transaction Record as `files/<id>.warc.gz` and its
+// PDF as `files/<id>.pdf`. A Birdbrain from before them drops the six columns
+// without an error, and splits `<id>.warc.gz` at its last dot, so a Capture
+// whose id the import remaps keeps its Transaction Record under the source id.
+// The gate refuses instead.
 // 12 since id maps travel (#1017): the zip carries the id map of every import
 // on the exporter's chain that its Case holds, its own included, under
 // `import-id-maps/<idMapSha256>.json` as the canonical bytes that digest
@@ -174,7 +211,10 @@ import type {
 // anchor_json, which a pre-v27 import would silently drop. Bump this whenever a
 // Case Archive gains data an older release would silently discard or reject
 // opaquely.
-export const CASE_ARCHIVE_SCHEMA_VERSION = 12
+// 18 since annotations on image Exhibits (#2552, schema v49): data.json carries
+// `exhibitAnnotations` and `exhibitAnnotationPins`. A Birdbrain from before them
+// drops both keys without a word, so the gate refuses and asks for an update.
+export const CASE_ARCHIVE_SCHEMA_VERSION = 18
 
 export interface CaseArchiveData {
   case: Record<string, unknown>
@@ -189,6 +229,9 @@ export interface CaseArchiveData {
   captureFavorites: Record<string, unknown>[]
   annotations: Record<string, unknown>[]
   annotationPins: Record<string, unknown>[]
+  /** Annotations on image Exhibits (#2552). Absent on archives written before schemaVersion 18. */
+  exhibitAnnotations?: Record<string, unknown>[]
+  exhibitAnnotationPins?: Record<string, unknown>[]
   /**
    * Retired with AI analysis. Written empty, because releases from before the
    * retirement iterate this key unguarded on import and would throw on an
@@ -268,6 +311,8 @@ export function collectCaseData(caseId: string): CaseArchiveData {
     captureFavorites: captureRepo.collectCaptureFavoritesForCase(caseId),
     annotations: collectAnnotationsForCase(caseId),
     annotationPins: collectAnnotationPinsForCase(caseId),
+    exhibitAnnotations: collectExhibitAnnotationsForCase(caseId),
+    exhibitAnnotationPins: collectExhibitAnnotationPinsForCase(caseId),
     captureAnalyses: [],
     extractedData: extractedDataRepo.collectExtractedDataForCase(caseId),
     captureArchiveRefs: waybackRefRepo.collectWaybackRefsForCase(caseId),
@@ -305,9 +350,7 @@ const DERIVED_FILES_PREFIX = 'files/derived/'
 const ID_MAPS_PREFIX = `${IMPORT_ID_MAPS_DIRECTORY}/`
 
 function fileExt(path: string): string {
-  const base = path.split('/').pop() ?? path
-  const dot = base.lastIndexOf('.')
-  return dot === -1 ? '' : base.slice(dot)
+  return splitArtifactFilename(path.split('/').pop() ?? path).ext
 }
 
 function sha256(buf: Buffer): string {
@@ -1083,6 +1126,7 @@ export async function importCaseArchive(
     extracted_data: data.extractedData,
     capture_archive_refs: data.captureArchiveRefs,
     annotation_pins: data.annotationPins,
+    exhibit_annotation_pins: data.exhibitAnnotationPins ?? [],
     subjects: data.subjects ?? [],
     joints: data.joints ?? [],
     joint_spans: data.jointSpans ?? [],
@@ -1095,11 +1139,25 @@ export async function importCaseArchive(
     own_identifiers: data.ownIdentifiers ?? [],
     investigation_runs: data.investigationRuns ?? []
   }
+  // No export writes one: a pin is on a Capture or on an image, and the remap below would give both
+  // rows one new id (#2577).
+  const onCaptures = new Set(tableRows.annotation_pins.map((row) => row.id))
+  if (tableRows.exhibit_annotation_pins.some((row) => onCaptures.has(row.id))) {
+    throw new Error(
+      'Not a valid Birdbrain archive: one pin id on a Capture and on an image Exhibit'
+    )
+  }
+  // A pin and its Note keep one id (#2540), so an id of either is looked for in `notes` and among
+  // the pins, where hasRowWithId reads both pin tables: an earlier archive can carry a pin whose id
+  // is free among pins and taken in `notes`, by the Note that outlived the pin in another Case. The
+  // one map then moves the pin and its Note together.
+  const probed = (table: (typeof ID_PROBE_TABLES)[number]): readonly string[] =>
+    table === 'notes' || isPinTable(table) ? ['notes', 'annotation_pins'] : [table]
   for (const table of ID_PROBE_TABLES) {
     for (const row of tableRows[table]) {
       const oldId = row.id as string | undefined
       if (!oldId || idMap[oldId]) continue
-      if (hasRowWithId(table, oldId)) idMap[oldId] = randomUUID()
+      if (probed(table).some((t) => hasRowWithId(t, oldId))) idMap[oldId] = randomUUID()
     }
   }
   const mapId = (id: string): string => idMap[id] ?? id
@@ -1138,9 +1196,7 @@ export async function importCaseArchive(
       if (base.length === 0 || base.includes('/') || base.includes('\\') || base.includes('..')) {
         throw new Error('Not a valid Birdbrain archive: malformed file entry name')
       }
-      const dot = base.lastIndexOf('.')
-      const oldId = dot === -1 ? base : base.slice(0, dot)
-      const ext = dot === -1 ? '' : base.slice(dot)
+      const { stem: oldId, ext } = splitArtifactFilename(base)
       let subdir = ''
       if (isPooled) subdir = STAGING_SUBDIRECTORY
       else if (isExhibit) {
@@ -1325,11 +1381,17 @@ function insertImportedRows(
   selectorRepo.importSelectorRows(data.selectors, ctx)
   selectorRepo.importSelectorMatchRows(data.selectorMatches, ctx)
   captureRepo.importCaptureFavoriteRows(data.captureFavorites, ctx)
-  importAnnotationRows(data.annotations, ctx)
+  importAnnotationRows(data.annotations, data.annotationPins, ctx)
   importAnnotationPinRows(data.annotationPins, ctx)
+  // After the Exhibits, whose image rows they name. Absent before schemaVersion 18.
+  const imagePins = data.exhibitAnnotationPins ?? []
+  importExhibitAnnotationRows(data.exhibitAnnotations ?? [], imagePins, ctx)
+  importExhibitAnnotationPinRows(imagePins, ctx)
   extractedDataRepo.importExtractedDataRows(data.extractedData, ctx)
   waybackRefRepo.importWaybackRefRows(data.captureArchiveRefs, ctx)
   noteRepo.importNoteRows(data.notes, ctx)
+  // After the notes, so a pin whose Note the archive carries keeps that Note (#2540).
+  writeImportedPinNotes(newCaseId)
   // Strictly after the notes, whose rows note_tags has a foreign key onto. An
   // archive written before schemaVersion 4 carries no key at all (#391).
   tagRepo.importNoteTagRows(data.noteTags ?? [], ctx)

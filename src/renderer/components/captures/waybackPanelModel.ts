@@ -21,6 +21,23 @@ export const WAYBACK_DISCLOSURE_HINT = 'Looking up this URL discloses it to arch
 export const WAYBACK_NONEVIDENCE_HINT =
   'Loaded live from archive.org; not captured, hashed or stored in this case. ' +
   'Pinning records the reference only.'
+// On the count of refused requests (#898). The host it names is the Wayback partition's one
+// allowed request host in src/main/webviewPolicy.ts.
+export const WAYBACK_BLOCKED_HINT =
+  'Birdbrain blocks requests from this snapshot to any host but web.archive.org. ' +
+  "Some are the archive's own banner and analytics. " +
+  'A count does not show that the archived page is missing anything.'
+
+/**
+ * The compare line's count of the requests Birdbrain refused for the snapshot on screen (#898).
+ * It names what Birdbrain did and nothing about the page, and says "so far" while the page loads.
+ */
+export function blockedRequestsLabel(count: number, loading: boolean): string {
+  const requests = count === 1 ? 'request' : 'requests'
+  return loading
+    ? `Birdbrain has blocked ${count} ${requests} so far`
+    : `Birdbrain blocked ${count} ${requests}`
+}
 
 const DAY_MS = 86_400_000
 
@@ -87,6 +104,15 @@ export function formatUtcTime(iso: string): string {
   const date = new Date(ms)
   const pad = (n: number): string => String(n).padStart(2, '0')
   return `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`
+}
+
+/**
+ * The compare view's date and time with the zone named, for capture times shown outside the
+ * compare view too (#1051). An unparseable value comes back as stored rather than as nothing.
+ */
+export function formatUtcTimestamp(iso: string): string {
+  const date = formatUtcDate(iso)
+  return date ? `${date} ${formatUtcTime(iso)} UTC` : iso
 }
 
 export function monthLabel(year: number, month: number): string {
@@ -224,6 +250,8 @@ export function buildWaybackList({
   }
 }
 
+const NOT_LOOKED_UP = 'Not looked up yet'
+
 /** `12 snapshots · closest 2d 3h before capture`, or the state before a lookup. */
 export function summaryLine(input: {
   snapshots: WaybackSnapshot[]
@@ -231,7 +259,7 @@ export function summaryLine(input: {
   captureTimestamp: string
   hasResult: boolean
 }): string {
-  if (!input.hasResult) return 'Not looked up yet'
+  if (!input.hasResult) return NOT_LOOKED_UP
   const count = input.snapshots.length
   if (count === 0) return 'No snapshots found'
   const closest = input.closestIndex !== null ? input.snapshots[input.closestIndex] : undefined
@@ -240,13 +268,17 @@ export function summaryLine(input: {
   return delta ? `${count} ${plural} · closest ${delta}` : `${count} ${plural}`
 }
 
-/** `12 snapshots total · 4 in range · checked 2 min ago`. */
+/** `12 snapshots total · 4 in range · checked 2 min ago`, or the state before a lookup. */
 export function footerLine(input: {
   totalCount: number
   inRangeCount: number
   checkedAt: string | null
   now: number
+  hasResult: boolean
 }): string {
+  // Before a lookup the counts are an empty list's, and "0 snapshots total" would read as
+  // archive.org holding nothing for a URL nobody has asked it about (#889).
+  if (!input.hasResult) return NOT_LOOKED_UP
   const head = `${input.totalCount} snapshot${input.totalCount === 1 ? '' : 's'} total · ${
     input.inRangeCount
   } in range`

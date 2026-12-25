@@ -1,6 +1,7 @@
 import { resolve } from 'path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
+import babel from '@rolldown/plugin-babel'
 import tailwindcss from '@tailwindcss/vite'
 import { noInlinedFonts } from './scripts/no-inlined-fonts'
 import { reactCompilerBabel } from './scripts/react-compiler'
@@ -82,10 +83,20 @@ export default defineConfig({
       // subset as a data: URI, which `font-src 'self'` then blocked (#512). The
       // app loads from the local filesystem, so the extra request costs
       // nothing measurable and the CSP stays as strict as it was.
-      assetsInlineLimit: 0
+      assetsInlineLimit: 0,
+      // The main window's page, the Capture Session pop-out's (#1831), and the startup
+      // recovery window's (#1739).
+      rollupOptions: {
+        input: {
+          index: resolve('src/renderer/index.html'),
+          popOut: resolve('src/renderer/pop-out.html'),
+          recovery: resolve('src/renderer/recovery.html')
+        }
+      }
     },
     plugins: [
-      react({ babel: reactCompilerBabel(__dirname) }),
+      react(),
+      babel(reactCompilerBabel(__dirname)),
       tailwindcss(),
       strictProdCsp,
       noInlinedFonts

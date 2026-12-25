@@ -12,7 +12,7 @@ import { Sidebar } from '@renderer/components/layout/Sidebar'
 import { MotionProvider } from '@renderer/lib/motion'
 import { Dashboard } from '@renderer/components/dashboard/Dashboard'
 import { useQuery } from '@tanstack/react-query'
-import { casesQueryOptions } from '@renderer/lib/queries'
+import { casesQueryOptions } from '@renderer/lib/api/cases'
 import {
   NewCaseWizard,
   validateNewCaseSearch
@@ -28,16 +28,22 @@ import { CaseSettingsRoute } from '@renderer/routes/cases/$caseId/settings'
 import { NotesOverview } from '@renderer/components/notes/NotesOverview'
 import { SignalsOverview } from '@renderer/components/signals/SignalsOverview'
 import { DataExplorer } from '@renderer/components/dashboard/cases/DataExplorer'
-import { SettingsView } from '@renderer/components/settings/SettingsView'
+import { SettingsView, type SettingsSection } from '@renderer/components/settings/SettingsView'
 import { useSessionRestore } from '@renderer/hooks/useSessionRestore'
 import { useCommandPalette } from '@renderer/hooks/useCommandPalette'
 import { CommandPalette } from '@renderer/components/layout/CommandPalette'
 import { OnboardingTour } from '@renderer/components/onboarding/OnboardingTour'
+import { ShareCoachMark } from '@renderer/components/onboarding/ShareCoachMark'
+import { LeftoverBrowserNotice } from '@renderer/components/launchedBrowser/LeftoverBrowserNotice'
+import { StartDialog } from '@renderer/components/launchedBrowser/StartDialog'
+import { StopSessionDialog } from '@renderer/components/launchedBrowser/StopSessionDialog'
+import { TabPicker } from '@renderer/components/launchedBrowser/TabPicker'
 import { AppToaster } from '@renderer/components/ui'
 import { ErrorBoundary } from '@renderer/components/ErrorBoundary'
 import { subscribeToMainLog } from '@renderer/lib/mainLogBridge'
 import { ReportProblemDialog } from '@renderer/components/diagnostics/ReportProblemDialog'
 import { CrashRecoveryPrompt } from '@renderer/components/diagnostics/CrashRecoveryPrompt'
+import { VpnWarningDialog } from '@renderer/components/status/VpnWarningDialog'
 
 const TanStackRouterDevtools = import.meta.env.DEV
   ? lazy(() =>
@@ -66,7 +72,7 @@ function RouteErrorComponent({ error, reset }: { error: unknown; reset: () => vo
       <div className="flex gap-2">
         <button
           onClick={reset}
-          className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent/90"
+          className="rounded-lg bg-accent-fill px-4 py-2 text-sm font-medium text-white hover:bg-accent-fill-hover"
         >
           Try Again
         </button>
@@ -142,7 +148,13 @@ const rootRoute = createRootRoute({
           </div>
           <CommandPalette />
           <OnboardingTour />
+          <LeftoverBrowserNotice />
+          <StartDialog />
+          <StopSessionDialog />
+          <TabPicker inPopOut={false} />
+          <ShareCoachMark />
           <CrashRecoveryPrompt />
+          <VpnWarningDialog />
           <ReportProblemDialog
             open={reportOpen}
             onOpenChange={setReportOpen}
@@ -167,10 +179,9 @@ const rootRoute = createRootRoute({
     return (
       <div className="flex h-full flex-col items-center justify-center gap-4">
         <h1 className="text-2xl font-semibold text-text-primary">Page Not Found</h1>
-        <p className="text-text-muted">The page you're looking for doesn't exist.</p>
         <button
           onClick={() => navigate({ to: '/' })}
-          className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent/90"
+          className="rounded-lg bg-accent-fill px-4 py-2 text-sm font-medium text-white hover:bg-accent-fill-hover"
         >
           Go to Dashboard
         </button>
@@ -204,14 +215,24 @@ const indexRoute = createRoute({
   errorComponent: RouteErrorComponent
 })
 
-// Settings
+// Settings. `section=egress` opens on the Egress setting, which "Set up a proxy" links to in
+// the VPN warning and in the launch dialog; `section=operator` opens on the operator name.
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings',
+  validateSearch: (search: Record<string, unknown>): { section?: SettingsSection } => ({
+    section:
+      search.section === 'egress' || search.section === 'operator' ? search.section : undefined
+  }),
   component: function SettingsPage() {
+    const { section } = settingsRoute.useSearch()
+    const navigate = settingsRoute.useNavigate()
     return (
-      <div className="p-[var(--d-pad)]">
-        <SettingsView />
+      <div className="h-full p-[var(--d-pad)]">
+        <SettingsView
+          section={section}
+          onSectionShown={() => void navigate({ search: {}, replace: true })}
+        />
       </div>
     )
   },

@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import type { Capture } from '@shared/types'
-import { notify } from '@renderer/lib/notify'
+import { copyDigest } from '@renderer/components/data/copy'
 
 /**
  * Puts a capture's SHA-256 on the clipboard, byte for byte as stored.
@@ -11,20 +11,14 @@ import { notify } from '@renderer/lib/notify'
  * names, in a report or in court — so the stored value is written unchanged,
  * and no display formatting stands between the two.
  *
+ * An empty or malformed stored value is handled as `copyDigest` states.
+ *
  * A plain function rather than a hook so the per-kind context-menu registry
  * (#701) can invoke it for whichever row was right-clicked, without mounting
  * anything per capture.
  */
-export async function copyCaptureHash(hash: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(hash)
-    notify.success('Copied SHA-256')
-  } catch (cause) {
-    // A denied clipboard permission rejects, and saying nothing reads as
-    // success — the operator would paste whatever was on the clipboard before
-    // and never know the digest was not it.
-    notify.error("Couldn't copy the SHA-256 to your clipboard", { cause })
-  }
+export function copyCaptureHash(hash: string): Promise<void> {
+  return copyDigest(hash, 'SHA-256')
 }
 
 /**
@@ -38,6 +32,6 @@ export function useCopyCaptureHash(capture: Capture | null): () => void {
   const hash = capture?.hash
 
   return useCallback(() => {
-    if (hash) void copyCaptureHash(hash)
+    if (hash !== undefined) void copyCaptureHash(hash)
   }, [hash])
 }

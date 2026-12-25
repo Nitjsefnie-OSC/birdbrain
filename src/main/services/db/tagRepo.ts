@@ -10,7 +10,11 @@ import type {
 } from '@shared/ipc'
 import { getDb, syncColumnValues, withTransaction, type ImportCtx } from '@main/services/db/core'
 import { UNDATED_TAG_CREATED_AT } from '@main/services/db/migrations'
-import { assertLiveReference, isLiveLocalRow } from '@main/services/db/workingRowRepo'
+import {
+  assertLiveReference,
+  importedRowCheck,
+  isLiveLocalRow
+} from '@main/services/db/workingRowRepo'
 import {
   allocateLocalVersion,
   deleteLocalRow,
@@ -571,9 +575,11 @@ export function importCaptureTagRows(rows: Record<string, unknown>[], ctx: Impor
        exhibit_id, tag_id, author_installation_id, version, deleted_at, row_signature
      ) VALUES (?, ?, ?, ?, ?, ?)`
   )
+  const inCase = importedRowCheck('exhibits', ctx, 'An archived tag application')
   for (const ct of rows) {
     const exhibitId = ctx.mapId(ct.capture_id as string)
     assertLiveReference('exhibit_tags', { exhibit_id: exhibitId }, 'An archived tag application')
+    inCase(exhibitId, 'Exhibit')
     insert.run(exhibitId, ctx.mapTag(ct.tag_id as string), ...syncColumnValues(ct))
   }
 }
@@ -586,11 +592,10 @@ export function importNoteTagRows(rows: Record<string, unknown>[], ctx: ImportCt
        note_id, tag_id, author_installation_id, version, deleted_at, row_signature
      ) VALUES (?, ?, ?, ?, ?, ?)`
   )
+  const inCase = importedRowCheck('notes', ctx, 'An archived tag application')
   for (const nt of rows) {
-    insert.run(
-      ctx.mapId(nt.note_id as string),
-      ctx.mapTag(nt.tag_id as string),
-      ...syncColumnValues(nt)
-    )
+    const noteId = ctx.mapId(nt.note_id as string)
+    inCase(noteId, 'Note')
+    insert.run(noteId, ctx.mapTag(nt.tag_id as string), ...syncColumnValues(nt))
   }
 }

@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react'
 import { queryOptions, useMutation, useQueryClient } from '@tanstack/react-query'
 import type { ExhibitVerification } from '@shared/types'
 import { queryKeys } from '@renderer/lib/api/keys'
+import { birdbrain } from '@renderer/lib/birdbrain'
 
 // The Exhibit model's read paths (ADR-0023, X36/X37). The renderer never
 // computes chain state: the inventory says what the Case holds and whether the
@@ -11,15 +12,25 @@ import { queryKeys } from '@renderer/lib/api/keys'
 export const exhibitInventoryQueryOptions = (caseId: string) =>
   queryOptions({
     queryKey: queryKeys.exhibitInventory(caseId),
-    queryFn: () => window.birdbrain.exhibits.inventory(caseId),
+    queryFn: () => birdbrain.exhibits.inventory(caseId),
     enabled: !!caseId
   })
 
 export const manifestSnapshotQueryOptions = (caseId: string) =>
   queryOptions({
     queryKey: queryKeys.manifestSnapshot(caseId),
-    queryFn: () => window.birdbrain.manifest.snapshot(caseId),
+    queryFn: () => birdbrain.manifest.snapshot(caseId),
     enabled: !!caseId
+  })
+
+// A stored image (#2551). Read on every open and dropped on close: it can be a 100 MB file, and
+// an answer kept by id could outlive the file it was read from.
+export const storedImageQueryOptions = (caseId: string, id: string) =>
+  queryOptions({
+    queryKey: queryKeys.storedImage(caseId, id),
+    queryFn: () => birdbrain.exhibits.readImage(caseId, id),
+    staleTime: 0,
+    gcTime: 0
   })
 
 export function useExhibitsMutations(caseId: string) {
@@ -30,8 +41,9 @@ export function useExhibitsMutations(caseId: string) {
   // invalidated because a Capture's verify persists `lastVerifiedStatus` on
   // its row — the same field the Overview's VerifyBar reads.
   const verify = useMutation<ExhibitVerification, unknown, string>({
-    mutationFn: (exhibitId) => window.birdbrain.exhibits.verify(caseId, exhibitId),
+    mutationFn: (exhibitId) => birdbrain.exhibits.verify(caseId, exhibitId),
     onSuccess: (result, exhibitId) => {
+      queryClient.resetQueries({ queryKey: queryKeys.captureMethodFactsAll })
       queryClient.setQueryData(queryKeys.exhibitVerification(caseId, exhibitId), result)
       queryClient.invalidateQueries({ queryKey: queryKeys.captures(caseId) })
       queryClient.invalidateQueries({ queryKey: queryKeys.exhibitInventory(caseId) })

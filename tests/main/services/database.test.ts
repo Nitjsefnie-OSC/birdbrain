@@ -3,9 +3,16 @@ import { copyFileSync, mkdtempSync, rmSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import Database from 'better-sqlite3'
-import { initDatabase, closeDatabase, getDb, LATEST_SCHEMA_VERSION } from '@main/services/db/core'
+import {
+  initDatabase,
+  closeDatabase,
+  getDb,
+  migrateFile,
+  LATEST_SCHEMA_VERSION
+} from '@main/services/db/core'
 import {
   listCases,
+  listAllCases,
   getCase,
   createCase,
   updateCase,
@@ -47,6 +54,7 @@ import {
   getSelectorCoverage,
   createSelector,
   matchSelectorAgainstCaptures,
+  matchSelectorsForCapture,
   listActiveSelectors,
   listSelectors,
   bulkCreateSelectors,
@@ -72,7 +80,9 @@ import {
   deleteExtractedDataForCapture
 } from '@main/services/db/extractedDataRepo'
 import { SELECTOR_ORIGINS, type SelectorOrigin } from '@shared/types'
+import { classifySelection } from '@shared/selectionKind'
 import { saveAnnotations, upsertPin } from '@main/services/annotations'
+import { initStorage } from '@main/services/storage'
 import { deleteRow, purgeArchived } from '@main/services/db/dbAdmin'
 import { windBackToV40 } from '../../helpers/windBackToV40'
 
@@ -177,6 +187,20 @@ describe('database', () => {
       expect(listCases()).toHaveLength(0)
     })
 
+    it('lists archived cases alongside active ones in listAllCases (#670)', () => {
+      const archived = createCase({ name: 'Archived' })
+      const active = createCase({ name: 'Active' })
+      updateCase({ id: archived.id, archived: true })
+      const listed = listAllCases().map(({ id, archived }) => ({ id, archived }))
+      expect(listed).toHaveLength(2)
+      expect(listed).toEqual(
+        expect.arrayContaining([
+          { id: archived.id, archived: true },
+          { id: active.id, archived: false }
+        ])
+      )
+    })
+
     it('returns undefined for non-existent case', () => {
       expect(getCase('nonexistent')).toBeUndefined()
     })
@@ -254,6 +278,44 @@ describe('database', () => {
       const rows = getCapturesByIds([a.id, 'missing', b.id, a.id])
       expect(rows.map((r) => r.id).sort()).toEqual([a.id, b.id].sort())
       expect(getCapturesByIds([])).toEqual([])
+    })
+
+    it('getCapturesByIds returns every row when the ids span several chunks (#692)', () => {
+      const inserted = getDb().transaction(() =>
+        Array.from({ length: 1201 }, (_, i) =>
+          insertCapture({
+            caseId,
+            url: `https://c${i}.com`,
+            title: `C${i}`,
+            hash: `h${i}`,
+            timestamp: 't'
+          })
+        )
+      )()
+      const ids = inserted.map(({ id }) => id)
+      // The first id repeated at the end lands in a later chunk than its first
+      // occurrence, and must still come back once.
+      const rows = getCapturesByIds([...ids, 'missing', ids[0]])
+      expect(rows).toHaveLength(1201)
+      expect(rows.map(({ id }) => id).sort()).toEqual([...ids].sort())
+      const byId = new Map(rows.map((row) => [row.id, row]))
+      expect(byId.get(ids[1200])?.url).toBe('https://c1200.com')
+    })
+
+    it('getCapturesByIds does not throw past the SQLite variable limit (#692)', () => {
+      const a = insertCapture({
+        caseId,
+        url: 'https://a.com',
+        title: 'A',
+        hash: 'h1',
+        timestamp: 't'
+      })
+      // 32766 is SQLITE_MAX_VARIABLE_NUMBER in the better-sqlite3 build; one
+      // IN list of this many placeholders fails with "too many SQL variables".
+      const missing = Array.from({ length: 40000 }, (_, i) => `missing-${i}`)
+      const ids = [...missing.slice(0, 20000), a.id, ...missing.slice(20000)]
+      const rows = getCapturesByIds(ids)
+      expect(rows.map(({ id }) => id)).toEqual([a.id])
     })
 
     it('setFavoriteMany is an idempotent SET in one transaction (#394)', () => {
@@ -870,9 +932,11 @@ describe('database', () => {
         timestamp: new Date().toISOString()
       })
       const sel = createSelector({ caseId: c.id, pattern: 'a\\.com', isRegex: true, label: 'test' })
-      matchSelectorAgainstCaptures(sel.id, [
-        { captureId: cap1.id, text: 'visit https://a.com today' }
-      ])
+      matchSelectorAgainstCaptures(
+        sel.id,
+        [{ captureId: cap1.id, text: 'visit https://a.com today' }],
+        'create'
+      )
 
       const cov = getSelectorCoverage(c.id)
       expect(cov.total).toBe(2)
@@ -883,6 +947,33 @@ describe('database', () => {
       const c = createCase({ name: 'Empty' })
       const cov = getSelectorCoverage(c.id)
       expect(cov).toEqual({ matched: 0, total: 0 })
+    })
+  })
+
+  // Both repo entry points at the production 200 ms budget, with the pattern and
+  // text of safeRegex.test.ts's timeout test: the evaluation outlives the budget,
+  // and the timeout writes no Persisted Match. Only row counts are asserted.
+  describe('selector matching when a regex times out', () => {
+    it('writes no selector_matches row for the timed-out Selector', () => {
+      const c = createCase({ name: 'Timeout Case' })
+      const cap = insertCapture({
+        caseId: c.id,
+        url: 'https://a.com',
+        title: 'A',
+        hash: 'timeout1',
+        timestamp: new Date().toISOString()
+      })
+      const text = 'a'.repeat(32)
+      const slow = createSelector({ caseId: c.id, pattern: '(a+)+b', isRegex: true })
+      // Shows matchSelectorsForCapture ran and writes rows for this Capture.
+      const control = createSelector({ caseId: c.id, pattern: 'aaa' })
+
+      matchSelectorAgainstCaptures(slow.id, [{ captureId: cap.id, text }], 'create')
+      expect(countOn('selector_matches', 'selector_id', slow.id)).toBe(0)
+
+      matchSelectorsForCapture(cap.id, c.id, text)
+      expect(countOn('selector_matches', 'selector_id', slow.id)).toBe(0)
+      expect(countOn('selector_matches', 'selector_id', control.id)).toBe(1)
     })
   })
 
@@ -952,6 +1043,46 @@ describe('database', () => {
       // Transaction should have rolled back — no selectors inserted for the valid case either.
       expect(listSelectors(c.id)).toHaveLength(0)
     })
+
+    it('refuses the whole batch when any pattern is empty or whitespace-only', () => {
+      const c = createCase({ name: 'Empty Bulk Case' })
+      expect(() =>
+        bulkCreateSelectors([
+          { caseId: c.id, pattern: 'ok' },
+          { caseId: c.id, pattern: '  ' }
+        ])
+      ).toThrow('A selector needs a pattern')
+      expect(listSelectors(c.id)).toHaveLength(0)
+    })
+  })
+
+  // An empty pattern is a substring of every text, so it would match every
+  // capture in the case (#877, #879).
+  describe('createSelector with an empty pattern', () => {
+    it.each(['', '   '])('refuses %j and writes no row', (pattern) => {
+      const c = createCase({ name: 'Empty Pattern Case' })
+      expect(() => createSelector({ caseId: c.id, pattern })).toThrow('A selector needs a pattern')
+      expect(listSelectors(c.id)).toHaveLength(0)
+    })
+  })
+
+  it('matches a capture of the host when the selection was a trailing-dot FQDN (#879)', () => {
+    const c = createCase({ name: 'Trailing Dot Case' })
+    const cap = insertCapture({
+      caseId: c.id,
+      url: 'https://example.com/x',
+      title: 'Example',
+      hash: 'fqdn1',
+      timestamp: new Date().toISOString()
+    })
+    const { value } = classifySelection('https://example.com./x')
+    const sel = createSelector({ caseId: c.id, pattern: value })
+    matchSelectorAgainstCaptures(
+      sel.id,
+      [{ captureId: cap.id, text: 'hosted on example.com' }],
+      'create'
+    )
+    expect(getSelectorCoverage(c.id).matched).toBe(1)
   })
 
   describe('getSelectorMatchesForExport', () => {
@@ -989,11 +1120,19 @@ describe('database', () => {
       })
       const otherSel = createSelector({ caseId: other.id, pattern: 'other' })
 
-      matchSelectorAgainstCaptures(sel.id, [
-        { captureId: cap1.id, text: 'example content' },
-        { captureId: cap2.id, text: 'another example here' }
-      ])
-      matchSelectorAgainstCaptures(otherSel.id, [{ captureId: otherCap.id, text: 'other' }])
+      matchSelectorAgainstCaptures(
+        sel.id,
+        [
+          { captureId: cap1.id, text: 'example content' },
+          { captureId: cap2.id, text: 'another example here' }
+        ],
+        'create'
+      )
+      matchSelectorAgainstCaptures(
+        otherSel.id,
+        [{ captureId: otherCap.id, text: 'other' }],
+        'create'
+      )
 
       const rows = getSelectorMatchesForExport(c.id)
       expect(rows).toHaveLength(2)
@@ -1005,6 +1144,16 @@ describe('database', () => {
       expect(rows[0].captureTitle).toBe('Page B')
       expect(rows[0].captureTimestamp).toBe('2026-01-02T00:00:00.000Z')
       expect(rows[1].captureUrl).toBe('https://example.com/a')
+      // The CSV is built from these rows alone, so it carries neither matched_at nor
+      // match_origin (#1069); the docs say so.
+      expect(Object.keys(rows[0]).sort()).toEqual([
+        'captureTimestamp',
+        'captureTitle',
+        'captureUrl',
+        'isRegex',
+        'selectorLabel',
+        'selectorPattern'
+      ])
       // Other case's match must not leak in.
       expect(rows.find((r) => r.captureUrl === 'https://other.com')).toBeUndefined()
     })
@@ -1027,8 +1176,8 @@ describe('database', () => {
       })
       const wanted = createSelector({ caseId: c.id, pattern: 'alpha' })
       const unwanted = createSelector({ caseId: c.id, pattern: 'beta' })
-      matchSelectorAgainstCaptures(wanted.id, [{ captureId: cap.id, text: 'alpha' }])
-      matchSelectorAgainstCaptures(unwanted.id, [{ captureId: cap.id, text: 'beta' }])
+      matchSelectorAgainstCaptures(wanted.id, [{ captureId: cap.id, text: 'alpha' }], 'create')
+      matchSelectorAgainstCaptures(unwanted.id, [{ captureId: cap.id, text: 'beta' }], 'create')
 
       expect(getSelectorMatchesForExport(c.id)).toHaveLength(2)
       const scoped = getSelectorMatchesForExport(c.id, wanted.id)
@@ -1047,7 +1196,7 @@ describe('database', () => {
         timestamp: '2026-01-01T00:00:00.000Z'
       })
       const foreign = createSelector({ caseId: other.id, pattern: 'alpha' })
-      matchSelectorAgainstCaptures(foreign.id, [{ captureId: cap.id, text: 'alpha' }])
+      matchSelectorAgainstCaptures(foreign.id, [{ captureId: cap.id, text: 'alpha' }], 'create')
 
       expect(getSelectorMatchesForExport(c.id, foreign.id)).toEqual([])
     })
@@ -1077,11 +1226,15 @@ describe('database', () => {
       const both = createSelector({ caseId: c.id, pattern: 'both' })
       const one = createSelector({ caseId: c.id, pattern: 'one' })
       createSelector({ caseId: c.id, pattern: 'none' })
-      matchSelectorAgainstCaptures(both.id, [
-        { captureId: cap0, text: 'both' },
-        { captureId: cap2, text: 'both' }
-      ])
-      matchSelectorAgainstCaptures(one.id, [{ captureId: cap1, text: 'one' }])
+      matchSelectorAgainstCaptures(
+        both.id,
+        [
+          { captureId: cap0, text: 'both' },
+          { captureId: cap2, text: 'both' }
+        ],
+        'create'
+      )
+      matchSelectorAgainstCaptures(one.id, [{ captureId: cap1, text: 'one' }], 'create')
 
       const matrix = getSelectorCaptureMatrix(c.id, 24)
 
@@ -1097,7 +1250,8 @@ describe('database', () => {
       const sel = createSelector({ caseId: c.id, pattern: 'all' })
       matchSelectorAgainstCaptures(
         sel.id,
-        caps.map((captureId) => ({ captureId, text: 'all' }))
+        caps.map((captureId) => ({ captureId, text: 'all' })),
+        'create'
       )
 
       // Newest two only: caps[4] and caps[3].
@@ -1111,7 +1265,7 @@ describe('database', () => {
       const other = createCase({ name: 'Matrix Other' })
       const [cap] = seedCaptures(other.id, 1)
       const foreign = createSelector({ caseId: other.id, pattern: 'x' })
-      matchSelectorAgainstCaptures(foreign.id, [{ captureId: cap, text: 'x' }])
+      matchSelectorAgainstCaptures(foreign.id, [{ captureId: cap, text: 'x' }], 'create')
 
       expect(getSelectorCaptureMatrix(c.id, 24)).toEqual({})
     })
@@ -2219,7 +2373,8 @@ describe('database', () => {
             .prepare('SELECT title FROM notes WHERE capture_id IS NULL ORDER BY title')
             .all() as Array<{ title: string }>
         ).map((n) => n.title)
-      ).toEqual(['Mine', 'Theirs'])
+      ).toEqual(['', 'Mine', 'Theirs'])
+      // The untitled one is the pin's Note (#2540).
       expect(getDb().prepare('SELECT * FROM deleted_captures').all()).toEqual([])
       // The other Capture keeps its rows.
       expect(countOn('annotations', 'capture_id', other.captureId)).toBe(2)
@@ -2278,8 +2433,16 @@ describe('database', () => {
         .prepare("UPDATE cases SET shared_at = '2026-10-01T00:00:00.000Z' WHERE id = ?")
         .run(shared.id)
 
-      expect(deleteCapture(viaDelete)).toBe(true)
-      expect(deleteRow('captures', { id: viaRow })).toBe(true)
+      // The pins' Notes there lose their link and are signed again, which reads a Shared Case's
+      // state for the next version.
+      const dir = mkdtempSync(join(tmpdir(), 'bb-moved-notes-'))
+      initStorage(dir)
+      try {
+        expect(deleteCapture(viaDelete)).toBe(true)
+        expect(deleteRow('captures', { id: viaRow })).toBe(true)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
 
       expect(moved.map((id) => getNote(id)?.captureId)).toEqual([viaDelete, viaRow])
       expect(countOn('notes', 'capture_id', viaDelete)).toBe(1)
@@ -2324,8 +2487,9 @@ describe('database', () => {
 })
 
 // The Case revision log a Capture delete writes in a Case nobody shared is the
-// one the foreign keys wrote before v41 (#1877): the same kinds and targets,
-// and the same counter increase.
+// one the foreign keys wrote before v41 (#1877): the same kinds and targets. Each of this
+// installation's signed notes is logged once more, for the signature made over its cleared link
+// (#2540).
 describe('a Capture delete in a Case never shared, against the v40 keys (#1877)', () => {
   let tempDir: string
 
@@ -2383,7 +2547,126 @@ describe('a Capture delete in a Case never shared, against the v40 keys (#1877)'
     deleteCapture(captureId)
     const byApp = { log: since(getDb(), appBefore), counter: counterOf(getDb()) - appBefore }
 
-    expect(byApp).toEqual(byKeys)
-    expect(byApp.log.map((row) => row.kind).sort()).toEqual(['exhibit', 'note', 'note'])
+    const once = (log: Logged[]): string[] => [
+      ...new Set(log.map(({ kind, target_id }) => `${kind} ${target_id}`))
+    ]
+    expect(once(byApp.log)).toEqual(once(byKeys.log))
+    // The pin's Note and the note titled Mine are signed; the other member's note is not ours.
+    expect(byKeys.log.map((row) => row.kind).sort()).toEqual(['exhibit', 'note', 'note', 'note'])
+    expect(byApp.counter).toBe(byKeys.counter + 2)
+    expect(byApp.log).toHaveLength(byApp.counter)
+  })
+})
+
+// Nothing keeps planner statistics current, so a database that carries them has its
+// queries planned for the size it was when they were taken.
+describe('planner statistics', () => {
+  let tempDir: string
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'bb-planner-statistics-'))
+  })
+
+  afterEach(() => {
+    closeDatabase()
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  const statisticsRows = (): number =>
+    (getDb().prepare('SELECT COUNT(*) AS n FROM sqlite_stat1').get() as { n: number }).n +
+    (getDb().prepare('SELECT COUNT(*) AS n FROM sqlite_stat4').get() as { n: number }).n
+
+  it('discards the statistics a database carries when it opens', async () => {
+    const dbPath = join(tempDir, 'app.db')
+    await initDatabase(dbPath)
+    createCase({ name: 'Case' })
+    getDb().exec('ANALYZE')
+    expect(statisticsRows()).toBeGreaterThan(0)
+    closeDatabase()
+
+    await initDatabase(dbPath)
+
+    expect(statisticsRows()).toBe(0)
+  })
+
+  // Two tables with no index between them, so the planner orders their join from its row
+  // estimates alone. Emptying the statistics tables leaves those estimates on the
+  // connection that had loaded them, and `ANALYZE sqlite_schema` does not clear them.
+  it('hands back a connection that plans as one that never read them', async () => {
+    const dbPath = join(tempDir, 'app.db')
+    await initDatabase(dbPath)
+    getDb().exec(`
+      CREATE TABLE probe_small (k TEXT);
+      CREATE TABLE probe_big (k TEXT);
+      INSERT INTO probe_small VALUES ('a'), ('b'), ('c');
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+      INSERT INTO probe_big SELECT 'k' || i FROM n;
+    `)
+    const plan = (): string[] =>
+      (
+        getDb()
+          .prepare('EXPLAIN QUERY PLAN SELECT 1 FROM probe_big b JOIN probe_small s ON s.k = b.k')
+          .all() as Array<{ detail: string }>
+      ).map(({ detail }) => detail)
+    const withoutStatistics = plan()
+    getDb().exec('ANALYZE')
+    expect(plan()).not.toEqual(withoutStatistics)
+    closeDatabase()
+
+    await initDatabase(dbPath)
+
+    expect(plan()).toEqual(withoutStatistics)
+  })
+
+  it('discards them from a file brought to the current schema for a restore', async () => {
+    const dbPath = join(tempDir, 'app.db')
+    await initDatabase(dbPath)
+    createCase({ name: 'Case' })
+    getDb().exec('ANALYZE')
+    closeDatabase()
+
+    await migrateFile(dbPath)
+
+    const file = new Database(dbPath, { readonly: true })
+    const rows = file
+      .prepare('SELECT (SELECT COUNT(*) FROM sqlite_stat1) + (SELECT COUNT(*) FROM sqlite_stat4)')
+      .pluck()
+      .get()
+    file.close()
+    expect(rows).toBe(0)
+  })
+
+  // The tables stay once ANALYZE has made them. While another connection holds the write
+  // lock, a write here would wait out the busy timeout and fail the open.
+  it('opens a database whose statistics tables are empty without writing to it', async () => {
+    const dbPath = join(tempDir, 'app.db')
+    await initDatabase(dbPath)
+    createCase({ name: 'Case' })
+    getDb().exec('ANALYZE')
+    closeDatabase()
+    await initDatabase(dbPath)
+    closeDatabase()
+    const writer = new Database(dbPath)
+    writer.exec('BEGIN IMMEDIATE')
+
+    try {
+      await initDatabase(dbPath)
+
+      expect(listCases()).toHaveLength(1)
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('adds no statistics tables to a database that has none', async () => {
+    const dbPath = join(tempDir, 'app.db')
+    await initDatabase(dbPath)
+    closeDatabase()
+
+    await initDatabase(dbPath)
+
+    expect(
+      getDb().prepare("SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_stat%'").all()
+    ).toEqual([])
   })
 })

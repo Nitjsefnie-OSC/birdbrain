@@ -1,7 +1,7 @@
 // Lens 1, triage routing. On an issue open or edit, ask Jev which triage label fits and whether
 // the issue is process work, and record the answer as `lens:` labels. Dispatch never reads them:
 // the frontier stays `ready-for-agent` and `queued` (ADR-0028). Observe only.
-// Plan: docs/plans/2026-09-25-jev-shadow-lenses.md. Record: docs/adr/0031.
+// Plan: https://github.com/thebristolsound/birdbrain/blob/3732deda582651e2e6f6a7b4ddeb757d9ce83d86/docs/plans/2026-09-25-jev-shadow-lenses.md. Record: docs/adr/0031.
 import { execFileSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
@@ -16,7 +16,7 @@ export const BODY_CAP = 7000
 export const QUESTIONS = {
   route: choice('Which triage label fits this issue?', {
     'ready-for-agent':
-      'Fully specified: acceptance criteria a reader could verify, a named way to prove the change works, the files or modules where work starts, and an explicit evidence-affecting call. An unattended coding agent could complete it.',
+      'Fully specified: acceptance criteria a reader could verify, a named way to prove the change works, and the files or modules where work starts. An unattended coding agent could complete it.',
     'ready-for-human':
       'Needs judgement, design, product decisions, credentials, external accounts, or discovery an unattended agent cannot do.',
     'needs-info': 'Cannot be worked until the reporter supplies missing facts.'

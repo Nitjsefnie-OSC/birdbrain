@@ -52,6 +52,74 @@ describe('mainLogBridge', () => {
     expect(toastFns.info).not.toHaveBeenCalled()
   })
 
+  it('does not toast a failed request, which the renderer surfaces itself', async () => {
+    const { subscribeToMainLog } = await import('@renderer/lib/mainLogBridge')
+    subscribeToMainLog()
+    listener?.({ ...entry('error'), source: 'ipc', code: 'ipc.request_threw' })
+    listener?.({ ...entry('warn'), id: 'a2', source: 'ipc', code: 'ipc.request_refused' })
+    expect(toastFns.error).not.toHaveBeenCalled()
+    expect(toastFns.warning).not.toHaveBeenCalled()
+  })
+
+  it('does not toast an imported row the startup repair could not fix', async () => {
+    const { subscribeToMainLog } = await import('@renderer/lib/mainLogBridge')
+    subscribeToMainLog()
+    listener?.({ ...entry('warn'), source: 'exhibits', code: 'exhibits.path_unrepaired' })
+    listener?.({ ...entry('warn'), id: 'a2', source: 'staging', code: 'staging.path_unrepaired' })
+    expect(toastFns.warning).not.toHaveBeenCalled()
+  })
+
+  it('does not toast an exhibit id the startup backfill could not confirm', async () => {
+    const { subscribeToMainLog } = await import('@renderer/lib/mainLogBridge')
+    subscribeToMainLog()
+    listener?.({ ...entry('warn'), source: 'exhibits', code: 'exhibits.renumber_unconfirmed_id' })
+    listener?.({
+      ...entry('warn'),
+      id: 'a2',
+      source: 'exhibits',
+      code: 'exhibits.thumbnail_unconfirmed_id'
+    })
+    expect(toastFns.warning).not.toHaveBeenCalled()
+  })
+
+  it('does not toast a failed background job, which the capture activity already shows', async () => {
+    const { subscribeToMainLog } = await import('@renderer/lib/mainLogBridge')
+    subscribeToMainLog()
+    listener?.({
+      ...entry('warn'),
+      source: 'backgroundRenderer',
+      code: 'backgroundRenderer.job_failed'
+    })
+    expect(toastFns.warning).not.toHaveBeenCalled()
+  })
+
+  it("does not toast a background job's unrecorded progress, since the job goes on", async () => {
+    const { subscribeToMainLog } = await import('@renderer/lib/mainLogBridge')
+    subscribeToMainLog()
+    listener?.({
+      ...entry('warn'),
+      source: 'backgroundRenderer',
+      code: 'backgroundRenderer.job_phase_failed'
+    })
+    expect(toastFns.warning).not.toHaveBeenCalled()
+  })
+
+  // With two workers the code is logged when one slot stops and the other still captures, so
+  // the notice says what failed, not that captures stopped.
+  it('toasts a stopped queue slot with wording that holds while a capture still runs', async () => {
+    const { subscribeToMainLog } = await import('@renderer/lib/mainLogBridge')
+    subscribeToMainLog()
+    listener?.({
+      ...entry('error'),
+      source: 'backgroundRenderer',
+      code: 'backgroundRenderer.job_queue_failed'
+    })
+    expect(toastFns.error).toHaveBeenCalledWith(
+      "Couldn't read or update the background capture queue",
+      expect.objectContaining({ id: 'm:backgroundRenderer:backgroundRenderer.job_queue_failed' })
+    )
+  })
+
   it('ignores renderer-originated entries so they do not toast twice', async () => {
     const { subscribeToMainLog } = await import('@renderer/lib/mainLogBridge')
     subscribeToMainLog()

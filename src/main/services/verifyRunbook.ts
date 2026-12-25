@@ -9,6 +9,7 @@
 // timestamp-authenticity claim (binary-PASS != runbook-PASS).
 
 import { DIGICERT_TRUSTED_ROOT_G4_SHA256 } from '@main/services/tsaTrust'
+import { GITHUB_RELEASES_URL } from '@shared/constants'
 import { EXPORT_ENTRY_REQUIRED_SCHEMA_VERSION } from '@shared/schemas'
 import { SHARED_CASE_ENTRY_TYPES, SHARED_CASE_SCHEMA_VERSION } from '@shared/verify'
 import {
@@ -19,10 +20,13 @@ import {
   capturePagePath,
   lineageChainPath,
   memberChainPath,
+  pdfPath,
   screenshotPath,
-  timestampTokenPath
+  timestampTokenPath,
+  transactionRecordPath
 } from '../../packages/evidence-package-layout/index'
 import {
+  KEY_COMPARISON,
   MEMBER_CHAINS_STEP,
   VERIFY_RECIPES,
   sentenceStart,
@@ -38,15 +42,61 @@ const ROOT = PACKAGE_ROOT_FILES
 
 // The entry types only a Shared Case writes, as code spans.
 const SHARED_CASE_TYPES = [...SHARED_CASE_ENTRY_TYPES].map((type) => `\`${type}\``).join(', ')
+const SHARED_CASE_TYPE_TEST = [...SHARED_CASE_ENTRY_TYPES]
+  .map((type) => `.type == "${type}"`)
+  .join(' or ')
 
 function runbookHeading(number: VerifyStepNumber): string {
   return `## Step ${number} — ${verifyStep(number).runbookTitle}`
 }
 
-export const VERIFY_RUNBOOK = `# Verifying this evidence package by hand
+// What one package needs from its verifier (ADR-0023), stated so a recipient
+// holding an older verifier learns it from the runbook rather than from a run.
+export interface VerifyRunbookVersions {
+  // The highest `schemaVersion` among the entries the package encloses.
+  requiredSchemaVersion: number
+  // MANIFEST_SCHEMA_VERSION of the build that wrote the package.
+  readerSchemaVersion: number
+  appVersion: string
+}
 
-This package can be re-verified by a third party **without running Birdbrain**,
-using only stock tools: \`sha256sum\`, \`openssl\`, and \`jq\`.
+// What one package holds that the runbook explains only where it is present, so a package
+// without it renders as before.
+export interface VerifyRunbookContents {
+  // At least one enclosed Capture's signed entry has method `launched-passive` (#600).
+  holdsPassiveCapture: boolean
+}
+
+// Ruling 47's wording and ruling 48's rule (#600), and the Capture Scope the design states
+// (docs/specs/2026-10-10-capture-engine-launched-browser-design.md, "Capture Methods
+// `launched` and `launched-passive`").
+const PASSIVE_CAPTURE_PARAGRAPH = `
+**Captures taken without a click.** At least one capture entry this package
+encloses has \`method: "launched-passive"\`. A Capture Session running in a
+browser Birdbrain launched took such a capture without a click, so it is never
+operator-witnessed. Its \`passiveRule\` names the rule that took it:
+\`"every-page"\` for every page that loads, or \`"selector-match"\` for pages a
+Selector matches. The entry names no Selector. Its Capture Scope is the launched
+browser: the entry states that boundary through its method, as one the capture
+engine enforced, not as an operator declaration.
+`
+
+export function buildVerifyRunbook(
+  { requiredSchemaVersion, readerSchemaVersion, appVersion }: VerifyRunbookVersions,
+  { holdsPassiveCapture }: VerifyRunbookContents
+): string {
+  return `# Verifying this evidence package by hand
+
+You can check this package **without running Birdbrain**, using \`sha256sum\`,
+\`openssl\` and \`jq\`. The checks show whether the files match the Manifest,
+whether each signed entry verifies under the key that applies to it, and whether
+a time-stamping authority (TSA) signed each token ${stepRef(6)} requires, once you have
+confirmed that authority's root by ${stepRef('6a')}. ${sentenceStart(stepRef(6))} requires the token of each
+timestamped exhibit that is active and in scope, and of each receipt stamp on a
+\`merge\` entry. The checks do not show that a page was genuine, and they do not
+constrain the Operator, who holds this installation's signing key (see Trust
+model). No step here binds \`${ROOT.report}\`, \`${ROOT.certification}\` or
+\`${ROOT.notes}\` beyond the unsigned index.
 
 ## One command — \`${ROOT.verifyScript}\`
 
@@ -69,7 +119,29 @@ step below can be run by hand, which is what the rest of this document is for.
 A package that encloses a signed selection reports the exhibits it deliberately
 leaves out as a single counted line. Run \`sh ${ROOT.verifyScript} -v\` to
 list them one by one.
-Read ${stepRef('6a')} before treating its PASS as proof of trusted time.
+Read ${stepRef('6a')} before you take its PASS to show that the authority signed a token.
+
+## Manifest schema version
+
+This package needs a verifier that reads manifest schema ${requiredSchemaVersion}. That is
+the highest \`schemaVersion\` of any entry it encloses, in \`${ROOT.manifest}\`, in
+\`${ROOT.exportEntry}\` and in any member or lineage chain. Birdbrain
+${appVersion} wrote this package, and that build reads manifest schema up to
+${readerSchemaVersion}.
+
+The standalone verifier, \`birdbrain-verify\`, prints \`RESULT: VERIFIER TOO OLD\`
+and exits 3 when it meets an entry from a newer schema than it reads. That
+result is not a tamper finding and not a pass: the verifier makes no integrity
+claim about the package either way. Builds of the verifier that read schema 2 or
+below predate the result. They reject an entry from a newer schema as malformed
+and print \`RESULT: FAIL\`, so on a package that needs schema 3 or above, a FAIL
+from such a build does not show tampering.
+
+Re-run with a verifier that reads manifest schema ${requiredSchemaVersion} or above.
+\`birdbrain-verify\` is built from the Birdbrain source with
+\`pnpm build:verifier\`, and reads manifest schema up to the
+\`MANIFEST_SCHEMA_VERSION\` in that source's \`src/shared/constants.ts\`. Birdbrain
+releases are published, each with its source, at ${GITHUB_RELEASES_URL}.
 
 ## Trust model (read first)
 
@@ -80,27 +152,37 @@ additionally carry an RSA \`signature\` over that hash.
 
 **Not every entry is signed.** Per-entry signing was added after the chain
 itself, so a case that predates it can contain \`schemaVersion\` 1 entries with
-no \`signature\` field. They are legitimate, and they are not silently accepted:
-what covers them is the recomputed entry hashes and chain linkage
-(${stepRef(3, 4)}) and any RFC 3161 timestamp appended later (${stepRef(6)}), not a
-signature. ${sentenceStart(stepRef(2))} does not apply to them. Identify them with:
+no \`signature\` field. They are legitimate, and they carry no signature of
+their own, so ${stepRef(2)} does not apply to them. Identify them with:
 
 \`\`\`sh
 jq -r 'select((.schemaVersion // 1) < 2) | "index \\(.index) \\(.type) — unsigned"' ${ROOT.manifest}
 \`\`\`
 
 A chain may go v1 → v2 as the tool was upgraded. It must never go **back**: a
-\`schemaVersion\` 1 entry appearing after a signed one is tampering, because
+\`schemaVersion\` 1 entry appearing after a signed one fails the package, because
 rewriting a signed entry as an unsigned one needs no private key. Birdbrain's
 verifier rejects that; a hand check should too.
 
 \`${ROOT.evidenceIndex}\` is an **unsigned convenience index**. Do not trust it on its
-own — its own integrity is established by re-deriving everything from the chain.
-The signing key (\`${ROOT.signingPublicKey}\`) is installation-local and is **not**
-an independent trust anchor; it defeats casual tampering. The independent anchor
-for *timestamped* captures is the RFC 3161 timestamp, verified in ${stepRef(6)}.
+own. ${sentenceStart(stepRef(5))} checks the exhibit files against hashes in the chain, not in this
+index, and no step here can re-derive the index's rows for \`${ROOT.report}\`,
+\`${ROOT.certification}\` or \`${ROOT.notes}\`.
 
-**Not every signed entry is signed by that key.** A case imported from a case
+The signing key belongs to the installation that wrote this package, and
+\`${ROOT.signingPublicKey}\` is its public half. A signature shows that whoever held
+the private key signed the entry. The Operator holds that key and can write a new
+chain that passes every step here.
+
+${KEY_COMPARISON}
+
+A Timestamp Token is the one check that does not rest on the Operator, once you
+have confirmed the authority's root by ${stepRef('6a')}: ${stepRef(6)} then shows the
+authority saw an exhibit's Content Hash no later than the time in the token. It
+dates that hash only, not the Manifest Entry or the chain around it. A receipt
+stamp, in a Shared Case, dates the Entry Hash of a \`merge\` entry instead.
+
+**Not every signed entry is signed by the enclosed key.** A case imported from a case
 archive continues a chain the archive holds, and its \`import\` entry carries,
 as \`sourcePublicKeyPem\`, the key of the installation whose chain it continues.
 The rule is the same for every entry: it verifies under the key the first
@@ -139,9 +221,10 @@ Read it as a number: \`2.0\` and \`2e0\` are both version 2. If it prints
 states no era and Birdbrain's verifier fails it as malformed. So does
 \`${ROOT.verifyScript}\`, and so should a hand check: there is no stated era
 for the leniency below to rest on, so an absent export entry cannot be excused
-as an age. At ${EXPORT_ENTRY_REQUIRED_SCHEMA_VERSION} or above the package was sealed with an export entry, so an
-absent one is a **removed file**, not an age: treat the package as tampered
-with, and accept no statement of its scope. Birdbrain's verifier and
+as an age. Birdbrain seals every package at version ${EXPORT_ENTRY_REQUIRED_SCHEMA_VERSION} or above with an
+export entry. So when the index states ${EXPORT_ENTRY_REQUIRED_SCHEMA_VERSION} or above and the entry is
+absent, either the file was removed or the index was changed: fail the package,
+and accept no statement of its scope. Birdbrain's verifier and
 \`${ROOT.verifyScript}\` both fail such a package; a hand check should too.
 
 Below ${EXPORT_ENTRY_REQUIRED_SCHEMA_VERSION} the version does not settle it. Packages that predate this file
@@ -161,8 +244,8 @@ newer Birdbrain.
 **What the programmatic/binary verifier does vs. this runbook:** the binary
 checks timestamp tokens **structurally only** (the token's message imprint binds
 the capture's content hash, and the \`.tst\` bytes match the signed manifest
-token). It does **not** verify the TSA's CMS signature. That canonical check is
-${stepRef(6)}'s \`openssl ts -verify\`. A binary PASS therefore means *integrity +
+token). It does **not** verify the TSA's Cryptographic Message Syntax (CMS)
+signature. That canonical check is ${stepRef(6)}'s \`openssl ts -verify\`. A binary PASS therefore means *integrity +
 internal consistency*, **not** timestamp authenticity — this runbook's
 \`openssl ts -verify\` is what proves the TSA actually signed the imprint.
 
@@ -170,18 +253,21 @@ internal consistency*, **not** timestamp authenticity — this runbook's
 
 | File | Role |
 |---|---|
-| \`${ROOT.manifest}\` | Signed, hash-linked audit chain (root of trust) |
+| \`${ROOT.manifest}\` | The Manifest: hash-linked entries, each signed except those older than per-entry signing (root of trust) |
 | \`${ROOT.signingPublicKey}\` | RSA public key for the per-entry signatures, except those of entries before an \`import\` entry, which verify under the key the first \`import\` after them carries (see ${stepRef(2)}) |
 | \`${ROOT.verifyScript}\` | The steps below as a runnable script (see above) |
-| \`${ROOT.tsaRoot}\` | Self-signed TSA root — the trust anchor for ${stepRef(6)} (absent when no anchor is bundled for the configured authority) |
+| \`${ROOT.tsaRoot}\` | A copy of the authority's self-signed root. It becomes the anchor for ${stepRef(6)} only once ${stepRef('6a')} checks its fingerprint against a source outside this package (absent when no root is bundled for the configured authority) |
 | \`${ROOT.tsaIntermediates}\` | Responder + intermediate certs lifted from the tokens (chain-building only, never trusted on their own) |
 | \`${capturePagePath('{captureId}')}\` | Captured content (hashed as \`contentHash\`) |
 | \`${screenshotPath('{sha256}')}\` | Captured screenshot (hashed as \`screenshotHash\`) |
+| \`${transactionRecordPath('{sha256}')}\` | Transaction Record: the HTTP exchanges the browser handed over, as WARC records, with four credential header values replaced (see ${stepRef(5)}); the entry's \`inventory\` accounts for any exchange it lacks or holds in part (hashed as \`transactionRecordHash\`, enclosed only for an entry that carries one) |
+| \`${pdfPath('{sha256}')}\` | The page as a PDF (hashed as \`pdfHash\`, enclosed only for an entry that carries one) |
 | \`attachments/\`, \`images/\`, \`documents/\` | Committed exhibits of other kinds, one file per exhibit named \`{exhibitId}\` plus its stored extension (hashed as the \`exhibit\` entry's \`contentHash\`) |
 | \`{exhibit directory}/{exhibitId}_{suffix}\` | Derived files, enclosed beside the exhibit they were computed from — a capture's thumbnail sits in \`${CAPTURE_PACKAGE_DIRECTORY}/\` (hashed as the \`derivation\` entry's \`outputHash\`) |
 | \`${TIMESTAMP_PACKAGE_DIRECTORY}/*.tst\` | RFC 3161 tokens, when present (see ${stepRef('6c')} on their encoding) |
 | \`${ROOT.evidenceIndex}\` | Unsigned index (reconcile, do not trust) |
 | \`${ROOT.exportEntry}\` | Signed export entry for this package — scope of the enclosed captures (absent only from packages whose \`${ROOT.evidenceIndex}\` states a \`schemaVersion\` below ${EXPORT_ENTRY_REQUIRED_SCHEMA_VERSION}; see Trust model) |
+| \`${ROOT.report}\`, \`${ROOT.certification}\`, \`${ROOT.notes}\` (when present), \`${ROOT.verifyRunbook}\` | Documents with no signed entry of their own. ${sentenceStart(stepRef(1))} checks only those the unsigned index lists, and only against that index. Only the Package Hash in \`${ROOT.exportEntry}\` binds them, which Birdbrain's verifier checks and no step here recomputes |
 | \`${memberChainPath('{installationId}')}\` | Another member's signed chain, present only in a Shared Case package (see Shared Case packages) |
 | \`${lineageChainPath('{sourceCaseId}', '{installationId}')}\` | A member chain of the Case this one was forked from, present only in a fork's package |
 
@@ -201,8 +287,10 @@ signed it: the \`sourcePublicKeyPem\` of the first \`import\` entry after it, or
 \`${ROOT.signingPublicKey}\` when no \`import\` entry follows it (see Trust
 model). The signature is over the **bare \`entryHash\` hex string** with **no
 trailing newline** — a stray newline makes verification fail spuriously.
-Entries with no \`signature\` field are the pre-signing entries described under
-Trust model; skip them here and rely on ${stepRef(3, 6)}.
+Skip an entry with no \`signature\` field only when its \`schemaVersion\` is 1 (see
+Trust model). At 2 or above a missing signature fails the package.
+\`${ROOT.verifyScript}\` does not check this in \`${ROOT.manifest}\`: there it fails an entry
+for a missing signature only when a signed entry comes before it.
 
 \`\`\`sh
 # Pick an entry (e.g. the first line):
@@ -231,8 +319,8 @@ echo "$line" | ${VERIFY_RECIPES.canonicalEntryBody} | sha256sum
 # compare the hex to: echo "$line" | jq -r '.entryHash'
 \`\`\`
 
-**Caveats** — these, not key ordering, are the real edges. Manifest keys are
-fixed ASCII, so \`jq\`'s codepoint key sort matches Birdbrain's. What *can*
+**Where a hand recompute can differ from Birdbrain's.** Manifest keys are fixed
+ASCII, so \`jq\`'s codepoint key sort matches Birdbrain's. What *can*
 differ: (a) string **escaping** of non-ASCII / control characters in values
 like \`url\` / \`operatorName\` / \`title\`, and (b) **number formatting** of
 \`index\` / \`sizeBytes\`. Both \`jq -c\` and Birdbrain emit minimal integer forms
@@ -251,9 +339,10 @@ jq -r '"\\(.index) \\(.prevHash) \\(.entryHash)"' ${ROOT.manifest}
 ${runbookHeading(5)}
 
 For each \`type: "capture"\` entry, confirm the actual captured bytes match the
-hash **inside that signed entry** (NOT the value in \`${ROOT.evidenceIndex}\`). Without
-this you could verify a pristine signed chain yet never confirm the MHTML/PNG
-bytes are the ones it attests.
+hash **inside that signed entry** (NOT the value in \`${ROOT.evidenceIndex}\`): the
+page, the screenshot, the Transaction Record and the PDF. Without this you could
+verify a pristine signed chain yet never confirm the captured bytes are the ones
+it attests.
 
 **Selection-scoped packages:** if a **verified** \`${ROOT.exportEntry}\` (see
 Trust model) carries \`scope: "selection"\`, only the exhibits listed in its
@@ -269,16 +358,60 @@ Trust model before reading it as one.
 
 \`\`\`sh
 # Content:
+failed=0
 id=$(echo "$line" | jq -r '.captureId')
-want=$(echo "$line" | jq -r '.contentHash')
-got=$(sha256sum "${capturePagePath('$id')}" | cut -d' ' -f1)
-[ "$want" = "$got" ] && echo "content OK" || echo "CONTENT MISMATCH"
+want=$(echo "$line" | jq -r '.contentHash // empty')
+if [ -z "$want" ]; then
+  echo "CONTENT MISMATCH: no expected hash"; failed=1
+else
+  got=$(sha256sum "${capturePagePath('$id')}" | cut -d' ' -f1)
+  [ "$want" = "$got" ] && echo "content OK" || { echo "CONTENT MISMATCH"; failed=1; }
+fi
 
 # Screenshot (if the entry has screenshotHash; the file is named by that hash):
 shot=$(echo "$line" | jq -r '.screenshotHash // empty')
-[ -n "$shot" ] && sha256sum "${screenshotPath('$shot')}"   # must equal $shot
+if [ -n "$shot" ]; then
+  got=$(sha256sum "${screenshotPath('$shot')}" | cut -d' ' -f1)
+  [ "$shot" = "$got" ] && echo "screenshot OK" || { echo "SCREENSHOT MISMATCH"; failed=1; }
+fi
+
+# Transaction Record and PDF, by the screenshot's rule:
+record=$(echo "$line" | jq -r '.transactionRecordHash // empty')
+if [ -n "$record" ]; then
+  got=$(sha256sum "${transactionRecordPath('$record')}" | cut -d' ' -f1)
+  [ "$record" = "$got" ] && echo "transaction record OK" || { echo "TRANSACTION RECORD MISMATCH"; failed=1; }
+fi
+pdf=$(echo "$line" | jq -r '.pdfHash // empty')
+if [ -n "$pdf" ]; then
+  got=$(sha256sum "${pdfPath('$pdf')}" | cut -d' ' -f1)
+  [ "$pdf" = "$got" ] && echo "pdf OK" || { echo "PDF MISMATCH"; failed=1; }
+fi
+
+# Non-zero if any file above differs from its signed hash:
+[ "$failed" = 0 ]
 \`\`\`
 
+Each block in this step prints a line for every file it checks, and exits
+non-zero if any of them differs from its signed hash. The content block also
+exits non-zero when \`$line\` holds no \`contentHash\`, as in a shell where
+${stepRef(2)} did not set it.
+
+An entry with no \`screenshotHash\`, \`transactionRecordHash\` or \`pdfHash\`
+anchors no such file, so there is nothing to check for it, and Birdbrain
+encloses no Transaction Record or PDF for an entry that lacks its hash. An
+entry that carries one anchors the file that hash names: a missing file, or one
+whose hash differs, fails the package, as a changed page does.
+
+**What the Transaction Record holds of credentials.** Before Birdbrain writes a
+Transaction Record, it replaces the values of four headers, \`Cookie\`,
+\`Set-Cookie\`, \`Authorization\` and \`Proxy-Authorization\`, with a marker. The
+headers are present, their values are not. The capture entry's
+\`inventory.transactionRecord.replacedHeaders\` names each header whose value
+was replaced, and Birdbrain's verifier quotes that list. A token anywhere else
+stays in the record: in a URL, in a response body, in any other header, and in
+a request body of a \`background\` record, the record a \`background\` Capture
+made, which a Duplicate of that Capture carries byte for byte.
+${holdsPassiveCapture ? PASSIVE_CAPTURE_PARAGRAPH : ''}
 **Exhibits of other kinds.** A capture is one kind of exhibit; an attachment,
 image or document committed to the case is another, and each has its own signed
 \`exhibit\` entry carrying an exhibit number, the path the tool stores it at and
@@ -289,17 +422,30 @@ inside the case directory — drop the leading case-id segment — so
 expected absent on exactly the same terms as captures.
 
 \`\`\`sh
-jq -c 'select(.type == "exhibit")' ${ROOT.manifest} | while IFS= read -r ex; do
+list=$(mktemp)
+failed=0
+if [ ! -e ${ROOT.manifest} ]; then
+  echo "CHAIN MISSING OR EMPTY: ${ROOT.manifest}"; failed=1
+elif ! jq -c 'select(.type == "exhibit")' ${ROOT.manifest} >"$list"; then
+  echo "CHAIN UNREADABLE: ${ROOT.manifest}"; failed=1
+elif ! jq -en 'any(inputs; type == "object")' ${ROOT.manifest} >/dev/null; then
+  echo "CHAIN MISSING OR EMPTY: ${ROOT.manifest}"; failed=1
+fi
+# Read from a file, not a pipe: a pipeline's status is its last command's, which drops
+# jq's, and sh and bash run a piped loop in a subshell, which drops the loop's flag.
+while IFS= read -r ex; do
   rel=$(printf '%s' "$ex" | jq -r '.path' | cut -d/ -f2-)
   num=$(printf '%s' "$ex" | jq -r '.exhibitNumber')
   want=$(printf '%s' "$ex" | jq -r '.contentHash')
   got=$(sha256sum "$rel" | cut -d' ' -f1)
-  [ "$want" = "$got" ] && echo "exhibit $num OK" || echo "EXHIBIT $num MISMATCH"
-done
+  [ "$want" = "$got" ] && echo "exhibit $num OK" || { echo "EXHIBIT $num MISMATCH"; failed=1; }
+done <"$list"
+rm -f "$list"
+[ "$failed" = 0 ]
 \`\`\`
 
 **Derived files.** A derived file is bytes the tool computed FROM an exhibit —
-a thumbnail, extracted text, a metadata sidecar — anchored by its own
+a thumbnail, extracted text, document metadata — anchored by its own
 \`derivation\` entry naming the parent exhibit, the derivation, the output path
 and the output hash. It carries no exhibit number of its own: it is cited by its
 parent and its derivation. The package encloses it beside its parent, under the
@@ -309,7 +455,16 @@ Bind it by the entry that names THAT parent and THAT path, never by an entry's
 position in the file: an index says where an entry sits, not what it is about.
 
 \`\`\`sh
-jq -c 'select(.type == "derivation")' ${ROOT.manifest} | while IFS= read -r d; do
+list=$(mktemp)
+failed=0
+if [ ! -e ${ROOT.manifest} ]; then
+  echo "CHAIN MISSING OR EMPTY: ${ROOT.manifest}"; failed=1
+elif ! jq -c 'select(.type == "derivation")' ${ROOT.manifest} >"$list"; then
+  echo "CHAIN UNREADABLE: ${ROOT.manifest}"; failed=1
+elif ! jq -en 'any(inputs; type == "object")' ${ROOT.manifest} >/dev/null; then
+  echo "CHAIN MISSING OR EMPTY: ${ROOT.manifest}"; failed=1
+fi
+while IFS= read -r d; do
   parent=$(printf '%s' "$d" | jq -r '.parentExhibitId')
   ppath=$(jq -rn --arg p "$parent" \\
     'first(inputs | select(.type == "exhibit" and .exhibitId == $p) | .path) // empty' \\
@@ -318,14 +473,21 @@ jq -c 'select(.type == "derivation")' ${ROOT.manifest} | while IFS= read -r d; d
   rel="$dir/$(basename "$(printf '%s' "$d" | jq -r '.outputPath')")"
   want=$(printf '%s' "$d" | jq -r '.outputHash')
   got=$(sha256sum "$rel" | cut -d' ' -f1)
-  [ "$want" = "$got" ] && echo "derived $rel OK" || echo "DERIVED FILE MISMATCH: $rel"
-done
+  [ "$want" = "$got" ] && echo "derived $rel OK" || { echo "DERIVED FILE MISMATCH: $rel"; failed=1; }
+done <"$list"
+rm -f "$list"
+[ "$failed" = 0 ]
 \`\`\`
+
+Both blocks above also exit non-zero when \`${ROOT.manifest}\` is missing or
+holds no JSON object, printing \`CHAIN MISSING OR EMPTY\`, and when \`jq\` fails
+on it, printing \`CHAIN UNREADABLE\`.
 
 ${runbookHeading(6)}
 
-**This is the authenticity step the binary does NOT perform.** Verify each RFC
-3161 token's CMS signature up to an independently trusted root.
+**Birdbrain's verifier does not do this step**: it checks each token's imprint,
+not the authority's signature. Verify each RFC 3161 token's CMS signature up to
+an independently trusted root.
 
 **6a. Confirm the trust anchor before using it.** \`${ROOT.tsaRoot}\` is a
 convenience copy shipped inside the package; anyone who can rewrite the package
@@ -359,9 +521,9 @@ selection if one is declared — and look up each one's token by
 its \`contentHash\`: a signed token found that way with no enclosed file is a
 failure, not an absence of work, even when a deleted capture shares that hash.
 A token no such capture leads you to is expected absent, as its page and
-screenshot are in ${stepRef(5)}. The \`.tst\` files are bare RFC 3161 tokens (DER
-\`TimeStampToken\`), not full \`TimeStampResp\` structures, so \`-token_in\` is
-required — without it OpenSSL reports an ASN.1 error, not a verdict.
+screenshot are in ${stepRef(5)}. The \`.tst\` files are bare RFC 3161 tokens,
+each a \`TimeStampToken\`, not full \`TimeStampResp\` structures, so \`-token_in\`
+is required — without it OpenSSL reports an ASN.1 error, not a verdict.
 
 \`\`\`sh
 openssl ts -verify -digest <contentHash> -in ${timestampTokenPath('<token>')} -token_in \\
@@ -372,7 +534,7 @@ openssl ts -verify -digest <contentHash> -in ${timestampTokenPath('<token>')} -t
 A token whose imprint matches the content hash but whose TSA signature is invalid
 (a forged token) PASSES the binary's structural check and is caught **only**
 here. That is why this runbook's \`openssl ts -verify\` — not the binary — is the
-canonical proof of trusted time.
+check that shows the authority signed the token.
 
 A Shared Case package can also carry **receipt stamps**: \`timestamp\` entries
 with \`subject\` set to \`entry\`, which the binary reports as \`merge <n> receipt
@@ -390,14 +552,29 @@ for \`${ROOT.manifest}\` and for every member and lineage chain alike:
 
 \`\`\`sh
 receipt=$(mktemp)
+list=$(mktemp)
+owners=$(mktemp)
+failed=0
+[ -e ${ROOT.manifest} ] || { echo "CHAIN MISSING OR EMPTY: ${ROOT.manifest}"; failed=1; }
 for chain in ${ROOT.manifest} ${memberChainPath('*')} ${lineageChainPath('*', '*')}; do
   [ -e "$chain" ] || continue
-  jq -c '${VERIFY_RECIPES.receiptTokenFilter}' "$chain" | while IFS= read -r r; do
+  # A member who has written nothing holds an empty chain, which passes; the package's own
+  # chain must hold an entry.
+  if ! jq -c '${VERIFY_RECIPES.receiptTokenFilter}' "$chain" >"$list"; then
+    echo "CHAIN UNREADABLE: $chain"; failed=1
+  elif [ "$chain" = ${ROOT.manifest} ] &&
+    ! jq -en 'any(inputs; type == "object")' "$chain" >/dev/null; then
+    echo "CHAIN MISSING OR EMPTY: $chain"; failed=1
+  fi
+  # Read from a file, not a pipe: a pipeline's status is its last command's, which drops
+  # jq's, and sh and bash run a piped loop in a subshell, which drops the loop's flag.
+  while IFS= read -r r; do
     hash=$(printf '%s' "$r" | jq -r '.captureContentHash')
     idx=$(jq -rn --arg h "$hash" \\
       'first(inputs | select(.type == "merge" and .entryHash == $h) | .index) // empty' "$chain")
     if [ -z "$idx" ]; then
       echo "RECEIPT NAMES NO MERGE: entry $(printf '%s' "$r" | jq -r '.index') of $chain"
+      failed=1
       continue
     fi
     printf '%s' "$r" | jq -r '.tsaToken' | openssl base64 -d -A >"$receipt"
@@ -406,29 +583,138 @@ for chain in ${ROOT.manifest} ${memberChainPath('*')} ${lineageChainPath('*', '*
       echo "receipt OK: merge #$idx of $chain"
     else
       echo "RECEIPT FAIL: merge #$idx of $chain"
+      failed=1
+    fi
+  done <"$list"
+done
+# The chain that holds the roster: ${ROOT.manifest}, unless its entries since its last import
+# hold no member-add. Then it is the member chain whose first such entry names its own member
+# the Owner, once a merge in ${ROOT.manifest} names that chain at or past that entry.
+segment=$(jq -rs 'map(objects) | (map(select(.type == "import") | .index) | max // 0) as $cut
+  | [.[] | select(.index >= $cut)]
+  | if any(.[]; .type == "member-add") then "roster"
+    elif any(.[]; ${SHARED_CASE_TYPE_TEST}
+      or (.type == "exhibit" and .memberCode != null)) then "member" else "none" end' \\
+  ${ROOT.manifest} 2>/dev/null)
+claims=0
+unread=0
+if [ "$segment" = member ] || [ "$segment" = none ]; then
+  for chain in ${memberChainPath('*')}; do
+    [ -e "$chain" ] || continue
+    claim=$(jq -rs --arg chain "$chain" 'map(objects)
+      | (map(select(.type == "import") | .index) | max // 0) as $cut
+      | first(.[] | select(.index >= $cut and .type == "member-add"))
+      | select(.role == "owner" and (.memberPublicKeyPem | type) == "string"
+        and (.index | type) == "number"
+        and "${memberChainPath('\\(.memberInstallationId)')}" == $chain)
+      | "\\(.index) \\(.memberInstallationId)"' "$chain" 2>/dev/null) || { unread=1; continue; }
+    [ -n "$claim" ] || continue
+    claims=$((claims + 1))
+    if [ "$(jq -s --arg id "\${claim#* }" --argjson at "\${claim%% *}" '[.[] | objects
+      | select(.type == "merge") | .heads[]? | objects | select(.installationId == $id)
+      | .index | numbers] | (max // -1) >= $at' ${ROOT.manifest})" = true ]; then
+      echo "$chain" >>"$owners"
+    else
+      echo "OWNER CHAIN NOT ANCHORED: $chain"; failed=1
     fi
   done
-done
-rm -f "$receipt"
+  [ "$claims" -le 1 ] || { echo "OWNER CLAIMED BY $claims CHAINS"; failed=1; }
+  # A member's chain names no roster, so one it can read must claim the Owner.
+  if [ "$segment" = member ] && [ "$claims" = 0 ] && [ "$unread" = 0 ]; then
+    echo "OWNER CHAIN MISSING: ${ROOT.manifest} is a member's chain"; failed=1
+  fi
+fi
+[ -s "$owners" ] || echo ${ROOT.manifest} >"$owners"
+while IFS= read -r owner; do
+  # In a package a member exported, ${ROOT.manifest} is the chain of the member whose key
+  # ${ROOT.signingPublicKey} is.
+  if [ "$owner" = ${ROOT.manifest} ]; then exporter=; else exporter=$(cat ${ROOT.signingPublicKey}); fi
+  # A key compares as ${ROOT.verifyScript} compares it: CRLF read as LF, blank ends trimmed.
+  if jq -rs --arg exporter "$exporter" 'def blank: . == 32 or (. >= 9 and . <= 13) or . == 160
+      or . == 5760 or (. >= 8192 and . <= 8202) or . == 8232 or . == 8233 or . == 8239
+      or . == 8287 or . == 12288 or . == 65279;
+    def key: split("\\r\\n") | join("\\n") | explode as $c
+      | [range(0; $c | length) | select($c[.] | blank | not)] as $k
+      | if ($k | length) == 0 then "" else $c[$k[0]:$k[-1] + 1] | implode end;
+    map(objects) as $chain
+    | ([$chain[] | select(.type == "import")] | sort_by(.index)) as $imports
+    | [range(0; ($imports | length) + 1) as $k
+      | (if $k == 0 then 0 else $imports[$k - 1].index end) as $from
+      | $imports[$k] as $import
+      | [$chain[] | select(.index >= $from and ($import == null or .index < $import.index))] as $case
+      | $case[] | select(.type == "member-add" and .role != "owner") | . as $add
+      | ([$case[] | select(.type == "member-revoke" and .index > $add.index
+          and .memberInstallationId == $add.memberInstallationId)] | first) as $revoke
+      | select($revoke == null or any($case[] | select(.type == "merge" and .index < $revoke.index)
+          | .heads[]? | objects; .installationId == $add.memberInstallationId and .index != null))
+      | select($import != null or $exporter == "" or ($exporter | key) !=
+          (if (.memberPublicKeyPem | type) == "string" then .memberPublicKeyPem | key else null end))
+      | if $import == null then "\\(.memberCode) ${memberChainPath('\\(.memberInstallationId)')}"
+        else "\\(.memberCode) ${lineageChainPath('\\($import.sourceCaseId)', '\\(.memberInstallationId)')}" end]
+    | unique | .[]' "$owner" >"$list" 2>/dev/null; then
+    while read -r code path; do
+      [ -e "$path" ] || { echo "MEMBER CHAIN MISSING: $path (member $code)"; failed=1; }
+    done <"$list"
+  else
+    # jq fails here only on a chain the loop above reported.
+    failed=1
+  fi
+done <"$owners"
+rm -f "$receipt" "$list" "$owners"
+[ "$failed" = 0 ]
 \`\`\`
 
-**6c. A strict-DER parser may refuse to read the token. That is an encoding
-deviation by the authority, not tampering.** RFC 3161 tokens are DER, and DER
-requires the members of a \`SET OF\` — which is what the CMS \`certificates\`
-field carrying the responder's chain is — to appear sorted by their encodings
+The block exits non-zero on any \`RECEIPT FAIL\` or \`RECEIPT NAMES NO MERGE\`, in any
+chain it reads. It also exits non-zero on \`CHAIN UNREADABLE\`, for a chain \`jq\`
+fails on, and on \`CHAIN MISSING OR EMPTY\`, when \`${ROOT.manifest}\` is missing or
+holds no JSON object.
+
+It also exits non-zero on \`MEMBER CHAIN MISSING\`, naming a member chain the roster
+requires and the package does not hold, whether or not any chain holds a receipt.
+The roster is the one in \`${ROOT.manifest}\` unless its entries since its last
+\`import\` hold no \`member-add\`. Then it is the member chain whose own first
+\`member-add\` since its last \`import\` names that chain's member with role
+\`owner\`, and only once a \`merge\` in \`${ROOT.manifest}\` names that chain at or
+past that \`member-add\`. The block prints \`OWNER CHAIN NOT ANCHORED\` for a chain
+that claims the Owner with no such \`merge\`, and \`OWNER CLAIMED BY\` when more
+than one chain claims the Owner. When those entries of \`${ROOT.manifest}\` hold no
+\`member-add\` but do hold another entry only a Shared Case writes, it is a
+member's chain, and the block prints \`OWNER CHAIN MISSING\` when every member
+chain reads and none claims the Owner. Each of these exits non-zero.
+The roster requires a chain for every member a \`member-add\` names except the
+Owner, and except a member revoked before any \`merge\` named its chain, since the
+Owner never received that chain. In a fork, the roster in the entries before each
+\`import\` is the source Case's, and its members' chains sit under
+\`${LINEAGE_DIRECTORY}/{sourceCaseId}/\`. A member who has written nothing holds an
+empty chain file, which counts as present. The member who exported the package
+holds \`${ROOT.manifest}\`, so the roster needs no other file for that member.
+
+A \`timestamp\` entry whose \`tsaToken\` is present but is not a string, \`null\`
+included, is malformed, whatever its \`subject\`. Both filters above skip it, and
+the binary rejects the chain that holds it, so it is a failure, not an entry with
+no token. \`${ROOT.verifyScript}\` fails the package for such an entry in any chain
+it reads to its end. To run the check by hand,
+\`jq -r '${VERIFY_RECIPES.malformedTokenFilter} | .index' <chain>\`
+prints the index of each such entry. Run it over \`${ROOT.manifest}\` and every
+member and lineage chain: any index it prints is a failure.
+
+**6c. A parser that enforces the Distinguished Encoding Rules (DER) may refuse
+to read the token. That is an encoding deviation by the authority, not
+tampering.** DER requires the members of a \`SET OF\` — which is what the CMS
+\`certificates\` field carrying the responder's chain is — to appear sorted by their encodings
 (X.690 §11.6). Birdbrain's default authority, DigiCert, returns tokens whose
 \`certificates\` are not in that order, so a library that enforces the rule
 rejects the token outright instead of reporting a verdict — \`rfc3161-client\`,
-for one, raises \`Invalid Set Ordering Error\`. The bytes are exactly as the TSA
-emitted and signed them.
+for one, raises \`Invalid Set Ordering Error\`. Birdbrain keeps the certificates
+in the order the authority sent them.
 
 Such a refusal is **not** evidence that this package was altered, and it is not a
 failed verification. The \`certificates\` set sits outside the data the TSA's
 signature covers, so its order can neither break nor repair that signature, and
 the imprint that binds the token to the content hash is untouched by it. Treat
 \`openssl ts -verify\` (${stepRef('6b')}) as the reference check: it accepts the encoding,
-and it is what proves trusted time for this package. A strict parser's refusal is
-a statement about the issuing authority's encoder.
+and it is the check that shows the authority signed the token. A strict
+parser's refusal is a statement about the issuing authority's encoder.
 
 Which authority issued a token is carried by the responder certificate embedded
 in the token, not by its \`TSTInfo\`: DigiCert leaves \`TSTInfo\`'s optional
@@ -441,10 +727,11 @@ openssl pkcs7 -inform DER -in ${timestampTokenPath('<token>')} -print_certs -noo
 \`\`\`
 
 Birdbrain measures this deviation over its own sample tokens: the DigiCert
-samples carry it and the IdenTrust and SINPE samples do not, so an authority of
-the latter kind is not expected to produce it. That measurement covers \`SET\`
-ordering and length form only, so a token it finds clean is not thereby
-guaranteed to satisfy every DER rule.
+samples carry it and the IdenTrust samples and those of SINPE, run by the
+Central Bank of Costa Rica, do not, so an authority of the latter kind is not
+expected to produce it. That measurement covers \`SET\` ordering and length form
+only, so a token it finds clean is not thereby guaranteed to satisfy every DER
+rule.
 
 ## Shared Case packages (manifest schema ${SHARED_CASE_SCHEMA_VERSION})
 
@@ -501,6 +788,8 @@ installation can hold a chain in both Cases, so the Case decides which file to
 read:
 
 \`\`\`sh
+heads=$(mktemp)
+failed=0
 for f in manifest*.jsonl ${LINEAGE_DIRECTORY}/*/manifest.*.jsonl; do
   [ -e "$f" ] || continue
   case "$f" in
@@ -508,12 +797,17 @@ for f in manifest*.jsonl ${LINEAGE_DIRECTORY}/*/manifest.*.jsonl; do
     *) chain_case= ;;
   esac
   # "-" stands for this Case.
-  jq -rs --arg chain_case "$chain_case" '. as $chain | .[] | select(.type == "merge") | . as $merge
+  if ! jq -rs --arg chain_case "$chain_case" '. as $chain | .[] | select(.type == "merge") | . as $merge
     | (if $chain_case != "" then $chain_case
        else (first($chain[] | select(.type == "import" and .index > $merge.index)) | .sourceCaseId) // "-"
        end) as $merge_case
-    | .heads[] | "\\($merge_case) \\(.installationId) \\(.index) \\(.entryHash)"' "$f"
-done | while read -r merge_case id index hash; do
+    | .heads[] | "\\($merge_case) \\(.installationId) \\(.index) \\(.entryHash)"' "$f" >>"$heads"; then
+    echo "CHAIN UNREADABLE: $f"; failed=1
+  fi
+done
+# Read from a file, not a pipe: a pipeline's status is its last command's, which drops
+# jq's, and sh and bash run a piped loop in a subshell, which drops the loop's flag.
+while read -r merge_case id index hash; do
   if [ "$merge_case" = "-" ]; then
     chain="manifest.$id.jsonl"
     [ -e "$chain" ] || chain=${ROOT.manifest}
@@ -530,12 +824,18 @@ done | while read -r merge_case id index hash; do
     fi
   fi
   actual=$(sed -n "$((index + 1))p" "$chain" | jq -r '.entryHash')
-  if [ "$actual" = "$hash" ]; then echo "head OK: $id #$index"; else echo "head MISMATCH: $id #$index"; fi
-done
+  if [ "$actual" = "$hash" ]; then echo "head OK: $id #$index"; else echo "head MISMATCH: $id #$index"; failed=1; fi
+done <"$heads"
+rm -f "$heads"
+[ "$failed" = 0 ]
 \`\`\`
+
+The block exits non-zero on any \`head MISMATCH\`, and on \`CHAIN UNREADABLE\`, for a
+chain \`jq\` fails on, even when every head it could read matches.
 
 An \`exclude\` in the Owner's chain records that the Owner excluded an Exhibit.
 The Exhibit stays in the package, its entry stays in its author's chain, and
 ${stepRef(1, 5)} still apply to it: an exclusion is listed, never applied by
 leaving the Exhibit out.
 `
+}

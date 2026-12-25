@@ -54,8 +54,9 @@ env:
   # Same apt hardening as ci.yml, for the same mirror (#620, #475, #539).
   APT_OPTS: -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15
   DROP_AZURE_MIRROR: >-
-    sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g'
-    /etc/apt/apt-mirrors.txt
+    if curl -fsS --max-time 10 -o /dev/null https://archive.ubuntu.com/ubuntu/dists/;
+    then sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g'
+    /etc/apt/apt-mirrors.txt; fi
   MODE: ${{ github.event_name == 'schedule' && 'cycle' || inputs.mode }}
   DISPATCH_MODEL: claude-opus-5-5
   # Opus 5.5 defaults to medium; the cycle and both subagents run at high.
@@ -78,7 +79,7 @@ jobs:
     # The `if:`. On main, anyone with write access can still start or re-run a
     # workflow, and a re-run keeps github.actor from the first attempt. So the job
     # admits a scheduled fire's first attempt, or an attempt github.triggering_actor
-    # says the maintainer started. doc-curator.yml and health.yml carry this guard,
+    # says the maintainer started. health.yml carries this guard,
     # claude.yml and jev-lens.yml's triage their own.
     #
     # Neither part stops a write collaborator who merges his own workflow change to
@@ -87,10 +88,13 @@ jobs:
       (github.event_name == 'schedule' && github.run_attempt == '1')
       || github.triggering_actor == 'thebristolsound'
     environment: paid-runs
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: the agent sessions here run the unit tests, and on Ubuntu 26.04
+    # the ones that load sharp under Electron segfault (electron/electron#46323). See
+    # "sharp under Electron on Linux" in docs/agents/testing.md.
+    runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
-      GH_TOKEN: ${{ secrets.BIRDBRAIN_AGENT_GH_TOKEN }}
+      GH_TOKEN: ${{ vars.BIRDBRAIN_AGENT_GH_TOKEN_SLOT == 'b' && secrets.BIRDBRAIN_AGENT_GH_TOKEN_B || secrets.BIRDBRAIN_AGENT_GH_TOKEN }}
     steps:
       # fetch-depth: 0 because the implementer's diff base and the reviewer's
       # completion controls are computed against origin/main, and the post-check
@@ -98,12 +102,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          token: ${{ secrets.BIRDBRAIN_AGENT_GH_TOKEN }}
+          token: ${{ vars.BIRDBRAIN_AGENT_GH_TOKEN_SLOT == 'b' && secrets.BIRDBRAIN_AGENT_GH_TOKEN_B || secrets.BIRDBRAIN_AGENT_GH_TOKEN }}
 
       - name: Identity
         id: identity
         env:
-          BIRDBRAIN_AGENT_GH_TOKEN: ${{ secrets.BIRDBRAIN_AGENT_GH_TOKEN }}
+          BIRDBRAIN_AGENT_GH_TOKEN: ${{ vars.BIRDBRAIN_AGENT_GH_TOKEN_SLOT == 'b' && secrets.BIRDBRAIN_AGENT_GH_TOKEN_B || secrets.BIRDBRAIN_AGENT_GH_TOKEN }}
           BIRDBRAIN_AGENT_GH_LOGIN: ${{ vars.BIRDBRAIN_AGENT_GH_LOGIN }}
           BIRDBRAIN_AGENT_GH_TOKEN_EXPIRES: ${{ vars.BIRDBRAIN_AGENT_GH_TOKEN_EXPIRES }}
         run: bash .github/scripts/dispatch/identity.sh
@@ -117,10 +121,10 @@ jobs:
           LOGIN: ${{ steps.identity.outputs.login }}
         run: bash .github/scripts/dispatch/pregate.sh "$MODE"
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: steps.gate.outputs.run == 'true'
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.gate.outputs.run == 'true'
         with:
           node-version-file: .nvmrc
@@ -133,7 +137,7 @@ jobs:
       # so rename both together.
       # Pinned: on 2026-10-02 an unversioned install resolved to 2.1.197 while the
       # `latest` tag read 2.1.288, and DISPATCH_MODEL needs 2.1.280 or newer. Bump
-      # health.yml and doc-curator.yml with it.
+      # health.yml, pr-review.yml and review-fleet.yml with it.
       - name: Claude credential
         if: steps.gate.outputs.run == 'true'
         env:
@@ -153,10 +157,12 @@ jobs:
             libgtk-3-0 libnotify-dev libnss3 libxss1 \
             libasound2t64 libxtst6 xauth libgbm1 libsecret-1-0
 
+      # The setup script, not a bare install, so the agent session gets Vale on PATH (through
+      # GITHUB_PATH) and the cache holds the Google style the prose hook copies into a worktree.
       - name: Install project dependencies
         if: steps.gate.outputs.run == 'true'
         run: |
-          pnpm install
+          bash scripts/setup-worktree.sh
           openssl version
 
       - name: Run one cycle

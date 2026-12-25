@@ -1,6 +1,16 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest'
+import { execFileSync } from 'child_process'
 import { createHash, createSign, generateKeyPairSync } from 'crypto'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'fs'
 import { dirname, join } from 'path'
 import { tmpdir } from 'os'
 import { Readable } from 'stream'
@@ -19,17 +29,22 @@ import { generateReport } from '@main/services/export'
 import { commitStagedFiles, uploadToStaging } from '@main/services/staging'
 import { backfillCase } from '@main/services/exhibitBackfill'
 import { listExhibits } from '@main/services/db/exhibitRepo'
-import { listDerivedFilesForCase } from '@main/services/db/derivedFileRepo'
 import { seedUnanchoredDerivedFile } from '../../helpers/mixedKindCase'
 import { initSettings, updateSettings } from '@main/services/settings'
 import { initInstallationId, resetInstallationId } from '@main/services/installationId'
-import { VERIFY_RUNBOOK } from '@main/services/verifyRunbook'
+import { KEY_COMPARISON } from '@main/services/verifyProcedure'
+import { buildVerifyRunbook } from '@main/services/verifyRunbook'
+import { MANIFEST_SCHEMA_VERSION } from '@shared/constants'
 import { canonicalStringify } from '@shared/verify'
 import { PACKAGE_ROOT_FILES } from '../../../src/packages/evidence-package-layout/index'
 import { HAS_OPENSSL } from '../../helpers/openssl'
 import { HAS_JQ, jqIsRequired } from '../../helpers/jq'
 import { createLocalTsa, type LocalTsa } from '../../helpers/localTsa'
-import { extractRunbookBlocks, runRunbookBlocks } from '../../helpers/runbookBlocks'
+import {
+  extractRunbookBlocks,
+  runRunbookBlocks,
+  type RunbookBlock
+} from '../../helpers/runbookBlocks'
 import { runVerifyScript } from '../../helpers/verifyScript'
 import {
   checkConformance,
@@ -37,6 +52,38 @@ import {
   type BinaryVerdict,
   type ScriptVerdict
 } from '../../helpers/verifyConformance'
+import { defaultCaptureStore } from '@main/services/captureStore'
+import { verifyEvidencePackage } from '@shared/verify/evidencePackage'
+import {
+  ENGINE_ENTRY_FIELDS_WITHOUT_FILES,
+  seedEngineCapture,
+  type EngineEntryFields
+} from '../../helpers/captureEngineCapture'
+import {
+  ENGINE_HASHES,
+  ENGINE_INVENTORY,
+  ENGINE_SCROLL_TO_LOAD
+} from '../../helpers/captureEnginePackage'
+import {
+  LINEAGE_DIRECTORY,
+  lineageChainPath,
+  memberChainPath,
+  pdfPath,
+  screenshotPath,
+  transactionRecordPath
+} from '../../../src/packages/evidence-package-layout/index'
+import {
+  RECEIPT_CASE_ID,
+  RECEIPT_MEMBER_ID,
+  RECEIPT_OWNER_ID,
+  writeReceiptPackage
+} from '../../helpers/receiptPackage'
+import { getPublicKeyPem } from '@main/services/signingKey'
+import { CaptureInventorySchema, ScrollToLoadRecordSchema } from '@shared/schemas'
+
+// 60 s, not the 15 s in vitest.config.ts: this suite crosses 15 s when several agent
+// sessions share the cores, and a timeout here turns a local preflight into a false fail.
+vi.setConfig({ testTimeout: 60_000 })
 
 // #584: the shipped VERIFY.md is executed against a real evidence package, and
 // the verify.sh that ships beside it is run on that package and on deliberately
@@ -74,6 +121,12 @@ const RUNS = HAS_OPENSSL && HAS_JQ
 
 const sha256 = (data: Buffer): string => createHash('sha256').update(data).digest('hex')
 
+// What verify.sh prints under every PASS.
+const PASS_LIMITS =
+  'The signatures show which key signed each signed entry, not who held the key.\n' +
+  'No check here binds report.html, certification.html or any notes.md beyond\n' +
+  'the unsigned index.\n'
+
 /** Stored (uncompressed) ZIP local-file entries — the reader the export tests use. */
 function readStoredZipEntries(path: string): Map<string, Buffer> {
   const zip = readFileSync(path)
@@ -106,6 +159,7 @@ interface ManifestLine {
   type: string
   captureContentHash?: string
   tsaToken?: string
+  screenshotHash?: string
 }
 
 const manifestLines = (dir: string): ManifestLine[] =>
@@ -134,6 +188,52 @@ function bindingsFor(dir: string, entries: Map<string, Buffer>): Array<Record<st
     bindings.push({ '<contentHash>': entry.captureContentHash, '<token>': token })
   }
   return bindings
+}
+
+// Text that picks out each step 5 block of the shipped runbook, and only it.
+const CONTENT_BLOCK = '.screenshotHash'
+const EXHIBIT_BLOCK = `select(.type == "exhibit")'`
+const DERIVED_BLOCK = `select(.type == "derivation")'`
+
+/** The step 5 block of the runbook `dir` encloses that carries `marker`. */
+function step5Block(dir: string, marker: string): RunbookBlock {
+  const runbook = readFileSync(join(dir, PACKAGE_ROOT_FILES.verifyRunbook), 'utf-8')
+  const matches = extractRunbookBlocks(runbook).filter(
+    ({ section, code }) => section.startsWith('Step 5') && code.includes(marker)
+  )
+  expect(matches, marker).toHaveLength(1)
+  return matches[0]
+}
+
+/** Sets `$line` to one capture's entry, as the runbook's step 2 sets it to the first line. */
+const pickCapture = (id: string): RunbookBlock => ({
+  section: 'test setup',
+  ordinal: 0,
+  code: `line=$(jq -c 'select(.type == "capture" and .captureId == "${id}")' manifest.jsonl)\n`,
+  placeholders: []
+})
+
+/**
+ * Runs blocks under plain `sh` with no errexit and no pipefail, options an interactive
+ * shell starts without, so the status is the block's own and not the harness's options.
+ */
+function runPlain(
+  blocks: RunbookBlock[],
+  cwd: string,
+  shell: 'sh' | 'bash' = 'sh'
+): { status: number; stdout: string } {
+  const code = blocks.map((block) => block.code).join('\n')
+  try {
+    const stdout = execFileSync(shell, ['-c', code], {
+      cwd,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    return { status: 0, stdout }
+  } catch (error) {
+    const spawned = error as { status?: number; stdout?: string }
+    return { status: spawned.status ?? 1, stdout: spawned.stdout ?? '' }
+  }
 }
 
 describe('the shipped runbook and verify.sh, executed against a real evidence package', () => {
@@ -286,7 +386,7 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
    */
   const exportPackage = async (
     name: string,
-    options: { captureIds?: string[] } = {}
+    { screenshots = true, ...options }: { captureIds?: string[]; screenshots?: boolean } = {}
   ): Promise<string> => {
     const outputPath = join(tempDir, `${name}.zip`)
     await generateReport(
@@ -295,7 +395,7 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
         format: 'zip',
         include: {
           captures: true,
-          screenshots: true,
+          screenshots,
           auditTrail: true,
           notes: false,
           annotations: 'none'
@@ -326,7 +426,10 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
   }
 
   it.skipIf(!RUNS)('executes every shell block of the generated runbook', () => {
-    const blocks = extractRunbookBlocks(VERIFY_RUNBOOK)
+    // The VERIFY.md this package ships, so the blocks run are the bytes it encloses.
+    const blocks = extractRunbookBlocks(
+      entries.get(PACKAGE_ROOT_FILES.verifyRunbook)!.toString('utf-8')
+    )
     // A runbook that stopped carrying executable steps would otherwise pass by
     // having nothing to run, which is the failure this file exists to close.
     expect(blocks.length).toBeGreaterThanOrEqual(8)
@@ -364,9 +467,25 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
         `(SHA-256 ${sha256(entries.get(PACKAGE_ROOT_FILES.signingPublicKey)!)})`
     )
     expect(run.output).not.toContain('import entry')
+    // #2599: what a PASS leaves the recipient to check, each stated once.
+    expect(run.output.split(KEY_COMPARISON)).toHaveLength(2)
+    expect(run.output.split(PASS_LIMITS)).toHaveLength(2)
     expect(entries.get(PACKAGE_ROOT_FILES.certification)!.toString('utf-8')).toContain(
       'Signing key (SHA-256 of signing-public-key.pem)'
     )
+  })
+
+  // #1986: the Screenshots option leaves the image out of the report only, so
+  // the anchored screenshot is enclosed and step 5 finds it.
+  it.skipIf(!RUNS)('passes verify.sh on a package exported with screenshots off', async () => {
+    const dir = await exportPackage('no-screenshots', { screenshots: false })
+    const { screenshotHash } = manifestLines(dir).find(({ type }) => type === 'capture')!
+    const shot = readFileSync(join(dir, screenshotPath(screenshotHash!)))
+    expect(sha256(shot)).toBe(screenshotHash)
+
+    const run = runVerifyScript(dir)
+    expect(run.status, run.output).toBe(0)
+    expect(run.output).toContain('verify.sh: PASS')
   })
 
   it.skipIf(!RUNS)('records verify.sh in the package index', () => {
@@ -454,6 +573,151 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
       })
     ).capture
 
+  /**
+   * Appends a second timestamp entry over the capture's content hash through the
+   * real append path, so the chain stays genuinely signed and only the entry's
+   * own token is under test. Returns the entry's index.
+   */
+  const appendStamp = (tsaToken?: string): number =>
+    appendManifestEntry(join(tempDir, 'captures', caseId), {
+      type: 'timestamp',
+      caseId,
+      captureContentHash: contentHash,
+      timestamp: '2026-04-05T12:04:00.000Z',
+      ...(tsaToken === undefined ? {} : { tsaToken }),
+      operatorId: 'op',
+      operatorName: 'Test Operator',
+      toolVersion: '0.1.0'
+    }).index
+
+  /**
+   * A row for a timestamp entry whose tsaToken is `value`, present and not a
+   * string, appended before `scope` shapes the export.
+   */
+  const malformedTokenRow = (
+    slug: string,
+    name: string,
+    value: unknown,
+    scope: () => Promise<{ captureIds?: string[] } | void> = async () => {}
+  ): ConformanceRow => {
+    let index = -1
+    return {
+      name,
+      build: async () => {
+        index = appendStamp(value as string)
+        return exportPackage(`malformed-token-${slug}`, (await scope()) ?? {})
+      },
+      binary: 'fail',
+      script: 'fail',
+      steps: [6],
+      says: () => [
+        `FAIL [step 6] timestamp entry ${index}: its tsaToken is present but is not a string`
+      ],
+      binaryFails: { name: 'manifest chain', reason: 'Invalid entry shape' }
+    }
+  }
+
+  const LOOSE_JSON =
+    'FAIL [step 4] entry at position 1: Invalid JSON, it holds a value spelled outside the ' +
+    'JSON grammar, or more than one value'
+
+  /**
+   * A copy of the good package with manifest line 1 rewritten by `respell`, and
+   * the unsigned index rehashed so step 1 still passes.
+   */
+  const respelledCopy = (name: string, respell: (line: string) => string): string => {
+    const dir = corruptedCopy(`loose-json-${name.replace(/\W+/g, '-')}`)
+    const path = join(dir, 'manifest.jsonl')
+    const lines = readFileSync(path, 'utf-8').split('\n')
+    const respelled = respell(lines[1])
+    expect(respelled).not.toBe(lines[1])
+    lines[1] = respelled
+    writeFileSync(path, lines.join('\n'))
+    const evidencePath = join(dir, 'evidence.json')
+    const evidence = JSON.parse(readFileSync(evidencePath, 'utf-8')) as {
+      artifacts: Array<{ path: string; sha256: string; sizeBytes: number }>
+    }
+    const bytes = readFileSync(path)
+    for (const artifact of evidence.artifacts) {
+      if (artifact.path !== 'manifest.jsonl') continue
+      artifact.sha256 = sha256(bytes)
+      artifact.sizeBytes = bytes.length
+    }
+    writeFileSync(evidencePath, JSON.stringify(evidence, null, 2))
+    return dir
+  }
+
+  /** #1922: a row for manifest line 1 respelled into text JSON.parse rejects. */
+  const looseJsonRow = (
+    name: string,
+    respell: (line: string) => string,
+    steps: number[]
+  ): ConformanceRow => ({
+    name: `an entry line that holds ${name}`,
+    build: () => respelledCopy(name, respell),
+    binary: 'fail',
+    script: 'fail',
+    steps,
+    says: [LOOSE_JSON],
+    binaryFails: { name: 'manifest chain', reason: 'Invalid JSON (at index 1)' }
+  })
+
+  const ENTRY_LOOSE_JSON =
+    'FAIL [step 5] export-entry.json is not valid JSON: it holds a value spelled outside the ' +
+    'JSON grammar, or more than one value'
+  const ENTRY_UNPARSED =
+    'FAIL [step 5] export-entry.json is not valid JSON: jq cannot parse it, so its declared ' +
+    'scope cannot be trusted'
+
+  /**
+   * #2088: a row for export-entry.json respelled into text JSON.parse rejects.
+   * evidence.json does not list the file, so step 1 still passes.
+   */
+  const looseEntryRow = (
+    name: string,
+    respell: (entry: string) => string,
+    says = ENTRY_LOOSE_JSON
+  ): ConformanceRow => ({
+    name: `an export entry that holds ${name}`,
+    build: () => {
+      const dir = corruptedCopy(`loose-entry-${name.replace(/\W+/g, '-')}`)
+      const path = join(dir, 'export-entry.json')
+      const entry = readFileSync(path, 'utf-8')
+      const respelled = respell(entry)
+      expect(respelled).not.toBe(entry)
+      writeFileSync(path, respelled)
+      return dir
+    },
+    binary: 'fail',
+    script: 'fail',
+    steps: [5],
+    says: [says],
+    binaryFails: { name: 'export entry', reason: 'export-entry.json is not valid JSON' }
+  })
+
+  /** The export entry with its index, N, spelled as `literal(N)`. */
+  const entryIndexAs =
+    (literal: (index: string) => string) =>
+    (entry: string): string =>
+      entry.replace(/"index":(\d+)(?=[,}])/, (_, index: string) => `"index":${literal(index)}`)
+
+  // jq 1.7 reads a lowercase nan as null. jq 1.6 rejects it, so steps 2 and 6
+  // fail on that line as well.
+  const jqReadsNan = ((): boolean => {
+    try {
+      execFileSync('jq', ['empty'], { input: 'nan', stdio: ['pipe', 'ignore', 'ignore'] })
+      return true
+    } catch {
+      return false
+    }
+  })()
+
+  /** Line 1 with its index, 1, spelled as `literal`. */
+  const indexAs =
+    (literal: string) =>
+    (line: string): string =>
+      line.replace(/"index":1(?=[,}])/, `"index":${literal}`)
+
   const CONFORMANCE: ConformanceRow[] = [
     {
       name: 'the good package',
@@ -523,17 +787,21 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
     {
       // #1156 round 4: the states that reach a Derived File are anchored and
       // enclosed (the good package), anchored with its bytes gone, named by no
-      // entry, and named over a chain that does not verify.
+      // entry, and named over a chain that does not verify. The export stops
+      // on bytes it cannot read (#2225), so this package lost the file and its
+      // index rows after it was written.
       name: 'a derived file whose bytes are gone',
-      build: async () => {
-        const thumbnail = listDerivedFilesForCase(caseId).find((f) => f.exhibitId === captureId)!
-        rmSync(join(tempDir, 'captures', thumbnail.path))
-        const dir = await exportPackage('lost-derived')
-        // Not enclosed and not indexed, so the only finding is the chain-side one.
-        const evidence = JSON.parse(readFileSync(join(dir, 'evidence.json'), 'utf-8')) as {
+      build: () => {
+        const dir = corruptedCopy('lost-derived')
+        const thumbPath = `pages/${captureId}_thumb.jpg`
+        rmSync(join(dir, thumbPath))
+        dropArtifacts(dir, (path) => path === thumbPath)
+        const evidencePath = join(dir, 'evidence.json')
+        const evidence = JSON.parse(readFileSync(evidencePath, 'utf-8')) as {
           exhibits: Array<{ id: string; derivedFiles: unknown[] }>
         }
-        expect(evidence.exhibits.find((e) => e.id === captureId)!.derivedFiles).toEqual([])
+        evidence.exhibits.find((e) => e.id === captureId)!.derivedFiles = []
+        writeFileSync(evidencePath, JSON.stringify(evidence, null, 2))
         return dir
       },
       binary: 'fail',
@@ -574,6 +842,27 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
       script: 'fail',
       steps: [1, 3],
       says: ['does not hash to its own entryHash']
+    },
+    {
+      name: 'a signed entry whose signature was removed',
+      build: () => {
+        const dir = corruptedCopy('removed-signature')
+        const lines = readFileSync(join(dir, 'manifest.jsonl'), 'utf-8').split('\n')
+        const entry = JSON.parse(lines[1]) as Record<string, unknown>
+        delete entry.signature
+        lines[1] = JSON.stringify(entry)
+        writeFileSync(join(dir, 'manifest.jsonl'), lines.join('\n'))
+        return dir
+      },
+      binary: 'fail',
+      script: 'fail',
+      steps: [1, 2],
+      says: [
+        'unsigned but follows a signed entry',
+        'needs no private key, so the package fails',
+        '1 entr(ies) carry no signature, so step 2 does not cover them'
+      ],
+      saysNot: ['tampering']
     },
     {
       // read drops a NUL byte, so steps 2 to 4 once verified the line, and jq
@@ -629,6 +918,130 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
       steps: [1, 4, 6],
       says: ['entry at position 1: Invalid JSON, it begins with a byte-order mark'],
       binaryFails: { name: 'manifest chain', reason: 'Invalid JSON (at index 1)' }
+    },
+    // #1922: jq 1.7 reads each spelling below and JSON.parse rejects it. jq also
+    // recomputes the entryHash from its own reading, so a spelling that reads
+    // as 1 leaves the line's hash and signature verifying, and before the fix
+    // verify.sh passed a package the binary failed.
+    ...['01', '+1', '1.'].map((literal) =>
+      looseJsonRow(`the index 1 spelled ${literal}`, indexAs(literal), [4])
+    ),
+    // These read as another value, so the recomputed entryHash no longer
+    // matches either.
+    ...['00', '-01', '01.5', '.5', '1.e5', 'NaN', '-nan', 'Infinity', 'infinity', '-Infinity'].map(
+      (literal) => looseJsonRow(`the index spelled ${literal}`, indexAs(literal), [3, 4])
+    ),
+    looseJsonRow('the index spelled nan', indexAs('nan'), jqReadsNan ? [3, 4] : [2, 3, 4, 6]),
+    // Every field read of this line yields two values, so steps 2 and 3 fail too.
+    looseJsonRow('a second value after the first', (line) => `${line}{"b":2}`, [2, 3, 4]),
+    {
+      // A line of JSON whitespace holds no value, so step 4 fails it on its
+      // index and never names its spelling. Inserting it also changes the
+      // index the signed export entry hashes.
+      name: 'a line of spaces and a tab between two entries',
+      build: () => respelledCopy('spaces', (line) => `${line}\n \t `),
+      binary: 'fail',
+      script: 'fail',
+      steps: [2, 3, 4],
+      says: ['FAIL [step 4] entry at position 2 declares index , so the chain is not contiguous'],
+      saysNot: ['Invalid JSON'],
+      binaryFails: {
+        name: 'package hash',
+        reason: 'does not match the packageHash in the signed export entry'
+      }
+    },
+    {
+      // The same spellings inside a string are text to both verifiers.
+      name: 'an entry whose strings hold 01, +1, .5, NaN and Infinity as text',
+      build: async () => {
+        appendManifestEntry(join(tempDir, 'captures', caseId), {
+          type: 'timestamp',
+          caseId,
+          captureContentHash: contentHash,
+          timestamp: '2026-04-05T12:04:00.000Z',
+          operatorId: 'op',
+          operatorName: 'Operator "01" +1 .5 NaN Infinity -nan 1.e5 {}{} \\',
+          toolVersion: '0.1.0'
+        })
+        const dir = await exportPackage('loose-spellings-as-text')
+        expect(readFileSync(join(dir, 'manifest.jsonl'), 'utf-8')).toContain(
+          '"Operator \\"01\\" +1 .5 NaN Infinity -nan 1.e5 {}{} \\\\"'
+        )
+        return dir
+      },
+      binary: 'pass',
+      script: 'pass',
+      steps: [],
+      saysNot: ['FAIL']
+    },
+    // #2088: jq reads 0N, +N and N. as N, so the export entry's hash and
+    // signature still verified, and before the fix verify.sh passed a package
+    // the binary failed.
+    ...(
+      [
+        ['with a leading zero', (index: string) => `0${index}`],
+        ['with a plus sign', (index: string) => `+${index}`],
+        ['with a trailing point', (index: string) => `${index}.`]
+      ] as const
+    ).map(([label, literal]) => looseEntryRow(`its index spelled ${label}`, entryIndexAs(literal))),
+    // jq reads these as another value, or two, so the entry already failed
+    // before the fix, under the message that it does not verify.
+    ...['NaN', 'Infinity'].map((literal) =>
+      looseEntryRow(
+        `its index spelled ${literal}`,
+        entryIndexAs(() => literal)
+      )
+    ),
+    looseEntryRow('a second value after the first', (entry) => `${entry.trimEnd()}{"b":2}`),
+    // Step 5 reads the entry with its newlines deleted and its NUL bytes
+    // dropped, so each of these read as the signed entry. jq skips the mark.
+    looseEntryRow('a newline inside true', (entry) => entry.replace(':true', ':tru\ne')),
+    looseEntryRow('a NUL byte after its opening brace', (entry) => `{\u0000${entry.slice(1)}`),
+    looseEntryRow('a leading byte-order mark', (entry) => `\ufeff${entry}`),
+    // The spelling check counts one value in each, and jq prints every field
+    // step 5 reads before it stops at the stray character, so before the jq
+    // parse check verify.sh passed these.
+    ...(
+      [
+        ['a closing brace', '}'],
+        ['a closing bracket', ']'],
+        ['a comma', ',']
+      ] as const
+    ).map(([label, stray]) =>
+      looseEntryRow(
+        `${label} after the record`,
+        (entry) => `${entry.trimEnd()}${stray}`,
+        ENTRY_UNPARSED
+      )
+    ),
+    {
+      // JSON.parse reads a newline between two tokens as whitespace.
+      name: 'an export entry with a newline after its opening brace',
+      build: () => {
+        const dir = corruptedCopy('entry-newline-between-tokens')
+        const path = join(dir, 'export-entry.json')
+        writeFileSync(path, `{\n${readFileSync(path, 'utf-8').slice(1)}`)
+        return dir
+      },
+      binary: 'pass',
+      script: 'pass',
+      steps: [],
+      saysNot: ['FAIL']
+    },
+    {
+      name: 'an export entry whose strings hold its loose spellings and stray characters as text',
+      build: async () => {
+        updateSettings({ operatorName: 'Operator "04" +4 4. NaN Infinity \ufeff {}{} } ] ,' })
+        const dir = await exportPackage('loose-entry-spellings-as-text')
+        expect(readFileSync(join(dir, 'export-entry.json'), 'utf-8')).toContain(
+          '"operatorName":"Operator \\"04\\" +4 4. NaN Infinity \ufeff {}{} } ] ,"'
+        )
+        return dir
+      },
+      binary: 'pass',
+      script: 'pass',
+      steps: [],
+      saysNot: ['FAIL']
     },
     {
       // A shell `read` loop skips a last line with no newline after it, and
@@ -787,6 +1200,47 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
       says: ['outside the signed export selection'],
       saysNot: ['FAIL']
     },
+    // #1725. Package Verification rejects a timestamp entry whose tsaToken is
+    // present and not a string, null included, as a malformed entry. The
+    // script once skipped it as carrying no token and passed the package.
+    malformedTokenRow('number', 'a signed timestamp entry whose tsaToken is a number', 7),
+    malformedTokenRow('null', 'a signed timestamp entry whose tsaToken is null', null),
+    // The malformed entry fails its chain whatever the scope, so neither a
+    // deletion nor a selection that leaves the capture's token expected absent
+    // excuses it.
+    malformedTokenRow(
+      'deleted',
+      'a tsaToken that is a number, on a capture deleted before the export',
+      7,
+      async () => {
+        await captureLifecycle.delete(captureId)
+      }
+    ),
+    malformedTokenRow(
+      'selection',
+      'a tsaToken that is a number, on a capture outside the export selection',
+      7,
+      async () => {
+        const other = await ingestDuplicate(
+          'https://example.com/other',
+          '<html><body>second, unselected capture</body></html>',
+          '2026-04-05T12:05:00.000Z'
+        )
+        return { captureIds: [other.id] }
+      }
+    ),
+    {
+      // A stamp with no token at all makes no trusted-time claim, as before.
+      name: 'a signed timestamp entry with no tsaToken',
+      build: () => {
+        appendStamp()
+        return exportPackage('tokenless-stamp')
+      },
+      binary: 'pass',
+      script: 'pass',
+      steps: [],
+      saysNot: ['FAIL']
+    },
     {
       // What an operator on a non-default timestamp authority actually gets:
       // getTsaTrustBundle bundles no root, the tokens still ship, and no
@@ -823,7 +1277,11 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
       binary: 'fail',
       script: 'fail',
       steps: [5],
-      says: ['FAIL [step 5] export-entry.json is missing', 'was sealed with a signed export entry']
+      says: [
+        'FAIL [step 5] export-entry.json is missing',
+        'Birdbrain seals every package at or above version 2 with a signed export entry, so ' +
+          'either the file was removed or the index was changed'
+      ]
     },
     {
       // JSON.stringify cannot write 2.0, so the float goes in as text. The
@@ -852,7 +1310,7 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
       binary: 'pass',
       script: 'pass',
       steps: [],
-      says: ['cannot tell which'],
+      says: ['cannot tell which', PASS_LIMITS],
       saysNot: ['FAIL']
     },
     {
@@ -865,7 +1323,10 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
       binary: 'fail',
       script: 'fail',
       steps: [1, 5],
-      says: ['no readable schema version']
+      says: [
+        'no readable schema version',
+        'and the Birdbrain verifier rejects such an index outright'
+      ]
     },
     // Codex review of #1495. These three are well-formed JSON whose `artifacts`
     // all match, so step 1 passes and only `schemaVersion` is unusable. The
@@ -913,6 +1374,536 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
         }
       })
     }
+  })
+
+  // #1453: each of these blocks once printed its MISMATCH line and exited 0, so
+  // only verify.sh could fail the package. Each case runs the runbook's own
+  // block, under the harness and under a plain shell, which has no pipefail to
+  // carry a failure out of a loop.
+  describe("the runbook's step 5 blocks on a tampered package", () => {
+    const screenshotOf = (dir: string): string => {
+      const capture = readFileSync(join(dir, 'manifest.jsonl'), 'utf-8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; screenshotHash?: string })
+        .find((line) => line.type === 'capture')!
+      return screenshotPath(capture.screenshotHash!)
+    }
+
+    const TAMPERED = [
+      {
+        name: 'a substituted page',
+        file: 'page',
+        marker: CONTENT_BLOCK,
+        path: () => join('pages', `${captureId}.mhtml`),
+        mismatch: () => 'CONTENT MISMATCH',
+        // The block goes on to the screenshot after the page fails.
+        alsoSays: () => 'screenshot OK'
+      },
+      {
+        name: 'a changed screenshot',
+        file: 'screenshot',
+        marker: CONTENT_BLOCK,
+        path: () => screenshotOf(packageDir),
+        mismatch: () => 'SCREENSHOT MISMATCH',
+        alsoSays: () => 'content OK'
+      },
+      {
+        name: 'a substituted exhibit',
+        file: 'exhibit',
+        marker: EXHIBIT_BLOCK,
+        path: () => join('attachments', `${exhibitId}.zip`),
+        mismatch: () => `EXHIBIT ${exhibitNumber} MISMATCH`
+      },
+      {
+        name: 'a substituted derived file',
+        file: 'derived file',
+        marker: DERIVED_BLOCK,
+        path: () => `pages/${captureId}_thumb.jpg`,
+        mismatch: () => `DERIVED FILE MISMATCH: pages/${captureId}_thumb.jpg`
+      }
+    ]
+
+    it.skipIf(!RUNS)('pass the good package under a plain shell', () => {
+      const GOOD = [
+        { marker: CONTENT_BLOCK, says: ['content OK', 'screenshot OK'] },
+        { marker: EXHIBIT_BLOCK, says: [`exhibit ${exhibitNumber} OK`] },
+        { marker: DERIVED_BLOCK, says: [`derived pages/${captureId}_thumb.jpg OK`] }
+      ]
+      // One shell per block, so each status is that block's own.
+      for (const { marker, says } of GOOD) {
+        const result = runPlain(
+          [pickCapture(captureId), step5Block(packageDir, marker)],
+          packageDir
+        )
+        expect(result.status, result.stdout).toBe(0)
+        expect(result.stdout).not.toContain('MISMATCH')
+        for (const text of says) expect(result.stdout).toContain(text)
+      }
+    })
+
+    it.skipIf(!RUNS)('pass a capture entry with no screenshot hash', () => {
+      // The block reads only $line, so dropping the field from it is an entry
+      // that anchors no screenshot.
+      const noShot: RunbookBlock = {
+        ...pickCapture(captureId),
+        code: `line=$(jq -c 'select(.type == "capture" and .captureId == "${captureId}") | del(.screenshotHash)' manifest.jsonl)\n`
+      }
+      const blocks = [noShot, step5Block(packageDir, CONTENT_BLOCK)]
+
+      const harness = runRunbookBlocks(blocks, { cwd: packageDir })
+      expect(harness.ok, `${harness.stdout}\n${harness.stderr}`).toBe(true)
+      const plain = runPlain(blocks, packageDir)
+      expect(plain.status, plain.stdout).toBe(0)
+      for (const out of [harness.stdout, plain.stdout]) {
+        expect(out).toContain('content OK')
+        expect(out).not.toMatch(/screenshot/i)
+      }
+    })
+
+    // Pasted into a fresh shell without step 2, the block has no hash to compare, and an
+    // empty want equals the empty got of a page it could not name.
+    it.skipIf(!RUNS)('exit non-zero when $line holds no expected hash', () => {
+      const noHash: RunbookBlock = {
+        ...pickCapture(captureId),
+        code: `line=$(jq -c 'select(.type == "capture" and .captureId == "${captureId}") | del(.contentHash)' manifest.jsonl)\n`
+      }
+      for (const blocks of [
+        [step5Block(packageDir, CONTENT_BLOCK)],
+        [noHash, step5Block(packageDir, CONTENT_BLOCK)]
+      ]) {
+        const harness = runRunbookBlocks(blocks, { cwd: packageDir })
+        expect(harness.ok, harness.stdout).toBe(false)
+        // Under nounset an unset $line aborts the block before it prints a verdict.
+        if (blocks.length > 1) {
+          expect(harness.stdout).toContain('CONTENT MISMATCH: no expected hash')
+        }
+        for (const shell of ['sh', 'bash'] as const) {
+          const plain = runPlain(blocks, packageDir, shell)
+          expect(plain.status, `${shell}: ${plain.stdout}`).not.toBe(0)
+          expect(plain.stdout).toContain('CONTENT MISMATCH: no expected hash')
+          expect(plain.stdout).not.toContain('content OK')
+        }
+      }
+    })
+
+    // A loop that kept only its last file's result would pass every one-file case above,
+    // so this package encloses two of each and damages only the one read first.
+    it.skipIf(!RUNS)(
+      'exit non-zero when an earlier file differs and a later one matches',
+      async () => {
+        const screenshot = await sharp({
+          create: { width: 24, height: 24, channels: 4, background: { r: 9, g: 9, b: 9, alpha: 1 } }
+        })
+          .png()
+          .toBuffer()
+        const payload = '<html><body>Second capture</body></html>'
+        const { capture: second } = await ingestMhtmlCapture({
+          caseId,
+          url: 'https://example.com/second',
+          title: 'Second Page',
+          timestamp: '2026-04-05T12:02:00.000Z',
+          stream: Readable.from([Buffer.from(payload)]) as unknown as ReadableStream<Uint8Array>,
+          textContent: payload,
+          headers: {},
+          browserVersion: '',
+          userAgent: '',
+          httpStatus: 200,
+          extensionVersion: '',
+          operatorId: 'op',
+          operatorName: 'Test Operator',
+          toolVersion: '0.1.0',
+          screenshot
+        })
+        const attachment = join(tempDir, 'uploads', 'second.zip')
+        writeFileSync(attachment, Buffer.from('PK\u0003\u0004 second attachment payload'))
+        const [staged] = await uploadToStaging(caseId, [attachment])
+        await commitStagedFiles(caseId, [staged.id])
+        await backfillCase(caseId, { toolVersion: '0.1.0' })
+        const dir = await exportPackage('runbook-two-of-each')
+
+        const lines = readFileSync(join(dir, 'manifest.jsonl'), 'utf-8')
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+        const exhibits = lines
+          .filter((line) => line.type === 'exhibit')
+          .map((line) => ({
+            number: line.exhibitNumber as number,
+            rel: (line.path as string).split('/').slice(1).join('/')
+          }))
+        const derived = lines
+          .filter((line) => line.type === 'derivation')
+          .map((line) => `pages/${(line.outputPath as string).split('/').pop()}`)
+        expect(exhibits).toHaveLength(2)
+        expect(exhibits[0].rel).toBe(`attachments/${exhibitId}.zip`)
+        expect(derived).toEqual([`pages/${captureId}_thumb.jpg`, `pages/${second.id}_thumb.jpg`])
+
+        for (const path of [exhibits[0].rel, derived[0]]) {
+          const bytes = readFileSync(join(dir, path))
+          bytes[0] ^= 0xff
+          writeFileSync(join(dir, path), bytes)
+        }
+
+        const CASES = [
+          {
+            marker: EXHIBIT_BLOCK,
+            mismatch: `EXHIBIT ${exhibits[0].number} MISMATCH`,
+            ok: `exhibit ${exhibits[1].number} OK`
+          },
+          {
+            marker: DERIVED_BLOCK,
+            mismatch: `DERIVED FILE MISMATCH: ${derived[0]}`,
+            ok: `derived ${derived[1]} OK`
+          }
+        ]
+        for (const { marker, mismatch, ok } of CASES) {
+          const blocks = [step5Block(dir, marker)]
+          const harness = runRunbookBlocks(blocks, { cwd: dir })
+          expect(harness.ok, harness.stdout).toBe(false)
+          expect(harness.failedBlock).toMatch(/\(Step 5/)
+
+          const plain = runPlain(blocks, dir)
+          expect(plain.status, plain.stdout).not.toBe(0)
+          for (const out of [harness.stdout, plain.stdout]) {
+            expect(out).toContain(mismatch)
+            expect(out).toContain(ok)
+          }
+        }
+      }
+    )
+
+    // #2203: each block once read a manifest it could not open or parse as one holding no
+    // exhibit, and exited 0. A row that `keepsRead` damages the manifest after its exhibits,
+    // so the block still reports the entries jq read before it failed.
+    const EMPTY_MANIFEST = 'CHAIN MISSING OR EMPTY: manifest.jsonl'
+    const UNREAD_MANIFEST = [
+      { name: 'a missing manifest', damage: (path: string) => rmSync(path), says: EMPTY_MANIFEST },
+      {
+        name: 'an empty manifest',
+        damage: (path: string) => writeFileSync(path, ''),
+        says: EMPTY_MANIFEST
+      },
+      {
+        name: 'a manifest of one blank line',
+        damage: (path: string) => writeFileSync(path, '\n'),
+        says: EMPTY_MANIFEST
+      },
+      {
+        name: 'a manifest of whitespace only',
+        damage: (path: string) => writeFileSync(path, '   \n\n'),
+        says: EMPTY_MANIFEST
+      },
+      {
+        name: 'a manifest holding only null',
+        damage: (path: string) => writeFileSync(path, 'null\n'),
+        says: EMPTY_MANIFEST
+      },
+      {
+        name: 'a manifest line that is not JSON',
+        damage: (path: string) => appendFileSync(path, 'not json\n'),
+        says: 'CHAIN UNREADABLE: manifest.jsonl',
+        keepsRead: true
+      },
+      {
+        name: 'a manifest line jq cannot index',
+        damage: (path: string) => appendFileSync(path, '5\n'),
+        says: 'CHAIN UNREADABLE: manifest.jsonl',
+        keepsRead: true
+      },
+      // The entry test stops at the first object, so only a manifest with none before its bad
+      // line fails if that test ran before the read and named the manifest empty.
+      {
+        name: 'a manifest whose only line is not JSON',
+        damage: (path: string) => writeFileSync(path, 'not json\n'),
+        says: 'CHAIN UNREADABLE: manifest.jsonl'
+      },
+      {
+        name: 'a manifest whose only line jq cannot index',
+        damage: (path: string) => writeFileSync(path, '5\n'),
+        says: 'CHAIN UNREADABLE: manifest.jsonl'
+      }
+    ]
+
+    for (const { name, damage, says, keepsRead } of UNREAD_MANIFEST) {
+      it.skipIf(!RUNS)(`exit non-zero on ${name}`, () => {
+        const dir = corruptedCopy(`runbook-unread-${name.replace(/\W/g, '-')}`)
+        const blocks = [EXHIBIT_BLOCK, DERIVED_BLOCK].map((marker) => step5Block(dir, marker))
+        const intact = blocks.map((block) => runPlain([block], dir))
+        damage(join(dir, 'manifest.jsonl'))
+        blocks.forEach((block, i) => {
+          expect(intact[i].status, intact[i].stdout).toBe(0)
+          expect(intact[i].stdout).not.toBe('')
+          const harness = runRunbookBlocks([block], { cwd: dir })
+          expect(harness.ok, harness.stdout).toBe(false)
+          for (const shell of ['sh', 'bash'] as const) {
+            const plain = runPlain([block], dir, shell)
+            expect(plain.status, `${shell}: ${plain.stdout}`).not.toBe(0)
+            expect(plain.stdout).toBe(`${says}\n${keepsRead ? intact[i].stdout : ''}`)
+          }
+        })
+      })
+    }
+
+    for (const row of TAMPERED) {
+      it.skipIf(!RUNS)(`exit non-zero on ${row.name}`, () => {
+        const dir = corruptedCopy(`runbook-${row.name.replace(/\W/g, '-')}`)
+        const path = join(dir, row.path())
+        const bytes = readFileSync(path)
+        bytes[0] ^= 0xff
+        writeFileSync(path, bytes)
+        const blocks = [pickCapture(captureId), step5Block(dir, row.marker)]
+
+        const harness = runRunbookBlocks(blocks, { cwd: dir })
+        expect(harness.ok, harness.stdout).toBe(false)
+        expect(harness.failedBlock).toMatch(/\(Step 5/)
+        expect(harness.stdout).toContain(row.mismatch())
+
+        const plain = runPlain(blocks, dir)
+        expect(plain.status, plain.stdout).not.toBe(0)
+        expect(plain.stdout).toContain(row.mismatch())
+        if (row.alsoSays) expect(plain.stdout).toContain(row.alsoSays())
+      })
+
+      it.skipIf(!RUNS)(`exit non-zero on a deleted ${row.file}`, () => {
+        const dir = corruptedCopy(`runbook-deleted-${row.file.replace(/ /g, '-')}`)
+        rmSync(join(dir, row.path()))
+        const blocks = [pickCapture(captureId), step5Block(dir, row.marker)]
+
+        // Under errexit and pipefail the failed hash aborts the block before it
+        // prints a verdict, so only the failure is pinned here.
+        const harness = runRunbookBlocks(blocks, { cwd: dir })
+        expect(harness.ok, harness.stdout).toBe(false)
+        expect(harness.failedBlock).toMatch(/\(Step 5/)
+
+        const plain = runPlain(blocks, dir)
+        expect(plain.status, plain.stdout).not.toBe(0)
+        expect(plain.stdout).toContain(row.mismatch())
+        if (row.alsoSays) expect(plain.stdout).toContain(row.alsoSays())
+      })
+    }
+  })
+
+  // Step 4 of docs/plans/2026-10-10-capture-engine-first-slice.md: the two
+  // verifiers agree on each file present, absent, changed and missing, in a
+  // package the export path wrote from a Capture built by hand. A changed or
+  // missing file is written with its index row made to agree, so step 5 is
+  // the only step of verify.sh left to catch it.
+  describe('the Transaction Record and the PDF in both shipped verifiers (#1926)', () => {
+    const ENGINE_ID = 'engine-capture'
+    const FILES = [
+      {
+        label: 'Transaction Record',
+        check: 'transaction record',
+        field: 'transactionRecordHash',
+        path: transactionRecordPath(ENGINE_HASHES.transactionRecord)
+      },
+      { label: 'PDF', check: 'pdf', field: 'pdfHash', path: pdfPath(ENGINE_HASHES.pdf) }
+    ]
+
+    const engineExport = async (name: string, fields?: EngineEntryFields): Promise<string> => {
+      await seedEngineCapture({
+        caseDir: join(tempDir, 'captures', caseId),
+        caseId,
+        captureId: ENGINE_ID,
+        store: defaultCaptureStore,
+        fields
+      })
+      return exportPackage(name)
+    }
+
+    const reindex = (dir: string, path: string): void => {
+      const indexPath = join(dir, 'evidence.json')
+      const evidence = JSON.parse(readFileSync(indexPath, 'utf-8')) as {
+        artifacts: Array<{ path: string; sha256: string; sizeBytes: number }>
+      }
+      evidence.artifacts = evidence.artifacts.flatMap((artifact) => {
+        if (artifact.path !== path) return [artifact]
+        if (!existsSync(join(dir, path))) return []
+        const bytes = readFileSync(join(dir, path))
+        return [{ path, sha256: sha256(bytes), sizeBytes: bytes.length }]
+      })
+      writeFileSync(indexPath, JSON.stringify(evidence, null, 2))
+    }
+
+    const binaryRow = (dir: string, check: string) =>
+      verifyEvidencePackage(dir).checks.find((c) => c.name === `capture ${ENGINE_ID} ${check}`)
+
+    it.skipIf(!RUNS)('agree on both files present: PASS', async () => {
+      const dir = await engineExport('engine-present')
+      const result = checkConformance(dir)
+      expect({ binary: result.binary, script: result.script }, result.scriptOutput).toEqual({
+        binary: 'pass',
+        script: 'pass'
+      })
+      for (const { check } of FILES) expect(binaryRow(dir, check)?.status).toBe('pass')
+      expect(result.scriptOutput).toContain(
+        '1 Transaction Record(s) and 1 PDF(s) bound to the signed chain'
+      )
+    })
+
+    it.skipIf(!RUNS)('agree on an entry that anchors neither: SKIP, and no FAIL', async () => {
+      const dir = await engineExport('engine-absent', ENGINE_ENTRY_FIELDS_WITHOUT_FILES)
+      const result = checkConformance(dir)
+      expect({ binary: result.binary, script: result.script }, result.scriptOutput).toEqual({
+        binary: 'pass',
+        script: 'pass'
+      })
+      for (const { check } of FILES) expect(binaryRow(dir, check)?.status).toBe('skip')
+      expect(result.scriptOutput).toContain(
+        '0 Transaction Record(s) and 0 PDF(s) bound to the signed chain'
+      )
+    })
+
+    for (const { label, check, field, path } of FILES) {
+      it.skipIf(!RUNS)(`agree on a changed byte in the ${label}: FAIL`, async () => {
+        const dir = await engineExport(`engine-changed-${check.replace(/\W/g, '-')}`)
+        const bytes = readFileSync(join(dir, path))
+        bytes[0] ^= 0xff
+        writeFileSync(join(dir, path), bytes)
+        reindex(dir, path)
+        const result = checkConformance(dir)
+        expect(
+          { binary: result.binary, script: result.script, steps: result.scriptSteps },
+          result.scriptOutput
+        ).toEqual({ binary: 'fail', script: 'fail', steps: [5] })
+        expect(binaryRow(dir, check)).toMatchObject({
+          status: 'fail',
+          reason: `capture ${ENGINE_ID}: ${label} hash does not match manifest`
+        })
+        expect(result.scriptOutput).toContain(
+          `FAIL [step 5] capture ${ENGINE_ID}: ${path} does not match its own content address`
+        )
+      })
+
+      it.skipIf(!RUNS)(`agree on a missing ${label}: FAIL`, async () => {
+        const dir = await engineExport(`engine-missing-${check.replace(/\W/g, '-')}`)
+        rmSync(join(dir, path))
+        reindex(dir, path)
+        const result = checkConformance(dir)
+        expect(
+          { binary: result.binary, script: result.script, steps: result.scriptSteps },
+          result.scriptOutput
+        ).toEqual({ binary: 'fail', script: 'fail', steps: [5] })
+        expect(binaryRow(dir, check)).toMatchObject({
+          status: 'fail',
+          reason: `capture ${ENGINE_ID}: ${label} file missing`
+        })
+        expect(result.scriptOutput).toContain(
+          `FAIL [step 5] capture ${ENGINE_ID}: ${path} is missing but its signed entry carries ` +
+            `a ${field}`
+        )
+      })
+    }
+
+    it.skipIf(!RUNS)("runs the runbook's step 5 commands over both files", async () => {
+      const dir = await engineExport('engine-runbook')
+      const step5 = step5Block(dir, CONTENT_BLOCK)
+      const result = runRunbookBlocks([pickCapture(ENGINE_ID), step5], { cwd: dir })
+      expect(result.ok, `${result.stdout}\n${result.stderr}`).toBe(true)
+      expect(result.stdout).toContain('content OK')
+      for (const { check } of FILES) expect(result.stdout).toContain(`${check} OK`)
+      expect(runPlain([pickCapture(ENGINE_ID), step5], dir).status).toBe(0)
+    })
+
+    // #1453: these lines once printed a hash beside a "must equal" comment and
+    // compared nothing, so the block passed whatever the file held.
+    for (const { label, check, path } of FILES) {
+      it.skipIf(!RUNS)(`fails the runbook's step 5 block on a changed ${label}`, async () => {
+        const dir = await engineExport(`engine-runbook-${check.replace(/\W/g, '-')}`)
+        const bytes = readFileSync(join(dir, path))
+        bytes[0] ^= 0xff
+        writeFileSync(join(dir, path), bytes)
+        const step5 = step5Block(dir, CONTENT_BLOCK)
+        const mismatch = `${check.toUpperCase()} MISMATCH`
+
+        const result = runRunbookBlocks([pickCapture(ENGINE_ID), step5], { cwd: dir })
+        expect(result.ok, result.stdout).toBe(false)
+        expect(result.failedBlock).toMatch(/\(Step 5/)
+        expect(result.stdout).toContain(mismatch)
+        expect(result.stdout).toContain('content OK')
+
+        const plain = runPlain([pickCapture(ENGINE_ID), step5], dir)
+        expect(plain.status, plain.stdout).not.toBe(0)
+        expect(plain.stdout).toContain(mismatch)
+      })
+    }
+
+    // Step 10: a PDF the ingest stored, as a background Recapture hands it over, exported
+    // through the real export path.
+    describe('a PDF the ingest stored (step 10)', () => {
+      const PDF = Buffer.from('%PDF-1.4 invented print of a background capture')
+      const printedPath = pdfPath(sha256(PDF))
+
+      const printedExport = async (name: string): Promise<{ dir: string; id: string }> => {
+        const page = '<html><body>Printed page</body></html>'
+        const { capture } = await ingestMhtmlCapture(
+          {
+            caseId,
+            url: 'http://example.com/printed',
+            title: 'Printed Page',
+            timestamp: '2026-04-05T12:05:00.000Z',
+            stream: Readable.from([Buffer.from(page)]) as unknown as ReadableStream<Uint8Array>,
+            textContent: page,
+            headers: {},
+            browserVersion: '',
+            userAgent: '',
+            httpStatus: 200,
+            operatorId: 'op',
+            operatorName: 'Test Operator',
+            toolVersion: '0.1.0',
+            screenshot: Buffer.from('invented screenshot bytes'),
+            method: 'background',
+            inventory: CaptureInventorySchema.parse({
+              ...ENGINE_INVENTORY,
+              transactionRecord: { present: false, reason: 'failed' }
+            }),
+            scrollToLoad: ScrollToLoadRecordSchema.parse(ENGINE_SCROLL_TO_LOAD),
+            boundTlsAbsent: 'not-recorded',
+            pdf: PDF
+          },
+          async () => null
+        )
+        return { dir: await exportPackage(name), id: capture.id }
+      }
+
+      const pdfRow = (dir: string, id: string) =>
+        verifyEvidencePackage(dir).checks.find((c) => c.name === `capture ${id} pdf`)
+
+      it.skipIf(!RUNS)('agree on it: PASS', async () => {
+        const { dir, id } = await printedExport('printed-present')
+        expect(readFileSync(join(dir, printedPath)).equals(PDF)).toBe(true)
+        const result = checkConformance(dir)
+        expect({ binary: result.binary, script: result.script }, result.scriptOutput).toEqual({
+          binary: 'pass',
+          script: 'pass'
+        })
+        expect(pdfRow(dir, id)?.status).toBe('pass')
+        expect(result.scriptOutput).toContain(
+          '0 Transaction Record(s) and 1 PDF(s) bound to the signed chain'
+        )
+      })
+
+      it.skipIf(!RUNS)('agree on a changed byte in it: FAIL', async () => {
+        const { dir, id } = await printedExport('printed-changed')
+        const bytes = readFileSync(join(dir, printedPath))
+        bytes[bytes.length - 1] ^= 0xff
+        writeFileSync(join(dir, printedPath), bytes)
+        reindex(dir, printedPath)
+        const result = checkConformance(dir)
+        expect(
+          { binary: result.binary, script: result.script, steps: result.scriptSteps },
+          result.scriptOutput
+        ).toEqual({ binary: 'fail', script: 'fail', steps: [5] })
+        expect(pdfRow(dir, id)).toMatchObject({
+          status: 'fail',
+          reason: `capture ${id}: PDF hash does not match manifest`
+        })
+        expect(result.scriptOutput).toContain(
+          `FAIL [step 5] capture ${id}: ${printedPath} does not match its own content address`
+        )
+      })
+    })
   })
 
   it.skipIf(!RUNS)('prints an INCOMPLETE verdict above the checks, as it does a PASS', () => {
@@ -1031,7 +2022,616 @@ describe('the shipped runbook and verify.sh, executed against a real evidence pa
   })
 })
 
+// #2084: the receipt block on the hand-written receipt package. Its tokens are synthetic
+// and the package encloses no root, so every receipt fails here; the passing case, with
+// tokens from the local test authority, is in sharedCaseExport.test.ts.
+describe("the runbook's receipt block under a plain shell", () => {
+  const receiptBlocks = extractRunbookBlocks(
+    buildVerifyRunbook(
+      {
+        requiredSchemaVersion: MANIFEST_SCHEMA_VERSION,
+        readerSchemaVersion: MANIFEST_SCHEMA_VERSION,
+        appVersion: '0.0.0'
+      },
+      { holdsPassiveCapture: false }
+    )
+  ).filter((block) => block.code.includes('receipt=$(mktemp)'))
+  const [receiptBlock] = receiptBlocks
+  let dir = ''
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'bb-runbook-receipt-'))
+  })
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('finds the one receipt block', () => {
+    expect(receiptBlocks).toHaveLength(1)
+    expect(receiptBlock.placeholders).toEqual([])
+  })
+
+  for (const shell of ['sh', 'bash'] as const) {
+    it.skipIf(!RUNS)(`exits non-zero under ${shell} on a receipt that does not verify`, () => {
+      const { mergeIndex } = writeReceiptPackage(dir, { wrongImprint: true })
+      // The member's chain, read after the Owner's, holds no receipt to reset the status.
+      const memberChain = join(dir, memberChainPath(RECEIPT_MEMBER_ID))
+      expect(existsSync(memberChain)).toBe(true)
+      const memberReceipts = readFileSync(memberChain, 'utf-8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { type: string; subject?: string })
+        .filter((entry) => entry.type === 'timestamp' && entry.subject === 'entry')
+      expect(memberReceipts).toEqual([])
+      const plain = runPlain([receiptBlock], dir, shell)
+      expect(plain.stdout.trim()).toBe(`RECEIPT FAIL: merge #${mergeIndex} of manifest.jsonl`)
+      expect(plain.status).not.toBe(0)
+    })
+
+    it.skipIf(!RUNS)(`exits non-zero under ${shell} on a receipt naming no merge`, () => {
+      const { receiptIndex } = writeReceiptPackage(dir, { namesNoMerge: true })
+      const plain = runPlain([receiptBlock], dir, shell)
+      expect(plain.stdout.trim()).toBe(
+        `RECEIPT NAMES NO MERGE: entry ${receiptIndex} of manifest.jsonl`
+      )
+      expect(plain.status).not.toBe(0)
+    })
+  }
+
+  // #2203: a chain the block could not parse, and a package holding no chain, once exited 0
+  // having checked nothing. The package without a receipt passes, so in each case below the
+  // status comes from the damaged input alone.
+  const memberChain = memberChainPath(RECEIPT_MEMBER_ID)
+  const lineageChain = lineageChainPath('source-case', RECEIPT_MEMBER_ID)
+  const UNREAD_CHAIN = [
+    {
+      name: 'the package manifest holds a line that is not JSON',
+      damage: () => appendFileSync(join(dir, 'manifest.jsonl'), 'not json\n'),
+      says: 'CHAIN UNREADABLE: manifest.jsonl'
+    },
+    {
+      name: "a member's chain holds a line that is not JSON",
+      damage: () => appendFileSync(join(dir, memberChain), 'not json\n'),
+      says: `CHAIN UNREADABLE: ${memberChain}`
+    },
+    {
+      name: 'a lineage chain holds a line that is not JSON',
+      damage: () => {
+        mkdirSync(dirname(join(dir, lineageChain)), { recursive: true })
+        writeFileSync(join(dir, lineageChain), 'not json\n')
+      },
+      says: `CHAIN UNREADABLE: ${lineageChain}`
+    },
+    {
+      name: 'the package holds no chain',
+      damage: () => {
+        rmSync(join(dir, 'manifest.jsonl'))
+        rmSync(join(dir, memberChain))
+      },
+      says: 'CHAIN MISSING OR EMPTY: manifest.jsonl'
+    },
+    {
+      name: "the package manifest is missing beside a member's chain",
+      damage: () => rmSync(join(dir, 'manifest.jsonl')),
+      says: 'CHAIN MISSING OR EMPTY: manifest.jsonl'
+    },
+    {
+      name: 'the package manifest is empty',
+      damage: () => writeFileSync(join(dir, 'manifest.jsonl'), ''),
+      says: 'CHAIN MISSING OR EMPTY: manifest.jsonl'
+    },
+    {
+      name: 'the package manifest is one blank line',
+      damage: () => writeFileSync(join(dir, 'manifest.jsonl'), '\n'),
+      says: 'CHAIN MISSING OR EMPTY: manifest.jsonl'
+    },
+    {
+      name: 'the package manifest is whitespace only',
+      damage: () => writeFileSync(join(dir, 'manifest.jsonl'), '   \n\n'),
+      says: 'CHAIN MISSING OR EMPTY: manifest.jsonl'
+    },
+    {
+      name: 'the package manifest holds only null',
+      damage: () => writeFileSync(join(dir, 'manifest.jsonl'), 'null\n'),
+      says: 'CHAIN MISSING OR EMPTY: manifest.jsonl'
+    },
+    {
+      name: 'the package manifest holds a line jq cannot index',
+      damage: () => appendFileSync(join(dir, 'manifest.jsonl'), '5\n'),
+      says: 'CHAIN UNREADABLE: manifest.jsonl'
+    },
+    // As in step 5, only a manifest with no object before its bad line pins the read first.
+    {
+      name: "the package manifest's only line is not JSON",
+      damage: () => writeFileSync(join(dir, 'manifest.jsonl'), 'not json\n'),
+      says: 'CHAIN UNREADABLE: manifest.jsonl'
+    },
+    {
+      name: "the package manifest's only line is one jq cannot index",
+      damage: () => writeFileSync(join(dir, 'manifest.jsonl'), '5\n'),
+      says: 'CHAIN UNREADABLE: manifest.jsonl'
+    }
+  ]
+
+  for (const shell of ['sh', 'bash'] as const) {
+    it.skipIf(!RUNS)(`exits 0 under ${shell} on chains that hold no receipt`, () => {
+      writeReceiptPackage(dir, { withoutReceipt: true })
+      const plain = runPlain([receiptBlock], dir, shell)
+      expect(plain.stdout).toBe('')
+      expect(plain.status).toBe(0)
+    })
+
+    // A member who has written nothing yet holds an empty chain file (manifest.ts).
+    it.skipIf(!RUNS)(`exits 0 under ${shell} beside an empty member chain`, () => {
+      writeReceiptPackage(dir, { withoutReceipt: true })
+      writeFileSync(join(dir, memberChain), '')
+      const plain = runPlain([receiptBlock], dir, shell)
+      expect(plain.stdout).toBe('')
+      expect(plain.status).toBe(0)
+    })
+
+    for (const { name, damage, says } of UNREAD_CHAIN) {
+      it.skipIf(!RUNS)(`exits non-zero under ${shell} when ${name}`, () => {
+        writeReceiptPackage(dir, { withoutReceipt: true })
+        damage()
+        const plain = runPlain([receiptBlock], dir, shell)
+        expect(plain.stdout.trim()).toBe(says)
+        expect(plain.status).not.toBe(0)
+        expect(runRunbookBlocks([receiptBlock], { cwd: dir }).ok).toBe(false)
+      })
+    }
+  }
+
+  // #2254: the block once skipped every absent member chain, so a package with one taken out
+  // passed. These chains carry no receipt, so each status comes from the roster alone. The
+  // block reads no signature, so the entries appended here go unsigned.
+  const OTHER_ID = 'installation-other-2254'
+  const REVOKED_ID = 'installation-revoked-2254'
+  const entriesOf = (path: string): Array<Record<string, unknown>> =>
+    readFileSync(join(dir, path), 'utf-8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+  const append = (path: string, ...bodies: Array<Record<string, unknown>>): void => {
+    for (const body of bodies) {
+      const index = entriesOf(path).length
+      appendFileSync(join(dir, path), `${JSON.stringify({ ...body, index })}\n`)
+    }
+  }
+  const memberAdd = (id: string, code: string) => ({
+    type: 'member-add',
+    caseId: RECEIPT_CASE_ID,
+    memberInstallationId: id,
+    memberPublicKeyPem: `key of ${id}`,
+    memberCode: code,
+    role: 'member'
+  })
+  const revoke = (id: string) => ({
+    type: 'member-revoke',
+    caseId: RECEIPT_CASE_ID,
+    memberInstallationId: id
+  })
+  const merge = (id: string, index: number | null = 0) => ({
+    type: 'merge',
+    caseId: RECEIPT_CASE_ID,
+    heads: [{ installationId: id, index, entryHash: 'e'.repeat(64) }]
+  })
+  const memberPem = (): string => {
+    const add = entriesOf('manifest.jsonl').find(
+      (e) => e.type === 'member-add' && e.memberInstallationId === RECEIPT_MEMBER_ID
+    )
+    return add!.memberPublicKeyPem as string
+  }
+  const ownerChain = memberChainPath(RECEIPT_OWNER_ID)
+  // The package as the member exports it: its own chain is manifest.jsonl, signed by `key`,
+  // and ends in a merge of the Owner's chain, which anchors the Owner's key as verify.sh's
+  // step 4a requires. A null `anchor` leaves that merge out.
+  const exportedByMember = (key: string, anchor: number | null = 0): void => {
+    cpSync(join(dir, 'manifest.jsonl'), join(dir, ownerChain))
+    cpSync(join(dir, memberChain), join(dir, 'manifest.jsonl'))
+    rmSync(join(dir, memberChain))
+    writeFileSync(join(dir, 'signing-public-key.pem'), key)
+    if (anchor !== null) append('manifest.jsonl', merge(RECEIPT_OWNER_ID, anchor))
+  }
+  // Rewrites the first entry of the Owner's chain, its own member-add, after a member export.
+  const ownerClaim = (change: Record<string, unknown>): void => {
+    const [first, ...rest] = entriesOf(ownerChain)
+    const lines = [{ ...first, ...change }, ...rest].map((e) => JSON.stringify(e))
+    writeFileSync(join(dir, ownerChain), `${lines.join('\n')}\n`)
+  }
+  // A fork of the Case: the Owner's chain continues past an import of it, and the member's
+  // chain is a lineage chain of the source Case.
+  const forked = (): void => {
+    append('manifest.jsonl', { type: 'import', caseId: 'fork-2254', sourceCaseId: RECEIPT_CASE_ID })
+    mkdirSync(join(dir, LINEAGE_DIRECTORY, RECEIPT_CASE_ID), { recursive: true })
+    cpSync(join(dir, memberChain), join(dir, lineageChainPath(RECEIPT_CASE_ID, RECEIPT_MEMBER_ID)))
+    rmSync(join(dir, memberChain))
+  }
+  const forkChain = lineageChainPath(RECEIPT_CASE_ID, RECEIPT_MEMBER_ID)
+  const ownerAdd = () => ({ ...memberAdd(RECEIPT_OWNER_ID, 'CO'), role: 'owner' })
+  // The fork shared after its import with OT, whose chain sits at the package's root.
+  const forkedThenShared = (): void => {
+    forked()
+    append('manifest.jsonl', ownerAdd(), memberAdd(OTHER_ID, 'OT'))
+    writeFileSync(join(dir, memberChainPath(OTHER_ID)), '')
+  }
+  // The fork shared after its import with the source Case's member, who exports it: the
+  // Owner's member-add for the fork sits at index 5, and the member's fork chain merges the
+  // Owner's chain at `anchor`.
+  const forkExportedByMember = (anchor: number): void => {
+    const key = memberPem()
+    forked()
+    append('manifest.jsonl', ownerAdd(), {
+      ...memberAdd(RECEIPT_MEMBER_ID, 'RM'),
+      memberPublicKeyPem: key
+    })
+    cpSync(join(dir, 'manifest.jsonl'), join(dir, ownerChain))
+    const own = { ...merge(RECEIPT_OWNER_ID, anchor), caseId: 'fork-2254', index: 0 }
+    writeFileSync(join(dir, 'manifest.jsonl'), `${JSON.stringify(own)}\n`)
+    writeFileSync(join(dir, 'signing-public-key.pem'), key)
+  }
+  // A chain an attacker adds, unsigned, whose only entry claims the Owner.
+  const FORGED_ID = 'installation-forged-2254'
+  const forgedOwner = (): void =>
+    writeFileSync(
+      join(dir, memberChainPath(FORGED_ID)),
+      `${JSON.stringify({ ...memberAdd(FORGED_ID, 'FO'), role: 'owner', index: 0 })}\n`
+    )
+
+  const ROSTER = [
+    {
+      name: "the member's chain is missing",
+      damage: () => rmSync(join(dir, memberChain)),
+      says: `MEMBER CHAIN MISSING: ${memberChain} (member RM)`
+    },
+    {
+      name: 'a member revoked after a merge named its chain is missing',
+      damage: () => {
+        append('manifest.jsonl', revoke(RECEIPT_MEMBER_ID))
+        rmSync(join(dir, memberChain))
+      },
+      says: `MEMBER CHAIN MISSING: ${memberChain} (member RM)`
+    },
+    {
+      name: 'a member no merge names is missing',
+      damage: () => append('manifest.jsonl', memberAdd(OTHER_ID, 'OT')),
+      says: `MEMBER CHAIN MISSING: ${memberChainPath(OTHER_ID)} (member OT)`
+    },
+    {
+      name: 'a revoked member whose chain a merge named before the revoke is missing',
+      damage: () =>
+        append('manifest.jsonl', memberAdd(OTHER_ID, 'OT'), merge(OTHER_ID), revoke(OTHER_ID)),
+      says: `MEMBER CHAIN MISSING: ${memberChainPath(OTHER_ID)} (member OT)`
+    },
+    {
+      name: 'a never-merged member is missing after another member is revoked',
+      damage: () =>
+        append(
+          'manifest.jsonl',
+          memberAdd(OTHER_ID, 'OT'),
+          memberAdd(REVOKED_ID, 'XX'),
+          revoke(REVOKED_ID)
+        ),
+      says: `MEMBER CHAIN MISSING: ${memberChainPath(OTHER_ID)} (member OT)`
+    },
+    {
+      name: "a fork's source Case member chain is missing",
+      damage: () => {
+        forked()
+        rmSync(join(dir, forkChain))
+      },
+      says: `MEMBER CHAIN MISSING: ${forkChain} (member RM)`
+    },
+    {
+      name: "a fork's source Case member chain sits in the fork's own directory",
+      damage: () => {
+        forked()
+        cpSync(join(dir, forkChain), join(dir, memberChain))
+        rmSync(join(dir, forkChain))
+      },
+      says: `MEMBER CHAIN MISSING: ${forkChain} (member RM)`
+    },
+    {
+      name: "a member exported the package under the Owner's key",
+      damage: () => exportedByMember(getPublicKeyPem()),
+      says: `MEMBER CHAIN MISSING: ${memberChain} (member RM)`
+    },
+    // verify.sh's pem() trims only the ends, so a blank inside a line makes another key.
+    {
+      name: 'a member exported the package under a key with a blank inside a line',
+      damage: () => exportedByMember(memberPem().split('\n').join(' \n')),
+      says: `MEMBER CHAIN MISSING: ${memberChain} (member RM)`
+    },
+    {
+      name: 'a member added twice is missing',
+      damage: () => append('manifest.jsonl', memberAdd(OTHER_ID, 'OT'), memberAdd(OTHER_ID, 'OT')),
+      says: `MEMBER CHAIN MISSING: ${memberChainPath(OTHER_ID)} (member OT)`
+    },
+    {
+      name: "a fork's member added after its import is missing",
+      damage: () => {
+        forkedThenShared()
+        rmSync(join(dir, memberChainPath(OTHER_ID)))
+      },
+      says: `MEMBER CHAIN MISSING: ${memberChainPath(OTHER_ID)} (member OT)`
+    },
+    {
+      name: "a member exported the fork and its source Case's chain is missing",
+      damage: () => {
+        forkExportedByMember(6)
+        rmSync(join(dir, forkChain))
+      },
+      says: `MEMBER CHAIN MISSING: ${forkChain} (member RM)`
+    },
+    // #2254 review: an unsigned chain claiming the Owner once replaced the roster.
+    {
+      name: 'an unsigned chain claims the Owner of a fork missing its source chain',
+      damage: () => {
+        forked()
+        rmSync(join(dir, forkChain))
+        forgedOwner()
+      },
+      says: [
+        `OWNER CHAIN NOT ANCHORED: ${memberChainPath(FORGED_ID)}`,
+        `MEMBER CHAIN MISSING: ${forkChain} (member RM)`
+      ].join('\n')
+    },
+    {
+      name: "no merge in the member's chain names the Owner's chain",
+      damage: () => exportedByMember(memberPem(), null),
+      says: `OWNER CHAIN NOT ANCHORED: ${ownerChain}`
+    },
+    {
+      name: "the merge of the Owner's chain stops before the Owner's member-add",
+      damage: () => forkExportedByMember(4),
+      says: `OWNER CHAIN NOT ANCHORED: ${ownerChain}`
+    },
+    {
+      name: 'a chain claims the Owner at an index that is not a number',
+      damage: () => {
+        exportedByMember(memberPem())
+        rmSync(join(dir, ownerChain))
+        writeFileSync(
+          join(dir, memberChainPath(FORGED_ID)),
+          `${JSON.stringify({ ...memberAdd(FORGED_ID, 'FO'), role: 'owner', index: '-1' })}\n`
+        )
+      },
+      says: `OWNER CHAIN MISSING: manifest.jsonl is a member's chain`
+    },
+    {
+      name: 'two chains claim the Owner',
+      damage: () => {
+        exportedByMember(memberPem())
+        forgedOwner()
+      },
+      says: [
+        `OWNER CHAIN NOT ANCHORED: ${memberChainPath(FORGED_ID)}`,
+        'OWNER CLAIMED BY 2 CHAINS'
+      ].join('\n')
+    },
+    {
+      name: "the Owner's chain is missing from a package a member exported",
+      damage: () => {
+        exportedByMember(memberPem())
+        rmSync(join(dir, ownerChain))
+      },
+      says: `OWNER CHAIN MISSING: manifest.jsonl is a member's chain`
+    },
+    {
+      name: "the Owner's chain is missing from a member package holding only member exhibits",
+      damage: () => {
+        exportedByMember(memberPem(), null)
+        rmSync(join(dir, ownerChain))
+      },
+      says: `OWNER CHAIN MISSING: manifest.jsonl is a member's chain`
+    },
+    {
+      name: "the Owner's chain sits under another member's name",
+      damage: () => {
+        exportedByMember(memberPem())
+        cpSync(join(dir, ownerChain), join(dir, memberChainPath(OTHER_ID)))
+        rmSync(join(dir, ownerChain))
+      },
+      says: `OWNER CHAIN MISSING: manifest.jsonl is a member's chain`
+    },
+    {
+      name: "the first member-add of the Owner's chain names a member",
+      damage: () => {
+        exportedByMember(memberPem())
+        ownerClaim({ role: 'member' })
+      },
+      says: `OWNER CHAIN MISSING: manifest.jsonl is a member's chain`
+    },
+    {
+      name: "the Owner's member-add carries no key",
+      damage: () => {
+        exportedByMember(memberPem())
+        ownerClaim({ memberPublicKeyPem: null })
+      },
+      says: `OWNER CHAIN MISSING: manifest.jsonl is a member's chain`
+    }
+  ]
+
+  const INTACT_ROSTER = [
+    {
+      name: 'a member revoked before any merge named its chain is absent',
+      change: () =>
+        append('manifest.jsonl', memberAdd(OTHER_ID, 'OT'), revoke(OTHER_ID), merge(OTHER_ID))
+    },
+    { name: "a fork's source Case member chain is a lineage chain", change: forked },
+    {
+      name: 'a member exported the package under its own key',
+      change: () => exportedByMember(memberPem())
+    },
+    {
+      name: 'a member exported the package under its own key with CRLF line ends',
+      change: () => exportedByMember(memberPem().split('\n').join('\r\n'))
+    },
+    {
+      name: 'a member exported the package under its own key with blank ends',
+      change: () => exportedByMember(`\n ${memberPem()}\t\n`)
+    },
+    {
+      name: 'a revoked member is absent and the merge naming it names no index',
+      change: () =>
+        append('manifest.jsonl', memberAdd(OTHER_ID, 'OT'), merge(OTHER_ID, null), revoke(OTHER_ID))
+    },
+    { name: "a fork's member added after its import holds a chain", change: forkedThenShared },
+    {
+      name: "a member exported the fork, merging the Owner's chain at its member-add",
+      change: () => forkExportedByMember(5)
+    }
+  ]
+
+  for (const shell of ['sh', 'bash'] as const) {
+    for (const { name, damage, says } of ROSTER) {
+      it.skipIf(!RUNS)(`exits non-zero under ${shell} when ${name}`, () => {
+        writeReceiptPackage(dir, { withoutReceipt: true })
+        damage()
+        const plain = runPlain([receiptBlock], dir, shell)
+        expect(plain.stdout.trim()).toBe(says)
+        expect(plain.status).not.toBe(0)
+        expect(runRunbookBlocks([receiptBlock], { cwd: dir }).ok).toBe(false)
+      })
+    }
+
+    for (const { name, change } of INTACT_ROSTER) {
+      it.skipIf(!RUNS)(`exits 0 under ${shell} when ${name}`, () => {
+        writeReceiptPackage(dir, { withoutReceipt: true })
+        change()
+        const plain = runPlain([receiptBlock], dir, shell)
+        expect(plain.stdout).toBe('')
+        expect(plain.status).toBe(0)
+        expect(runRunbookBlocks([receiptBlock], { cwd: dir }).ok).toBe(true)
+      })
+    }
+
+    // An Owner's chain jq cannot read is named once, and the block fails.
+    it.skipIf(!RUNS)(`exits non-zero under ${shell} when the Owner's chain is unreadable`, () => {
+      writeReceiptPackage(dir, { withoutReceipt: true })
+      exportedByMember(memberPem())
+      appendFileSync(join(dir, memberChainPath(RECEIPT_OWNER_ID)), 'not json\n')
+      const plain = runPlain([receiptBlock], dir, shell)
+      expect(plain.stdout.trim()).toBe(`CHAIN UNREADABLE: ${memberChainPath(RECEIPT_OWNER_ID)}`)
+      expect(plain.status).not.toBe(0)
+    })
+  }
+})
+
+// #2253: the merge-head block once piped its chain scan into the loop that compares heads, so
+// a chain jq could not read sent no heads and the block exited 0 on the heads of the others.
+describe("the runbook's merge-head block under a plain shell", () => {
+  const headBlocks = extractRunbookBlocks(
+    buildVerifyRunbook(
+      {
+        requiredSchemaVersion: MANIFEST_SCHEMA_VERSION,
+        readerSchemaVersion: MANIFEST_SCHEMA_VERSION,
+        appVersion: '0.0.0'
+      },
+      { holdsPassiveCapture: false }
+    )
+  ).filter((block) => block.code.includes('echo "head OK'))
+  const [headBlock] = headBlocks
+  const memberChain = memberChainPath(RECEIPT_MEMBER_ID)
+  const lineageChain = lineageChainPath('source-case', RECEIPT_MEMBER_ID)
+  let dir = ''
+
+  /** `head OK` for each head the `merge` entries of `chain` name, read before any damage. */
+  const headsOf = (chain: string): string[] =>
+    readFileSync(join(dir, chain), 'utf-8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { type: string; heads?: Array<Record<string, unknown>> })
+      .filter((entry) => entry.type === 'merge')
+      .flatMap(({ heads }) => heads!.map((h) => `head OK: ${h.installationId} #${h.index}`))
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'bb-runbook-heads-'))
+    // Each chain holds a `merge` naming the other's head, so each damaged case below
+    // still has a matching head in the chain it left readable.
+    writeReceiptPackage(dir, { memberReceipt: true })
+  })
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('finds the one merge-head block', () => {
+    expect(headBlocks).toHaveLength(1)
+    expect(headBlock.section).toMatch(/^Shared Case packages/)
+    expect(headBlock.placeholders).toEqual([])
+  })
+
+  const UNREAD_CHAIN = [
+    {
+      name: "a member's chain holds a line that is not JSON",
+      damage: () => appendFileSync(join(dir, memberChain), 'not json\n'),
+      unread: memberChain,
+      readable: 'manifest.jsonl'
+    },
+    {
+      name: 'the package manifest holds a line that is not JSON',
+      damage: () => appendFileSync(join(dir, 'manifest.jsonl'), 'not json\n'),
+      unread: 'manifest.jsonl',
+      readable: memberChain
+    },
+    {
+      name: "a member's chain holds a line jq cannot index",
+      damage: () => appendFileSync(join(dir, memberChain), '5\n'),
+      unread: memberChain,
+      readable: 'manifest.jsonl'
+    },
+    {
+      name: 'a lineage chain holds a line that is not JSON',
+      damage: () => {
+        mkdirSync(dirname(join(dir, lineageChain)), { recursive: true })
+        writeFileSync(join(dir, lineageChain), 'not json\n')
+      },
+      unread: lineageChain,
+      readable: null
+    }
+  ]
+
+  for (const shell of ['sh', 'bash'] as const) {
+    it.skipIf(!RUNS)(`exits 0 under ${shell} when every head matches`, () => {
+      const heads = [...headsOf(memberChain), ...headsOf('manifest.jsonl')]
+      expect(heads).toHaveLength(2)
+      const plain = runPlain([headBlock], dir, shell)
+      expect(plain.stdout.trim().split('\n')).toEqual(heads)
+      expect(plain.status).toBe(0)
+    })
+
+    for (const { name, damage, unread, readable } of UNREAD_CHAIN) {
+      it.skipIf(!RUNS)(`exits non-zero under ${shell} when ${name}`, () => {
+        const heads =
+          readable === null
+            ? [...headsOf(memberChain), ...headsOf('manifest.jsonl')]
+            : headsOf(readable)
+        expect(heads.length).toBeGreaterThan(0)
+        damage()
+        const plain = runPlain([headBlock], dir, shell)
+        expect(plain.stdout.trim().split('\n')).toEqual([`CHAIN UNREADABLE: ${unread}`, ...heads])
+        expect(plain.status).not.toBe(0)
+        expect(runRunbookBlocks([headBlock], { cwd: dir }).ok).toBe(false)
+      })
+    }
+  }
+})
+
 describe('runbook block extraction', () => {
+  // The blocks are the same in every package; only the manifest schema section
+  // and the paragraph on Captures taken without a click vary, and neither holds
+  // one (verifyRunbook.test.ts).
+  const VERIFY_RUNBOOK = buildVerifyRunbook(
+    {
+      requiredSchemaVersion: MANIFEST_SCHEMA_VERSION,
+      readerSchemaVersion: MANIFEST_SCHEMA_VERSION,
+      appVersion: '0.0.0'
+    },
+    { holdsPassiveCapture: false }
+  )
+
   it('tags each block with the step it sits under and reports its placeholders', () => {
     const blocks = extractRunbookBlocks(VERIFY_RUNBOOK)
     expect(blocks.length).toBeGreaterThanOrEqual(8)

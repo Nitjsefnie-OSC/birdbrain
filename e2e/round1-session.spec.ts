@@ -10,7 +10,7 @@ type Page = import('@playwright/test').Page
 type ElectronApplication = import('@playwright/test').ElectronApplication
 
 // Steps 1 to 7 of the observed-session script
-// (docs/plans/2026-09-05-observed-tester-sessions.md), by machine. The script is
+// (https://github.com/thebristolsound/birdbrain/blob/3732deda582651e2e6f6a7b4ddeb757d9ce83d86/docs/plans/2026-09-05-observed-tester-sessions.md), by machine. The script is
 // walked by a person once per tester; this spec walks the same path on every build
 // so a candidate whose path is broken is caught before it costs a tester's visit.
 // The capture goes in through the Hono server, as every other spec does: the
@@ -18,7 +18,7 @@ type ElectronApplication = import('@playwright/test').ElectronApplication
 
 async function createCase(page: Page, name: string): Promise<string> {
   await page.evaluate(() => {
-    window.location.hash = '/cases/new'
+    window.location.hash = '/cases/new?blank=true'
   })
   await page.waitForSelector('[data-testid="case-name-input"]', { timeout: 10000 })
   await page.fill('[data-testid="case-name-input"]', name)
@@ -155,15 +155,15 @@ test.describe('Round-1 observed session, by machine', () => {
       await expect(page.getByRole('status').filter({ hasText: 'Saved just now' })).toBeVisible()
       await expect(page.getByText('Session note')).toBeVisible()
 
-      // Step 6: hand it to someone without Birdbrain. The default preset is the
-      // full evidence bundle; what the recipient can check is the manifest, the
+      // Step 6: hand it to someone without Birdbrain. The dialog opens on the
+      // Evidence Package; what the recipient can check is the manifest, the
       // certification and the public key, so those are what must be inside.
       await page.click('button[aria-label="Overview"]')
       await page.waitForURL(/#\/cases\/.+\/overview/)
-      await page.getByRole('button', { name: 'Export', exact: true }).click()
-      await page.getByRole('menuitem', { name: 'Export evidence report' }).click()
-      await expect(page.getByRole('heading', { name: 'Export case' })).toBeVisible()
-      await expect(page.getByRole('radio', { name: /Full evidence bundle/ })).toBeChecked()
+      await page.getByTestId('topbar-case-name').click()
+      await page.getByRole('menuitem', { name: 'Export…', exact: true }).click()
+      await expect(page.getByRole('dialog', { name: /^Export / })).toBeVisible()
+      await expect(page.getByRole('radio', { name: /^Evidence Package/ })).toBeChecked()
       await stubSaveDialog(electronApp, bundlePath)
       await page.getByTestId('export-submit').click()
       await expect(page.getByText(`· ${bundlePath}`)).toBeVisible({ timeout: 15000 })

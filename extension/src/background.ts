@@ -16,14 +16,17 @@ import { removeInjectedBirdbrainUi } from '@extension/captureHygiene'
 import { CaptureUiSuppressionError, createCaptureSuppression } from '@extension/captureSuppression'
 import { MAX_SCREENSHOT_BITMAP_BYTES } from '@shared/constants'
 import { matchIgnoredUrl } from '@shared/urlPatterns'
-import { selectionToTagName } from '@shared/selectionKind'
+import { isQuoteTextOf, selectionToTagName } from '@shared/selectionKind'
 import { canonicalizeUrl } from '@shared/urlCanonicalize'
+import { extensionVersionOf } from '@shared/extensionVersion'
 import type {
   CaptureCardDetails,
   ActiveSelectorsResult,
+  ScreenshotKind,
   ScreenshotStatus,
   SelectorMatchInfo
 } from '@shared/schemas'
+import type { ScreenshotCut, StoredScreenshot } from '@extension/toast'
 import type {
   ManualCaptureResponse,
   PopupBlock,
@@ -45,7 +48,7 @@ function captureMhtml(tabId: number): Promise<Blob> {
 }
 
 function getExtensionVersion(): string {
-  return chrome.runtime.getManifest().version
+  return extensionVersionOf(chrome.runtime.getManifest())
 }
 
 function getUserAgentString(): string {
@@ -105,15 +108,14 @@ async function captureScreenshot(tabId: number): Promise<Blob | undefined> {
   }
 }
 
-// The kinds a screenshot path can produce, from most of the page to least.
-// The two full-page helpers fall back down this list rather than fail, so
-// they report what they produced and the caller tells the operator when it
-// is less than what was asked for (#1667).
-type ScreenshotKind = 'scrolling' | 'full-page' | 'viewport' | 'none'
-
+// The two full-page helpers fall back down ScreenshotKind's list rather than
+// fail, so they report what they produced and the caller tells the operator
+// when it is less than what was asked for (#1667). `cut` is set when either
+// full-page kind stopped at the size limit before the end of the page (#2336).
 interface ScreenshotResult {
   blob: Blob | undefined
   kind: ScreenshotKind
+  cut?: ScreenshotCut
 }
 
 const SCREENSHOT_KIND_RANK: Record<ScreenshotKind, number> = {
@@ -130,13 +132,25 @@ const PRODUCED_SCREENSHOT_NOTE: Record<ScreenshotKind, string> = {
   none: 'no screenshot taken'
 }
 
-/** What was asked for and what was taken, or undefined when nothing fell back. */
-function screenshotFallbackNote(
+function cutNote({ reachedHeight, pageHeight }: ScreenshotCut): string {
+  const reached = reachedHeight.toLocaleString('en-US')
+  const full = pageHeight.toLocaleString('en-US')
+  return `partial screenshot: cut at the size limit, ${reached} pixels down a ${full}-pixel page`
+}
+
+/**
+ * How the screenshot taken falls short of the one asked for: a fallback, a cut
+ * at the size limit, or both. Undefined when it does not.
+ */
+function screenshotShortfallNote(
   requested: 'scrolling' | 'full-page',
-  { kind }: ScreenshotResult
+  { kind, cut }: ScreenshotResult
 ): string | undefined {
-  if (SCREENSHOT_KIND_RANK[kind] >= SCREENSHOT_KIND_RANK[requested]) return undefined
-  return `${requested} screenshot failed; ${PRODUCED_SCREENSHOT_NOTE[kind]}`
+  const taken = cut ? cutNote(cut) : PRODUCED_SCREENSHOT_NOTE[kind]
+  if (SCREENSHOT_KIND_RANK[kind] < SCREENSHOT_KIND_RANK[requested]) {
+    return `${requested} screenshot failed; ${taken}`
+  }
+  return cut ? taken : undefined
 }
 
 async function viewportFallback(tabId: number): Promise<ScreenshotResult> {
@@ -152,7 +166,7 @@ async function captureFullPageScreenshot(tabId: number): Promise<ScreenshotResul
     })
     if (response?.screenshot) {
       const res = await fetch(response.screenshot)
-      return { blob: await res.blob(), kind: 'full-page' }
+      return { blob: await res.blob(), kind: 'full-page', cut: response.cut }
     }
     if (response?.suppressionFailed) throw pageNotCleanError(response.error)
     if (response?.error) {
@@ -178,7 +192,7 @@ async function captureScrollingPageScreenshot(tabId: number): Promise<Screenshot
     })
     if (response?.screenshot) {
       const res = await fetch(response.screenshot)
-      return { blob: await res.blob(), kind: 'scrolling' }
+      return { blob: await res.blob(), kind: 'scrolling', cut: response.cut }
     }
     if (response?.suppressionFailed) throw pageNotCleanError(response.error)
     if (response?.error) {
@@ -211,19 +225,20 @@ function matchesDefaultIgnore(url: string): boolean {
   return DEFAULT_IGNORE.some((pattern) => pattern.test(url))
 }
 
-// Deduplication: url -> timestamp of last capture
-const dedupeMap = new Map<string, number>()
-// HOTFIX: auto-capture temporarily disabled — dedupe window only used by auto paths
-// let dedupeWindowMs = 60_000
 const CONTEXT_MENU_PARENT_ID = 'birdbrain-parent'
 const CONTEXT_MENU_FULL_PAGE_ID = 'birdbrain-capture-full-page'
 const CONTEXT_MENU_SCROLLING_ID = 'birdbrain-capture-scrolling'
 const SELECTOR_CONTEXT_MENU_ID = 'birdbrain-create-selector'
 
-// Selector capture dedupe: caseId:url -> timestamp
-const selectorDedupeMap = new Map<string, number>()
+// One capture per tab (#963), shared by manual captures and selection Tags and
+// Quotes, whatever case each targets. A second capture that overlaps refuses
+// with a notice rather than queueing behind or joining the running one; the
+// ruling on #963 gives why.
+const captureRunningTabs = new Set<number>()
+const CAPTURE_RUNNING_NOTICE = 'Not captured — a capture of this page is already running'
 
-// Manual capture in-flight guard: tabId:caseId -> true while capture is in progress
+// Manual captures in flight, tabId:caseId: what STOP_CAPTURE and the popup's
+// "capturing" state read
 const pendingManualCaptures = new Set<string>()
 const cancelledManualCaptures = new Set<string>()
 const uploadingManualCaptures = new Set<string>()
@@ -253,20 +268,28 @@ const selectorSummaryByTab = new Map<number, { url: string; selectors: number; h
 const captureSuppression = createCaptureSuppression({
   suppress: prepareTabForCapture,
   restore: async (tabId) => {
-    // Release the page-side latch (#393) before re-injecting anything, and
-    // only when no capture on the tab is still collecting frames: the first
-    // of two concurrent captures to settle must not un-latch the page while
-    // the second is mid-frame. Safe self-reference — this effect only runs
-    // after createCaptureSuppression has returned.
-    if (!captureSuppression.isCollectingFrames(tabId)) {
-      await chrome.tabs.sendMessage(tabId, { type: 'RELEASE_CAPTURE_UI' }).catch(() => {})
-    }
+    // Release the page-side latch (#393) before re-injecting anything.
+    await releaseCaptureUiWhenIdle(tabId)
     await restoreSelectorHighlights(tabId)
     // A capture that settled while another was mid-frame had its toast held
     // back; the tab may be idle now that this one has released its slot.
     flushHeldToast(tabId)
   }
 })
+
+// Un-latches the page (#393) only when no capture on the tab is still
+// collecting frames: the first of two concurrent captures to finish must not
+// un-latch the page while the second is mid-frame. The check and the send run
+// in one synchronous step, so a capture that opens later sends its
+// PREPARE_FOR_CAPTURE after this release. Safe self-reference: it is only
+// called after createCaptureSuppression has returned.
+function releaseCaptureUiWhenIdle(tabId: number): Promise<void> {
+  if (captureSuppression.isCollectingFrames(tabId)) return Promise.resolve()
+  return chrome.tabs.sendMessage(tabId, { type: 'RELEASE_CAPTURE_UI' }).then(
+    () => {},
+    () => {}
+  )
+}
 
 // Progress toasts are dropped while the tab is collecting frames: showing one
 // would inject it into another capture's frames, and by the time the tab is
@@ -396,8 +419,6 @@ let captureCount = 0
 
 // Selector state
 let activeSelectors: ActiveSelectorsResult = []
-// HOTFIX: auto-capture temporarily disabled
-// let autoCaptureMode: string = 'notify'
 let availableCases: Array<{ id: string; name: string }> = []
 let activeCaseId: string | null = null
 let userIgnoredPatterns: string[] = []
@@ -424,7 +445,11 @@ function rescanActiveTab(): void {
   })
 }
 
-async function checkStatus(): Promise<void> {
+// What the app's status named, for a click that files into the Case it names.
+type StatusAnswer = { connected: boolean; activeCaseId: string | null }
+
+// `onAnswered` hears the status as soon as it is read, before the selector list is asked for.
+async function checkStatus(onAnswered?: (answer: StatusAnswer) => void): Promise<void> {
   try {
     const status = await getStatus()
     const wasConnected = connected
@@ -433,8 +458,6 @@ async function checkStatus(): Promise<void> {
     connected = status.running
     sessionActive = status.sessionActive
     captureCount = status.captureCount
-    // HOTFIX: auto-capture temporarily disabled
-    // autoCaptureMode = status.autoCaptureMode || 'notify'
     availableCases = status.cases || []
     activeCaseId = status.activeCase?.id || null
     // The effective list for the active case (#400): global plus that case's
@@ -444,7 +467,7 @@ async function checkStatus(): Promise<void> {
     userIgnoredPatterns = status.effectiveIgnoredUrlPatterns || status.ignoredUrlPatterns || []
     ignoreRulesLoaded = true
     captureScreenshotsEnabled = status.captureScreenshots !== false
-    // dedupeWindowMs = (status.dedupeWindowSeconds ?? 60) * 1000
+    onAnswered?.({ connected: status.running, activeCaseId: status.activeCase?.id || null })
 
     if (connected && !wasConnected) {
       updateIcon('connected')
@@ -518,6 +541,34 @@ async function checkStatus(): Promise<void> {
     sessionActive = false
     updateIcon('disconnected')
   }
+}
+
+// How long a click waits for the app to name its Active Case before it is refused.
+const CLICK_STATUS_MS = 10_000
+
+type ClickCase = { caseId: string } | { refusal: 'unanswered' | 'no-case' }
+
+// The Case a right-click item or a selection-bar button files into, asked of the app at the
+// click (#2516). The copy the 30 s alarm keeps can name the Case the Operator has since left in
+// the app, and nothing tells the worker about a switch made there.
+async function activeCaseAtClick(): Promise<ClickCase> {
+  let answer: StatusAnswer | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeUp = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, CLICK_STATUS_MS)
+  })
+  // A status that answered within the limit stands, even when the selector list the check
+  // asks for next is still outstanding there.
+  await Promise.race([checkStatus((read) => (answer = read)), timeUp])
+  clearTimeout(timer)
+  if (!answer) return { refusal: 'unanswered' }
+  if (!answer.connected || !answer.activeCaseId) return { refusal: 'no-case' }
+  return { caseId: answer.activeCaseId }
+}
+
+const CLICK_REFUSAL_REASON: Record<'unanswered' | 'no-case', string> = {
+  unanswered: 'Birdbrain did not answer',
+  'no-case': 'no case is active in Birdbrain'
 }
 
 // Poll for status using chrome.alarms for MV3 service worker persistence.
@@ -615,8 +666,6 @@ function selectorFailureMessage(err: unknown): string {
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === SELECTOR_CONTEXT_MENU_ID) {
     if (!tab?.id || !tab.url) return
-    if (!connected) return
-    if (!activeCaseId) return
 
     const selectedText = info.selectionText?.trim()
     if (!selectedText) return
@@ -631,8 +680,17 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       status: 'capturing',
       message: 'Creating selector...'
     })
+    const target = await activeCaseAtClick()
+    if ('refusal' in target) {
+      sendToastWhenCaptureIdle(tab.id, {
+        type: 'UPDATE_CAPTURE_TOAST',
+        status: 'error',
+        message: `Selector not created — ${CLICK_REFUSAL_REASON[target.refusal]}`
+      })
+      return
+    }
     try {
-      await createSelectorFromSelection(tab.id, tab.url, activeCaseId, selectedText)
+      await createSelectorFromSelection(tab.id, tab.url, target.caseId, selectedText)
 
       sendToastWhenCaptureIdle(tab.id, {
         type: 'UPDATE_CAPTURE_TOAST',
@@ -657,17 +715,24 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   )
     return
   if (!tab?.id || !tab.url) return
-  if (!connected) return
-  if (blockedCaptureReason(tab.url) !== null) return
 
-  const targetCaseId = activeCaseId
-  if (!targetCaseId) {
-    console.warn('[Birdbrain] Manual capture skipped: no active case')
+  // Asked even when the copy says the app is not running: a worker started for
+  // this click has not heard from the app yet.
+  const target = await activeCaseAtClick()
+  if ('refusal' in target) {
+    sendCaptureOutcomeToast(tab.id, {
+      type: 'UPDATE_CAPTURE_TOAST',
+      status: 'error',
+      message: `Not captured — ${CLICK_REFUSAL_REASON[target.refusal]}`
+    })
     return
   }
+  // Read after the check, which loaded the ignore rules from its answer. A status check
+  // already in flight can replace them first; they are advisory either way (see checkStatus).
+  if (blockedCaptureReason(tab.url) !== null) return
 
   const scrolling = info.menuItemId === CONTEXT_MENU_SCROLLING_ID
-  manualCaptureTab(tab.id, tab.url, targetCaseId, scrolling)
+  manualCaptureTab(tab.id, tab.url, target.caseId, scrolling)
 })
 
 // --- Capture orchestration ---
@@ -737,81 +802,22 @@ function pageStatusForTab(tabId: number, url: string | undefined): PopupPageStat
   }
 }
 
-// HOTFIX: auto-capture temporarily disabled — shouldCapture/captureTab (session auto-capture)
-// and shouldSelectorCapture/handleSelectorCapture (selector auto-capture) are commented out.
-// Manual capture (popup camera button + context menu) is unaffected.
-/*
-function shouldCapture(url: string): boolean {
-  if (!sessionActive || !connected) return false
-  if (DEFAULT_IGNORE.some((pattern) => pattern.test(url))) return false
-  if (isIgnoredByUser(url)) return false
-
-  // Dedupe check
-  const lastCapture = dedupeMap.get(url)
-  if (lastCapture && Date.now() - lastCapture < dedupeWindowMs) return false
-
-  return true
-}
-
-function shouldSelectorCapture(caseId: string, url: string): boolean {
-  const key = `${caseId}:${url}`
-  const last = selectorDedupeMap.get(key)
-  if (last && Date.now() - last < dedupeWindowMs) return false
-  return true
-}
-
-async function captureTab(tabId: number, url: string): Promise<void> {
-  try {
-    const [mhtmlBlob, tab, textContent, screenshot] = await Promise.all([
-      captureMhtml(tabId),
-      chrome.tabs.get(tabId),
-      getPlainTextFromTab(tabId),
-      captureScreenshotsEnabled ? captureScreenshot(tabId) : Promise.resolve(undefined)
-    ])
-
-    await sendMhtmlCapture({
-      source: 'auto',
-      url,
-      title: tab.title || url,
-      timestamp: new Date().toISOString(),
-      textContent,
-      screenshot,
-      mhtml: mhtmlBlob,
-      browserVersion: getBrowserVersion(),
-      userAgent: getUserAgentString(),
-      extensionVersion: getExtensionVersion(),
-      ...getResponseFactsForCapture(tabId, url)
-    })
-
-    dedupeMap.set(url, Date.now())
-    captureCount++
-    chrome.action.setBadgeText({ text: String(captureCount) })
-  } catch (err) {
-    console.error('[Birdbrain] Auto-capture failed:', err)
-    let message = 'Capture failed'
-    if (err && typeof err === 'object' && 'status' in err) {
-      const apiErr = err as { status: number; detail: string }
-      if (apiErr.status === 400) message = 'Capture rejected: ' + apiErr.detail
-      else if (apiErr.status === 403) message = 'URL is blacklisted'
-      else if (apiErr.status === 500) message = 'Server error - check Birdbrain app'
-    } else if (err instanceof TypeError) {
-      message = "Can't reach Birdbrain - is it running?"
-    }
-    chrome.tabs
-      .sendMessage(tabId, { type: 'UPDATE_CAPTURE_TOAST', status: 'error', message })
-      .catch(() => {})
-  }
-}
-*/
-
 async function manualCaptureTab(
   tabId: number,
   url: string,
   caseId: string,
   scrolling: boolean = false
 ): Promise<void> {
+  if (captureRunningTabs.has(tabId)) {
+    sendCaptureOutcomeToast(tabId, {
+      type: 'UPDATE_CAPTURE_TOAST',
+      status: 'skipped',
+      message: CAPTURE_RUNNING_NOTICE
+    })
+    return
+  }
+  captureRunningTabs.add(tabId)
   const key = `${tabId}:${caseId}`
-  if (pendingManualCaptures.has(key)) return
   pendingManualCaptures.add(key)
   let card: CaptureCardDetails | undefined
   let outcome: Record<string, unknown> | undefined
@@ -836,11 +842,14 @@ async function manualCaptureTab(
         ])
       )
       const [mhtmlBlob, tab, textContent, shot] = frames
-      const fallbackNote =
-        shot && screenshotFallbackNote(scrolling ? 'scrolling' : 'full-page', shot)
+      const shortfallNote =
+        shot && screenshotShortfallNote(scrolling ? 'scrolling' : 'full-page', shot)
 
       // The last capture to finish collecting frames owns the upload toast.
       if (lastOnTab) sendToastWhenCaptureIdle(tabId, { type: 'SHOW_CAPTURE_TOAST' })
+      // A capture refused while these frames were taken says so now, during
+      // the upload, rather than when this capture's own outcome replaces it.
+      flushHeldToast(tabId)
 
       // `url` was read by the caller before the bracket opened. The same
       // two-sample, canonical check as the ingest branch of
@@ -881,12 +890,17 @@ async function manualCaptureTab(
         manifestIndex: result.manifestIndex ?? null
       })
 
-      // A dropped screenshot outranks a fallback: no screenshot of any kind was stored.
+      // A dropped screenshot outranks a fallback or a cut: no screenshot of any kind was stored.
       const toastMessage =
         result.screenshotStatus === 'dropped'
           ? 'Captured (screenshot too large)'
-          : fallbackNote && `Captured (${fallbackNote})`
+          : shortfallNote && `Captured (${shortfallNote})`
       const toastStatus = toastMessage ? 'degraded' : 'success'
+      // What the capture actually stored, so the card names it instead of the
+      // mode that was asked for: a fallback or a cut stored less, a drop stored none.
+      // Absent when no screenshot path ran (screenshots turned off).
+      const storedScreenshot: StoredScreenshot | undefined =
+        result.screenshotStatus === 'dropped' ? 'none' : shot?.cut ? 'partial' : shot?.kind
       if (lastOnTab) {
         card = {
           caseId,
@@ -898,7 +912,12 @@ async function manualCaptureTab(
           manifestIndex: result.manifestIndex ?? null,
           tags: []
         }
-        outcome = { type: 'UPDATE_CAPTURE_TOAST', status: toastStatus, message: toastMessage }
+        outcome = {
+          type: 'UPDATE_CAPTURE_TOAST',
+          status: toastStatus,
+          message: toastMessage,
+          storedScreenshot
+        }
       }
     })
     // The card mounts only after upload AND suppression restoration have settled.
@@ -943,6 +962,7 @@ async function manualCaptureTab(
     // otherwise, so a failure is never silent.
     sendCaptureOutcomeToast(tabId, { type: 'UPDATE_CAPTURE_TOAST', status: 'error', message })
   } finally {
+    captureRunningTabs.delete(tabId)
     pendingManualCaptures.delete(key)
     cancelledManualCaptures.delete(key)
     uploadingManualCaptures.delete(key)
@@ -992,19 +1012,23 @@ function quoteNoteTitle(pageTitle: string, url: string): string {
   return `Quote - ${pageTitle.trim() || url}`.slice(0, 160)
 }
 
-// The manual path reports a dropped screenshot or a screenshot fallback as a
+// The manual path reports a dropped, fallen-back or cut-short screenshot as a
 // 'degraded' toast. The bar has no toast, so the same fact rides its inline
 // result — without it a capture lands short of a frame and reads as an
 // unqualified success. A dropped screenshot wins, as it does on the toast.
+// When the route bound to a capture the case already held, this action
+// acquired nothing and stored no screenshot, so no note rides the result: the
+// shortfall of the frames taken en route describes bytes the route discarded.
 function attachDetail(
   base: string,
-  result: { screenshotStatus: ScreenshotStatus; screenshotWarning?: string },
-  fallbackNote?: string
+  result: { captured: boolean; screenshotStatus: ScreenshotStatus; screenshotWarning?: string },
+  shortfallNote?: string
 ): string {
+  if (!result.captured) return base
   if (result.screenshotStatus === 'dropped') {
     return `${base} — ${result.screenshotWarning || 'screenshot too large'}`
   }
-  return fallbackNote ? `${base} — ${fallbackNote}` : base
+  return shortfallNote ? `${base} — ${shortfallNote}` : base
 }
 
 /**
@@ -1021,20 +1045,58 @@ function recordSelectionCapture(tabId: number, url: string, captured: boolean): 
   lastCaptureByTab.set(tabId, { url, at: Date.now(), manifestIndex: null })
 }
 
+interface NavigationWatch {
+  /** True once any URL the tab reported differed canonically from the watched one. */
+  navigatedAway: () => boolean
+  stop: () => void
+}
+
+/**
+ * Records every URL change one tab reports while armed (#1006). Sampling the
+ * tab URL cannot see a navigation that lands and reverts between two reads;
+ * the event stream reports both legs. Canonical comparison, so a fragment-only
+ * move is no stricter here than in the samplers it supplements.
+ */
+function watchTabNavigation(tabId: number, url: string): NavigationWatch {
+  const expected = canonicalizeUrl(url)
+  let navigated = false
+  const listener = (updatedTabId: number, changeInfo: chrome.tabs.OnUpdatedInfo): void => {
+    if (updatedTabId !== tabId || changeInfo.url === undefined) return
+    if (canonicalizeUrl(changeInfo.url) !== expected) navigated = true
+  }
+  chrome.tabs.onUpdated.addListener(listener)
+  return {
+    navigatedAway: () => navigated,
+    stop: () => chrome.tabs.onUpdated.removeListener(listener)
+  }
+}
+
 async function handleSelectionAction(
   tabId: number,
   url: string,
   action: SelectionActionKind,
-  rawText: string
+  requestText: string,
+  requestRawText: string
 ): Promise<SelectionActionResponse> {
-  const caseId = activeCaseId
-  if (!connected || !caseId) {
-    // The bar disables itself on this state, but it may have gone stale
-    // between its render and the click; the answer of record is taken now.
-    return { ok: false, error: 'Not connected to Birdbrain with an active case' }
+  // The bar disables itself without an active case, but it may have gone stale
+  // between its render and the click; the answer of record is taken now.
+  const target = await activeCaseAtClick()
+  if ('refusal' in target) {
+    return {
+      ok: false,
+      error:
+        target.refusal === 'unanswered'
+          ? `${CLICK_REFUSAL_REASON.unanswered}; nothing was done`
+          : 'Not connected to Birdbrain with an active case'
+    }
   }
-  const text = rawText.trim()
+  const { caseId } = target
+  const text = requestText.trim()
   if (!text) return { ok: false, error: 'Nothing selected' }
+  const quoteText = requestRawText.trim()
+  if (action === 'quote' && !isQuoteTextOf(quoteText, text)) {
+    return { ok: false, error: 'Could not read the selected passage; select it again' }
+  }
 
   if (action === 'selector') {
     try {
@@ -1046,13 +1108,34 @@ async function handleSelectionAction(
     }
   }
 
+  // Held from before the lookup: a manual capture that started after a lookup
+  // missed would store the same page the attach is about to store.
+  if (captureRunningTabs.has(tabId)) {
+    return { ok: false, error: 'A capture of this page was already running; nothing was attached' }
+  }
+  captureRunningTabs.add(tabId)
+  try {
+    return await attachSelection(tabId, url, action, caseId, text, quoteText)
+  } finally {
+    captureRunningTabs.delete(tabId)
+  }
+}
+
+async function attachSelection(
+  tabId: number,
+  url: string,
+  action: Exclude<SelectionActionKind, 'selector'>,
+  caseId: string,
+  text: string,
+  quoteText: string
+): Promise<SelectionActionResponse> {
   // Tag and Quote ride the auto-capture-then-attach endpoints (#392): a
   // failed capture is a refusal on the server and no attach ever runs, so an
   // error here means nothing was created.
   const attach = async (
     payload: AttachCapturePayload,
     pageTitle: string,
-    fallbackNote?: string
+    shortfallNote?: string
   ): Promise<SelectionActionResponse> => {
     if (action === 'tag') {
       const result = await applyTagToUrl({
@@ -1064,7 +1147,7 @@ async function handleSelectionAction(
       recordSelectionCapture(tabId, url, result.captured)
       return {
         ok: true,
-        detail: attachDetail(`Tagged "${result.tag.name}"`, result, fallbackNote),
+        detail: attachDetail(`Tagged "${result.tag.name}"`, result, shortfallNote),
         captured: result.captured
       }
     }
@@ -1072,13 +1155,13 @@ async function handleSelectionAction(
       caseId,
       url,
       noteTitle: quoteNoteTitle(pageTitle, url),
-      noteText: text,
+      noteText: quoteText,
       payload
     })
     recordSelectionCapture(tabId, url, result.captured)
     return {
       ok: true,
-      detail: attachDetail('Quote saved to case notes', result, fallbackNote),
+      detail: attachDetail('Quote saved to case notes', result, shortfallNote),
       captured: result.captured
     }
   }
@@ -1087,9 +1170,10 @@ async function handleSelectionAction(
     const lookup = await lookupCaptureByUrl({ caseId, url })
     if (lookup.found) {
       // Attaching to an existing Capture acquires nothing, so no suppression
-      // bracket opens and the bar keeps showing its own progress state.
-      const tab = await chrome.tabs.get(tabId)
-      return await attach({}, tab.title || '')
+      // bracket opens and the bar keeps showing its own progress state. The
+      // title is the resolved capture's, not the live tab's: the tab can have
+      // navigated while the lookup was in flight (#1007).
+      return await attach({}, lookup.capture?.title || '')
     }
 
     // Courtesy pre-check, on the ingest branch only to match the server
@@ -1109,57 +1193,75 @@ async function handleSelectionAction(
     // The case holds no capture of this URL, so the extension supplies the
     // bytes (R2) — collected inside the same suppression bracket every
     // capture runs in, or the bar and the rest of the injected UI would be
-    // serialised into the MHTML and rendered in the screenshot (#386). The
-    // attach POST stays inside the bracket, mirroring manualCaptureTab.
-    return await captureSuppression.withSuppression(tabId, async ({ collectFrames }) => {
-      const { frames } = await collectFrames(() =>
-        Promise.all([
-          captureMhtml(tabId),
-          chrome.tabs.get(tabId),
-          getPlainTextFromTab(tabId),
-          captureScreenshotsEnabled ? captureFullPageScreenshot(tabId) : Promise.resolve(undefined)
-        ])
-      )
-      const [mhtmlBlob, tab, textContent, shot] = frames
+    // serialised into the MHTML and rendered in the screenshot (#386).
+    // Armed before suppression starts and read after the settled sample.
+    const navigation = watchTabNavigation(tabId, url)
+    try {
+      return await captureSuppression.withSuppression(tabId, async ({ collectFrames }) => {
+        const { frames } = await collectFrames(() =>
+          Promise.all([
+            captureMhtml(tabId),
+            chrome.tabs.get(tabId),
+            getPlainTextFromTab(tabId),
+            captureScreenshotsEnabled
+              ? captureFullPageScreenshot(tabId)
+              : Promise.resolve(undefined)
+          ])
+        )
+        // This capture takes no more frames, so the bar may show its progress
+        // through the attach POST (#1002). No other capture opens on the tab
+        // meanwhile: this action holds the tab's guard until it settles (#963).
+        void releaseCaptureUiWhenIdle(tabId)
+        // As on the manual path: a capture refused during these frames says so now.
+        flushHeldToast(tabId)
+        const [mhtmlBlob, tab, textContent, shot] = frames
 
-      // The frames describe whatever the tab was showing while they were
-      // taken, while `url` came from the sender at message time. If the tab
-      // navigated in between, the attach would store one page's bytes under
-      // another page's URL — an evidence-attribution error, not a UI glitch,
-      // so it is refused rather than corrected. Two samples: `tab` resolved
-      // concurrently with the frames, so alone it reads t=0 while the MHTML
-      // and a long screenshot stitch keep running; `settledTab` is read fresh
-      // after every frame settled, closing the collection window. A navigation
-      // that lands and reverts between the two samples is the residual no URL
-      // sampling can see. Compared canonically, so a fragment-only move stays
-      // the same page under exactly the identity rule the lookup used.
-      const settledTab = await chrome.tabs.get(tabId)
-      if (
-        canonicalizeUrl(tab.url ?? '') !== canonicalizeUrl(url) ||
-        canonicalizeUrl(settledTab.url ?? '') !== canonicalizeUrl(url)
-      ) {
-        return {
-          ok: false,
-          error: 'The page navigated while it was being captured; nothing was attached'
+        // The frames describe whatever the tab was showing while they were
+        // taken, while `url` came from the sender at message time. If the tab
+        // navigated in between, the attach would store one page's bytes under
+        // another page's URL — an evidence-attribution error, not a UI glitch,
+        // so it is refused rather than corrected. Two samples: `tab` resolved
+        // concurrently with the frames, so alone it reads t=0 while the MHTML
+        // and a long screenshot stitch keep running; `settledTab` is read fresh
+        // after every frame settled, closing the collection window. A
+        // navigation that lands and reverts between the two samples is
+        // invisible to both, so the watcher armed above refuses on any URL the
+        // tab reported in the bracket (#1006). What remains unseen is a
+        // reload or navigation that keeps the canonical URL, and an update
+        // event Chrome delivers only after the settled read. Compared
+        // canonically, so a fragment-only move stays the same page under
+        // exactly the identity rule the lookup used.
+        const settledTab = await chrome.tabs.get(tabId)
+        if (
+          navigation.navigatedAway() ||
+          canonicalizeUrl(tab.url ?? '') !== canonicalizeUrl(url) ||
+          canonicalizeUrl(settledTab.url ?? '') !== canonicalizeUrl(url)
+        ) {
+          return {
+            ok: false,
+            error: 'The page navigated while it was being captured; nothing was attached'
+          }
         }
-      }
 
-      return attach(
-        {
-          title: tab.title || url,
-          timestamp: new Date().toISOString(),
-          textContent,
-          mhtml: mhtmlBlob,
-          screenshot: shot?.blob,
-          browserVersion: getBrowserVersion(),
-          userAgent: getUserAgentString(),
-          extensionVersion: getExtensionVersion(),
-          ...getResponseFactsForCapture(tabId, url)
-        },
-        tab.title || '',
-        shot && screenshotFallbackNote('full-page', shot)
-      )
-    })
+        return attach(
+          {
+            title: tab.title || url,
+            timestamp: new Date().toISOString(),
+            textContent,
+            mhtml: mhtmlBlob,
+            screenshot: shot?.blob,
+            browserVersion: getBrowserVersion(),
+            userAgent: getUserAgentString(),
+            extensionVersion: getExtensionVersion(),
+            ...getResponseFactsForCapture(tabId, url)
+          },
+          tab.title || '',
+          shot && screenshotShortfallNote('full-page', shot)
+        )
+      })
+    } finally {
+      navigation.stop()
+    }
   } catch (err) {
     console.error('[Birdbrain] Selection bar action failed:', err)
     // Duck-typed like the `'status' in err` checks above rather than an
@@ -1188,38 +1290,6 @@ async function handleSelectionAction(
     }
   }
 }
-
-/*
-async function handleSelectorCapture(tabId: number, url: string, caseId: string): Promise<void> {
-  if (!shouldSelectorCapture(caseId, url)) return
-  try {
-    const [mhtmlBlob, tab, textContent, screenshot] = await Promise.all([
-      captureMhtml(tabId),
-      chrome.tabs.get(tabId),
-      getPlainTextFromTab(tabId),
-      captureScreenshotsEnabled ? captureFullPageScreenshot(tabId) : Promise.resolve(undefined)
-    ])
-    await sendMhtmlCapture({
-      source: 'selector',
-      caseId,
-      url,
-      title: tab.title || url,
-      timestamp: new Date().toISOString(),
-      textContent,
-      screenshot,
-      mhtml: mhtmlBlob,
-      browserVersion: getBrowserVersion(),
-      userAgent: getUserAgentString(),
-      extensionVersion: getExtensionVersion(),
-      ...getResponseFactsForCapture(tabId, url),
-      matchedSelectors: []
-    })
-    selectorDedupeMap.set(caseId + ':' + url, Date.now())
-  } catch (err) {
-    console.error('Selector capture failed:', err)
-  }
-}
-*/
 
 async function checkSelectorsOnTab(tabId: number, url: string): Promise<void> {
   if (activeSelectors.length === 0) return
@@ -1254,23 +1324,6 @@ async function checkSelectorsOnTab(tabId: number, url: string): Promise<void> {
     // Update badge to show match count
     chrome.action.setBadgeText({ text: String(hits.length) })
     chrome.action.setBadgeBackgroundColor({ color: '#3b82f6' })
-
-    // HOTFIX: auto-capture temporarily disabled — selector matches only update the badge
-    /*
-    // Group matches by case
-    const caseMatches = new Map<string, typeof matches>()
-    for (const m of matches) {
-      if (!caseMatches.has(m.caseId)) caseMatches.set(m.caseId, [])
-      caseMatches.get(m.caseId)!.push(m)
-    }
-
-    if (autoCaptureMode === 'auto') {
-      // Auto-capture for each matching case
-      for (const [caseId] of caseMatches) {
-        handleSelectorCapture(tabId, url, caseId)
-      }
-    }
-    */
   } catch {
     // Content script may not be ready
   }
@@ -1279,15 +1332,7 @@ async function checkSelectorsOnTab(tabId: number, url: string): Promise<void> {
 // Listen for page load completions
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === 'complete' && tab.url) {
-    // HOTFIX: auto-capture temporarily disabled
-    /*
-    // Existing session capture
-    if (shouldCapture(tab.url)) {
-      captureTab(tabId, tab.url)
-    }
-    */
-
-    // Selector matching (independent of session capture)
+    // Selector matching only: a page load never captures
     if (sessionActive && activeSelectors.length > 0) {
       checkSelectorsOnTab(tabId, tab.url)
     }
@@ -1429,6 +1474,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const url = sender.tab?.url
       if (!url || !ignoreRulesLoaded || blockedCaptureReason(url)) {
         sendResponse({ ok: false, error: 'This page cannot be captured now.' })
+      } else if (captureRunningTabs.has(tabId)) {
+        // Answered here rather than by manualCaptureTab's in-page toast: the
+        // card closes the toast host once its action is acknowledged, which
+        // would take the notice with it.
+        sendResponse({ ok: false, error: CAPTURE_RUNNING_NOTICE })
       } else {
         void manualCaptureTab(tabId, url, card.caseId, message.scrolling === true)
         sendResponse({ ok: true })
@@ -1462,7 +1512,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } satisfies SelectionActionResponse)
       return true
     }
-    handleSelectionAction(tabId, url, message.action, String(message.text ?? '')).then(sendResponse)
+    handleSelectionAction(
+      tabId,
+      url,
+      message.action,
+      String(message.text ?? ''),
+      String(message.rawText ?? '')
+    ).then(sendResponse)
     return true
   }
 
@@ -1498,6 +1554,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ started: false, blocked, notReady: false } satisfies ManualCaptureResponse)
         return
       }
+      // Answered here rather than by manualCaptureTab's in-page toast: the
+      // operator is looking at the popup.
+      if (captureRunningTabs.has(message.tabId)) {
+        sendResponse({
+          started: false,
+          blocked: null,
+          notReady: false,
+          alreadyRunning: true
+        } satisfies ManualCaptureResponse)
+        return
+      }
       manualCaptureTab(message.tabId, url, message.caseId)
       sendResponse({
         started: true,
@@ -1517,8 +1584,6 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   if (sender.id !== chrome.runtime.id) return false
 
   if (message.type === 'SESSION_STOPPED') {
-    dedupeMap.clear()
-    selectorDedupeMap.clear()
     captureCount = 0
     activeSelectors = []
 

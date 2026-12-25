@@ -23,7 +23,7 @@ const CREDENTIAL = `ghp_${'Ab3'.repeat(12)}`
 // A stand-in for the CLI: the nth call copies leave-<n>/ into the working directory,
 // as the agent copies a reviewer report, prints responses/<n>.json, and exits with
 // exit-<n> when that file exists. It records its arguments (NUL-separated, since the
-// prompt spans lines), the background flag and the hook binding.
+// prompt spans lines), the background flag, the hook binding and the run id.
 const STUB = `#!/usr/bin/env bash
 dir="$(dirname "$0")"
 n=$(( $(cat "$dir/count" 2>/dev/null || echo 0) + 1 ))
@@ -31,6 +31,7 @@ echo "$n" > "$dir/count"
 printf '%s\\0' "$@" > "$dir/args-$n"
 printf '%s' "\${CLAUDE_CODE_DISABLE_BACKGROUND_TASKS:-}" > "$dir/env-$n"
 printf '%s' "\${BIRDBRAIN_DISPATCH:-}" > "$dir/dispatch-env-$n"
+printf '%s' "\${DISPATCH_RUN_ID:-}" > "$dir/run-id-$n"
 if [ -d "$dir/leave-$n" ]; then cp -R "$dir/leave-$n/." .; fi
 cat "$dir/responses/$n.json" || exit
 if [ -f "$dir/exit-$n" ]; then exit "$(cat "$dir/exit-$n")"; fi
@@ -105,6 +106,10 @@ const run = (env: Record<string, string> = {}) =>
       PATH: `${bin}:${process.env.PATH}`,
       GITHUB_STEP_SUMMARY: join(root, 'summary.md'),
       RUN_URL: 'https://example.test/run/1',
+      // What the hosted runner sets. A cycle that runs this suite has an id of its own set, and
+      // a variable that is set at all would reach the cycle without run.sh exporting it.
+      GITHUB_RUN_ID: '45906750654',
+      DISPATCH_RUN_ID: undefined,
       ...env
     }
   })
@@ -290,6 +295,94 @@ describe('dispatch run.sh', () => {
     expect(readFileSync(join(bin, 'dispatch-env-1'), 'utf8')).toBe('1')
   })
 
+  it('tells the cycle where it runs: the Actions run by default, the run directory on the local host', () => {
+    respond(result(REPORT, 1), result(REPORT, 1))
+
+    expect(run().status).toBe(0)
+    const actions = argsOf(1)[argsOf(1).indexOf('-p') + 1]
+    expect(actions).toContain('GitHub Actions run https://example.test/run/1')
+    expect(actions).toContain(
+      'https://example.test/run/1 (artifact dispatch-run, reports/pr-<number>-<short sha>.md)'
+    )
+    expect(actions).not.toContain("the maintainer's machine")
+
+    const local = run({
+      DISPATCH_HOST: 'local',
+      DISPATCH_RUN_DIR: '/home/someone/state/runs/1',
+      RUN_URL: 'local dispatch run 1'
+    })
+    expect(local.status, local.stderr).toBe(0)
+    const prompt = argsOf(2)[argsOf(2).indexOf('-p') + 1]
+    expect(prompt).toContain("on the maintainer's machine as local dispatch run 1,")
+    expect(prompt).toContain(
+      "make the link read: 1/dispatch/reports/pr-<number>-<short sha>.md (under the dispatch runs folder on the maintainer's machine)"
+    )
+    expect(prompt).not.toContain('/home/someone')
+    expect(prompt).toContain('gh is the git credential helper')
+    expect(prompt).not.toContain('artifact dispatch-run')
+    expect(prompt).not.toContain('GitHub Actions run')
+    // The shared half of the context is the same on both hosts.
+    for (const shared of [
+      'run_in_background: false',
+      "heading line containing 'Dispatch cycle report'",
+      'Node 24 and pnpm are already on PATH'
+    ]) {
+      expect(actions).toContain(shared)
+      expect(prompt).toContain(shared)
+    }
+  })
+
+  it('gives the cycle the id its claims name: the Actions run by default, the one it is handed otherwise', () => {
+    respond(result(REPORT, 1), result(REPORT, 1))
+    const prompt = (n: number) => argsOf(n)[argsOf(n).indexOf('-p') + 1]
+    const runId = (n: number) => readFileSync(join(bin, `run-id-${n}`), 'utf8')
+
+    expect(run().status).toBe(0)
+    expect(runId(1)).toBe('45906750654')
+    expect(prompt(1)).toContain('<!-- dispatch run: 45906750654 -->')
+
+    expect(run({ DISPATCH_RUN_ID: 'a278f8fd34212e0db3faea89fb4bc611' }).status).toBe(0)
+    expect(runId(2)).toBe('a278f8fd34212e0db3faea89fb4bc611')
+    expect(prompt(2)).toContain('<!-- dispatch run: a278f8fd34212e0db3faea89fb4bc611 -->')
+    expect(prompt(2)).not.toContain('45906750654')
+  })
+
+  it.each([
+    ['no run id', ''],
+    ['a run id that would break out of its line', 'x --> y']
+  ])('refuses %s before touching anything', (_label, id) => {
+    respond(result(REPORT, 1))
+
+    const { status, stderr } = run({ GITHUB_RUN_ID: '', DISPATCH_RUN_ID: id })
+
+    expect(status).not.toBe(0)
+    expect(stderr).toContain('no run id')
+    expect(calls()).toBe(0)
+    expect(existsSync(join(work, '.dispatch'))).toBe(false)
+  })
+
+  it('refuses a host it does not know before touching anything', () => {
+    respond(result(REPORT, 1))
+
+    const { status, stderr } = run({ DISPATCH_HOST: 'cloud' })
+
+    expect(status).toBe(2)
+    expect(stderr).toContain("Unknown DISPATCH_HOST 'cloud'")
+    expect(calls()).toBe(0)
+    expect(existsSync(join(work, '.dispatch'))).toBe(false)
+  })
+
+  it('refuses the local host without its run directory before touching anything', () => {
+    respond(result(REPORT, 1))
+
+    const { status, stderr } = run({ DISPATCH_HOST: 'local', DISPATCH_RUN_DIR: '' })
+
+    expect(status).toBe(2)
+    expect(stderr).toContain('DISPATCH_HOST=local needs DISPATCH_RUN_DIR')
+    expect(calls()).toBe(0)
+    expect(existsSync(join(work, '.dispatch'))).toBe(false)
+  })
+
   it('on Actions, trusts the workspace and swaps includeIf credentials for a plain include', () => {
     respond(result(REPORT, 1))
     const home = join(root, 'home')
@@ -307,5 +400,21 @@ describe('dispatch run.sh', () => {
     )
     const config = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8'))
     expect(Object.values(config.projects)).toEqual([{ hasTrustDialogAccepted: true }])
+  })
+
+  it('on Actions, keeps its scratch folder out of git status, adding one line however often it runs', () => {
+    respond(result(REPORT, 1), result(REPORT, 1))
+    const home = join(root, 'home')
+    mkdirSync(home)
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: work, encoding: 'utf8' })
+    git('init', '-q')
+
+    const runs = [1, 2].map(() => run({ GITHUB_ACTIONS: 'true', HOME: home }))
+
+    for (const { status, stderr } of runs) expect(status, stderr).toBe(0)
+    expect(existsSync(join(work, '.dispatch', 'prompt.txt'))).toBe(true)
+    expect(git('status', '--porcelain')).not.toContain('.dispatch')
+    const exclude = readFileSync(join(work, '.git', 'info', 'exclude'), 'utf8')
+    expect(exclude.split('\n').filter((line) => line === '/.dispatch/')).toHaveLength(1)
   })
 })

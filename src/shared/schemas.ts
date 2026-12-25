@@ -1,20 +1,40 @@
 import { z } from 'zod'
+import { MAX_STROKE_POINTS } from '@shared/freehand'
+import { MIN_LABEL_WIDTH, XML_FORBIDDEN } from '@shared/annotationLabel'
 import { DEFAULT_TSA_URL, MANIFEST_SCHEMA_VERSION } from '@shared/constants'
 import {
+  BOUND_TLS_ABSENCES,
+  BROWSER_CONNECTIONS,
+  BROWSER_FAMILIES,
   CAPTURE_METHODS,
+  CERTIFICATE_TRANSPARENCY_COMPLIANCES,
   CONSENT_SUPPRESSIONS,
+  CREDENTIAL_HEADER_NAMES,
   DEFAULT_UI_DENSITY,
   EGRESS_KINDS,
+  PASSIVE_CAPTURE_RULES,
+  PDF_ABSENCE_REASONS,
+  SCREENSHOT_ABSENCE_REASONS,
+  SCROLL_TO_LOAD_OUTCOMES,
   TLS_REFETCH_SKIPS,
+  TRANSACTION_RECORD_ABSENCE_REASONS,
   UI_DENSITIES
 } from '@shared/types'
 import type {
   ActiveCaseSelectors,
+  AnnotationShape,
   BirdbrainSettings,
   Note,
   Selector,
   SelectorMatch
 } from '@shared/types'
+import {
+  FIELD_RULES,
+  carriedFieldCount,
+  earliestSchemaVersion,
+  readerGate
+} from '@shared/manifestEntryRules'
+import type { ManifestEntryType } from '@shared/manifestEntryRules'
 
 // Shared Zod schemas for Birdbrain's trust boundaries.
 //
@@ -160,6 +180,15 @@ export interface CaptureServerStatus {
 
 /** Whether a screenshot accompanied the capture, and whether it was kept. */
 export type ScreenshotStatus = 'saved' | 'dropped' | 'none'
+
+/**
+ * The kind of screenshot a capture path produced, from most of the page to
+ * least. The full-page helpers fall back down this list rather than fail, so
+ * the operator is told when less than what was asked for was stored (#1667),
+ * and the post-capture card names the kind actually stored (#1769) — it is the
+ * shared spelling for both.
+ */
+export type ScreenshotKind = 'scrolling' | 'full-page' | 'viewport' | 'none'
 
 /** POST /api/captures — success body. */
 export interface CaptureUploadResult {
@@ -331,6 +360,22 @@ export interface ExtensionNoteCreateResult {
   note: Note
 }
 
+// --- Capture server: the VPN warning before a popup Capture (#2060) -------
+
+// POST /api/vpn-warning/check. A POST behind the token guard, like URL lookup: the check holds
+// the network a warning was raised on until the answer arrives.
+export const VpnWarningCheckRequestSchema = z.object({
+  caseId: z.string().min(1)
+})
+
+// POST /api/vpn-warning/answer. `network` is the reference the check returned, sent with a mute
+// so the mute applies to the network the Operator was shown.
+export const VpnWarningAnswerRequestSchema = z.object({
+  caseId: z.string().min(1),
+  choice: z.enum(['continue', 'mute-network']),
+  network: z.string().min(1).optional()
+})
+
 // --- Zod → HTTP error formatting ------------------------------------------
 
 // Maps the first Zod issue to an error string that matches the shapes the
@@ -390,23 +435,25 @@ export function formatExtensionAttachError(err: z.core.$ZodError): string {
 // (see #118). v3 adds the `exhibit`, `derivation` and `renumber` entry types
 // (ADR-0023) and generalizes `deletion` and `timestamp` to any Exhibit;
 // `capture` entries gain only an optional `exhibitNumber` (X46). v5 adds the
-// optional Egress fields on `capture` (ADR-0032). Mixed-version chains are
-// normal — never retro-sign legacy entries.
+// optional Egress fields on `capture` (ADR-0032), v6 the capture engine's
+// optional fields and the link provenance fields (ADR-0040) on `capture`, and
+// v7 the launched browser's values on `capture` and the Persona fields on
+// `capture` and `exhibit` (ADR-0030) (below). Mixed-version chains are normal —
+// never retro-sign legacy entries.
 
 // Bounded integer: rejects negatives, floats, NaN, and unknown-future versions
 // (e.g. a v4 entry parsed by a v3 verifier). Auto-tightens on every version bump.
 // A version ABOVE the bound is not reported as a malformed shape: verify-core
 // screens for it first and reports "verifier too old" (manifestChain.ts, X25).
-const schemaVersionField = z.number().int().min(1).max(MANIFEST_SCHEMA_VERSION)
-
-// The v3 entry types (ADR-0023) have no v1/v2 form, so they are pinned at 3 —
-// the same discipline as the v2-only types below, and it makes them signed by
-// construction (verify-core enforces signatures from v2 up).
-const schemaVersion3Field = z.number().int().min(3).max(MANIFEST_SCHEMA_VERSION)
-
-// The Shared Case entry types (schema 4) have no earlier form either, so they
-// are pinned at 4 by the same discipline.
-const schemaVersion4Field = z.number().int().min(4).max(MANIFEST_SCHEMA_VERSION)
+//
+// The lower bound is the entry type's own, read from manifestEntryRules.ts,
+// which the writer's stamp reads too. A type with no earlier form is pinned at
+// the schema that added it: the v2-only types at 2, the v3 types (ADR-0023) at
+// 3, the Shared Case types at 4. That also makes each signed by construction
+// (verify-core enforces signatures from v2 up).
+function schemaVersionField(type: ManifestEntryType): z.ZodNumber {
+  return z.number().int().min(earliestSchemaVersion(type)).max(MANIFEST_SCHEMA_VERSION)
+}
 
 // A Member Code as the Owner assigns it: one to three characters from
 // `[A-Z0-9]`, unique within the Case (design decision 8). The prefix of every
@@ -452,6 +499,211 @@ export const TlsCertChainErrorSchema = z
 
 export const TlsCertChainResultSchema = z.union([TlsCertChainSchema, TlsCertChainErrorSchema])
 
+// The capture engine's schema-6 fields on a `capture` entry
+// (docs/plans/2026-10-10-capture-engine-first-slice.md, D1 to D7). Each part
+// admits only what the first slice can write, so an entry carrying a value
+// nothing in the slice produces fails the parse. Every number is a
+// non-negative integer and every time an ISO 8601 string, which keeps
+// canonicalStringify and the runbook's `jq -cS` recipe producing the same
+// bytes (canonicalJson.ts). Every object is `.strict()`, so a key this build
+// does not know is refused too.
+const nonNegativeIntField = z.number().int().nonnegative()
+// Lower-case SHA-256 hex, the form `digest('hex')` writes. The package verifier
+// builds a file name from it, so it is never more than hex digits.
+const sha256HexField = z.string().regex(/^[0-9a-f]{64}$/)
+const isoTimeField = z.iso.datetime()
+
+// Each absent part admits the schema-6 reasons and the schema-7 reasons a
+// launched browser can write for that part (types.ts). The screenshot's absent
+// form is schema 8, with its own reasons (types.ts).
+const TransactionRecordAbsentSchema = z
+  .object({ present: z.literal(false), reason: z.enum(TRANSACTION_RECORD_ABSENCE_REASONS) })
+  .strict()
+
+const PdfAbsentSchema = z
+  .object({ present: z.literal(false), reason: z.enum(PDF_ABSENCE_REASONS) })
+  .strict()
+
+const ScreenshotAbsentSchema = z
+  .object({ present: z.literal(false), reason: z.enum(SCREENSHOT_ABSENCE_REASONS) })
+  .strict()
+
+// The present Transaction Record part. Its last three members are schema 7 and
+// optional, so every part written at 6 keeps its shape: the exchanges a
+// service worker served, the requests whose body a launched browser withheld
+// (ADR-0051), and that the HTTP cache was disabled on the recorded targets
+// (decision D6). The flag admits only `true`, the one value a writer sets.
+const TransactionRecordInventorySchema = z.discriminatedUnion('present', [
+  TransactionRecordAbsentSchema,
+  z
+    .object({
+      present: z.literal(true),
+      exchanges: nonNegativeIntField,
+      cached: nonNegativeIntField,
+      cancelled: nonNegativeIntField,
+      failed: nonNegativeIntField,
+      inFlight: nonNegativeIntField,
+      finishedWithoutResponse: nonNegativeIntField,
+      bodiesOmitted: nonNegativeIntField,
+      incompleteRequestBodies: nonNegativeIntField,
+      webSockets: nonNegativeIntField,
+      recordedTargets: nonNegativeIntField,
+      unrecordedTargets: nonNegativeIntField,
+      replacedHeaders: z.array(z.enum(CREDENTIAL_HEADER_NAMES)),
+      budget: z
+        .object({ totalBytes: nonNegativeIntField, resourceBytes: nonNegativeIntField })
+        .strict(),
+      servedByServiceWorker: nonNegativeIntField.optional(),
+      requestBodiesWithheld: nonNegativeIntField.optional(),
+      httpCacheDisabled: z.literal(true).optional()
+    })
+    .strict()
+])
+
+// The images offered as sets that the page displayed and the render pinned to
+// their displayed source before the screenshot and the save, and how many of
+// those were still loading, or had failed to load, just before the save
+// (#1843, ADR-0055). Images still loading or failed before the pin are in
+// neither. A pinned image counts in both or only the first, so a second count
+// above the first contradicts itself.
+const MhtmlInventorySchema = z
+  .object({
+    present: z.literal(true),
+    pinnedImages: nonNegativeIntField,
+    pinnedImagesNotLoaded: nonNegativeIntField
+  })
+  .strict()
+  .refine((mhtml) => mhtml.pinnedImagesNotLoaded <= mhtml.pinnedImages, {
+    message: '`pinnedImagesNotLoaded` cannot exceed `pinnedImages`',
+    path: ['pinnedImagesNotLoaded']
+  })
+
+// MHTML has no absent form (D4 gives the reason). The screenshot gained one at
+// schema 8, because a `companion` Capture keeps its MHTML when the screenshot
+// fails or the setting turns it off (the Companion design, D8).
+export const CaptureInventorySchema = z
+  .object({
+    mhtml: MhtmlInventorySchema,
+    transactionRecord: TransactionRecordInventorySchema,
+    screenshot: z.discriminatedUnion('present', [
+      ScreenshotAbsentSchema,
+      z
+        .object({
+          present: z.literal(true),
+          scaled: z.boolean(),
+          truncated: z.boolean(),
+          trimmed: z.boolean(),
+          contentWidth: nonNegativeIntField,
+          contentHeight: nonNegativeIntField,
+          width: nonNegativeIntField,
+          height: nonNegativeIntField
+        })
+        .strict()
+    ]),
+    pdf: z.discriminatedUnion('present', [
+      PdfAbsentSchema,
+      z.object({ present: z.literal(true), afterCollection: z.literal(true) }).strict()
+    ])
+  })
+  .strict()
+
+export type CaptureInventory = z.infer<typeof CaptureInventorySchema>
+
+// `requested: false` is schema 8: a `companion` Capture taken without the
+// scrolling menu item records the phase as not requested (the Companion
+// design, D9).
+export const ScrollToLoadRecordSchema = z
+  .object({
+    requested: z.boolean(),
+    ran: z.boolean(),
+    outcome: z.enum(SCROLL_TO_LOAD_OUTCOMES).optional(),
+    endHeight: nonNegativeIntField.optional(),
+    scrollLockLifted: z.boolean()
+  })
+  .strict()
+  // A phase that never ran has no end and read no height (D5).
+  .refine(
+    (record) => record.ran || (record.outcome === undefined && record.endHeight === undefined),
+    {
+      message: '`outcome` and `endHeight` require `ran` to be true',
+      path: ['ran']
+    }
+  )
+  // A phase nobody asked for did not run (D9).
+  .refine((record) => record.requested || !record.ran, {
+    message: '`ran` requires `requested` to be true',
+    path: ['ran']
+  })
+
+export type ScrollToLoadRecord = z.infer<typeof ScrollToLoadRecordSchema>
+
+// The main document response's `securityDetails`, as the browser reported it,
+// without `certificateId` and with its times converted to ISO 8601.
+// `keyExchange` admits the empty string, which CDP reports "if not applicable":
+// a verifier refusing it could not be recalled.
+export const BoundTlsSchema = z
+  .object({
+    protocol: z.string(),
+    keyExchange: z.string(),
+    keyExchangeGroup: z.string().optional(),
+    cipher: z.string(),
+    mac: z.string().optional(),
+    subjectName: z.string(),
+    sanList: z.array(z.string()),
+    issuer: z.string(),
+    validFrom: isoTimeField,
+    validTo: isoTimeField,
+    signedCertificateTimestampList: z.array(
+      z
+        .object({
+          status: z.string(),
+          origin: z.string(),
+          logDescription: z.string(),
+          logId: z.string(),
+          timestamp: isoTimeField,
+          hashAlgorithm: z.string(),
+          signatureAlgorithm: z.string(),
+          signatureData: z.string()
+        })
+        .strict()
+    ),
+    certificateTransparencyCompliance: z.enum(CERTIFICATE_TRANSPARENCY_COMPLIANCES),
+    serverSignatureAlgorithm: nonNegativeIntField.optional(),
+    encryptedClientHello: z.boolean()
+  })
+  .strict()
+
+export type BoundTls = z.infer<typeof BoundTlsSchema>
+
+// The Persona fields (#1498, ADR-0030 as amended on 2026-10-31), schema 7, on
+// `capture` and `exhibit` entries: the Persona whose session or browser profile
+// Birdbrain used, and its label frozen at acquisition. Both are non-empty: the
+// id is a row id, and a label is refused empty when a Persona is created or
+// renamed. A label names a Persona, so a label without an id contradicts
+// itself, the rule `egressLabel` follows; the exhibit's `origin` is not
+// checked against them, because a verifier's vocabulary must not decide
+// whether a chain verifies.
+const personaIdField = z.string().min(1)
+const personaLabelField = z.string().min(1)
+
+type PersonaFields = { personaId?: unknown; personaLabel?: unknown }
+
+const personaLabelNeedsId = {
+  check: (entry: PersonaFields): boolean =>
+    entry.personaLabel === undefined || entry.personaId !== undefined,
+  issue: { message: '`personaLabel` requires `personaId`', path: ['personaLabel'] }
+}
+
+// The rules for a field or value a later schema added to an entry type. Each
+// is the reader's half of a rule the writer's stamp reads from the same file,
+// so its version and field names are stated once. A rule added there needs a
+// refine here; tests/shared/manifestEntryRules.test.ts fails for one without.
+// A refine below keeps the place it had among the other refines, because the
+// order of the refines is the order of the refusals.
+const CAPTURE_RULES = FIELD_RULES.capture
+const TIMESTAMP_RULES = FIELD_RULES.timestamp
+const EXHIBIT_RULES = FIELD_RULES.exhibit
+
 const ManifestCaptureEntrySchema = z
   .object({
     type: z.literal('capture'),
@@ -476,20 +728,22 @@ const ManifestCaptureEntrySchema = z
     finalUrl: z.string().min(1).optional(),
     tls: TlsCertChainResultSchema.optional(),
     method: z.enum(CAPTURE_METHODS).optional(),
+    // An empty recapture link reads as no link (see hasRecaptureLink). The
+    // duplicate pair is never '': an empty half names no Capture and no time,
+    // so the method rules below would read it as present (#1000).
     supersedesCaptureId: z.string().optional(),
     // Duplication provenance (#827), carried by entries whose method is
     // 'duplicate': the capture whose bytes were copied, and when the copy was
     // made. Both optional and omitted from every other entry, so legacy and
     // ordinary capture bodies — and their chain hashes — are unchanged.
-    duplicateOfCaptureId: z.string().optional(),
-    duplicatedAt: z.string().optional(),
+    duplicateOfCaptureId: z.string().min(1).optional(),
+    duplicatedAt: z.string().min(1).optional(),
     consentSuppression: z.enum(CONSENT_SUPPRESSIONS).optional(),
     // The Capture's Exhibit Number, recorded on the entry that anchors its
     // bytes (X18, X46). Optional because entries written before X46 carry
     // none: their Captures are numbered by the one-time `renumber` entry.
     // Schema 3 is amended in place rather than bumped, so this is a schema-3
-    // field, and never `.default()`: an injected value would change the
-    // re-hashed body.
+    // field, and never `.default()` (ManifestEntrySchema says why).
     exhibitNumber: z.number().int().positive().optional(),
     // The Egress the render was sent through (ADR-0032, #1694), schema-5
     // fields. Each is OMITTED when absent, never '' or null, so every entry
@@ -503,13 +757,50 @@ const ManifestCaptureEntrySchema = z
     egressLabel: z.string().min(1).optional(),
     userAgent: z.string().min(1).optional(),
     tlsSkipped: z.enum(TLS_REFETCH_SKIPS).optional(),
+    // The capture engine's fields (schema 6), described at their schemas
+    // above. Each is OMITTED when absent, never null, so every entry written
+    // without them keeps its canonical body and chain hash. `transactionRecordHash`
+    // and `pdfHash` anchor the two files as `screenshotHash` anchors the
+    // screenshot. `boundTls` sits beside `tls`, never inside it: it is the
+    // browser's report on the connection that served the main document, and
+    // `tls` is a re-fetch made after the capture was stored.
+    inventory: CaptureInventorySchema.optional(),
+    scrollToLoad: ScrollToLoadRecordSchema.optional(),
+    transactionRecordHash: sha256HexField.optional(),
+    boundTls: BoundTlsSchema.optional(),
+    boundTlsAbsent: z.enum(BOUND_TLS_ABSENCES).optional(),
+    pdfHash: sha256HexField.optional(),
+    // Link Capture provenance (ADR-0040), schema-6 fields: the Capture whose
+    // stored page held the link, that Capture's Content Hash, and the link's
+    // address, which `url` does not keep when a redirect intervened. OMITTED
+    // when absent, so an entry without them keeps its canonical body.
+    linkedFromCaptureId: z.string().min(1).optional(),
+    linkedFromContentHash: sha256HexField.optional(),
+    linkHref: z.string().min(1).optional(),
+    // The launched browser's fields (schema 7, decision D12 of
+    // docs/specs/2026-10-10-capture-engine-launched-browser-design.md):
+    // `browserProduct` and `browserVersion` are the two halves of the
+    // `product` string `Browser.getVersion` reports, and `browserFamily` the
+    // product the engine launched. `passiveRule` is which rule took a
+    // `launched-passive` Capture; no Selector id, name or pattern goes on the
+    // entry. OMITTED when absent, so an entry without them keeps its body.
+    browserProduct: z.string().min(1).optional(),
+    browserVersion: z.string().min(1).optional(),
+    browserFamily: z.enum(BROWSER_FAMILIES).optional(),
+    passiveRule: z.enum(PASSIVE_CAPTURE_RULES).optional(),
+    // How the engine connected to the browser (schema 8, ADR-0034 as amended
+    // on 2026-12-01): `pipe` or `port`. OMITTED when absent, so an entry
+    // without it keeps its body.
+    browserConnection: z.enum(BROWSER_CONNECTIONS).optional(),
+    personaId: personaIdField.optional(),
+    personaLabel: personaLabelField.optional(),
     sizeBytes: z.number(),
     operatorId: z.string(),
     operatorName: z.string(),
     toolVersion: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: schemaVersionField,
+    schemaVersion: schemaVersionField('capture'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -518,17 +809,11 @@ const ManifestCaptureEntrySchema = z
   // entry carrying one below version 3 would read there as a broken chain
   // rather than "verifier too old" (X25). The same rule `subject` and
   // `memberCode` follow.
-  .refine((entry) => entry.exhibitNumber === undefined || entry.schemaVersion >= 3, {
-    message: '`exhibitNumber` on a capture entry requires schemaVersion 3',
-    path: ['schemaVersion']
-  })
+  .refine(...readerGate(CAPTURE_RULES.exhibitNumber))
   // The same rule for the Egress fields: a schema-4 reader's strict capture
   // shape has none of them, so it meets them as "verifier too old" only under
   // a stamp of 5.
-  .refine((entry) => !carriesEgressField(entry) || entry.schemaVersion >= 5, {
-    message: 'the Egress fields on a capture entry require schemaVersion 5',
-    path: ['schemaVersion']
-  })
+  .refine(...readerGate(CAPTURE_RULES.egress))
   // A label names an Egress, so a label without a kind contradicts itself.
   // `tlsSkipped` deliberately needs no kind: an extension capture's page loads
   // in the Operator's own browser, not through the Egress, while its re-fetch
@@ -542,15 +827,141 @@ const ManifestCaptureEntrySchema = z
     message: '`tlsSkipped` and `tls` cannot both be present',
     path: ['tlsSkipped']
   })
+  // The same rule for the capture engine's fields: a schema-5 reader's strict
+  // capture shape has none of them.
+  .refine(...readerGate(CAPTURE_RULES.captureEngine))
+  // The shapes across the capture engine's fields that contradict themselves;
+  // the MHTML counts and the Scroll-to-load record carry refines of their own.
+  // A released verifier cannot be recalled, so no other rule is added: none
+  // ties a capture engine field to a Capture Method, except the scroll lock of
+  // a `companion` Capture, which a maintainer ruling adds below. The recapture
+  // and duplicate links are tied to theirs, at the end of this schema, which
+  // says why that is safe.
+  .refine(
+    (entry) =>
+      (entry.transactionRecordHash !== undefined) ===
+      (entry.inventory?.transactionRecord.present === true),
+    {
+      message:
+        '`transactionRecordHash` requires `inventory`, and is present exactly when ' +
+        '`inventory.transactionRecord.present` is true',
+      path: ['transactionRecordHash']
+    }
+  )
+  .refine((entry) => (entry.pdfHash !== undefined) === (entry.inventory?.pdf.present === true), {
+    message:
+      '`pdfHash` requires `inventory`, and is present exactly when `inventory.pdf.present` is true',
+    path: ['pdfHash']
+  })
+  // `screenshotHash` is present exactly when `inventory.screenshot.present` is
+  // true (the Companion design, D17). One refine for each direction, so a
+  // present screenshot without its hash keeps the message it had before the
+  // screenshot could be absent.
+  .refine(
+    (entry) => entry.inventory?.screenshot.present !== true || entry.screenshotHash !== undefined,
+    { message: '`inventory` requires `screenshotHash`', path: ['screenshotHash'] }
+  )
+  .refine(
+    (entry) => entry.inventory?.screenshot.present !== false || entry.screenshotHash === undefined,
+    {
+      message: '`screenshotHash` requires `inventory.screenshot.present` to be true',
+      path: ['screenshotHash']
+    }
+  )
+  .refine((entry) => entry.boundTls === undefined || entry.boundTlsAbsent === undefined, {
+    message: '`boundTls` and `boundTlsAbsent` cannot both be present',
+    path: ['boundTlsAbsent']
+  })
+  // The same version rule for the link provenance fields (ADR-0040).
+  .refine(...readerGate(CAPTURE_RULES.linkProvenance))
+  // All three or none: an id without the hash loses the binding to the
+  // source's bytes, and a hash without the address loses what was linked.
+  .refine((entry) => [0, 3].includes(carriedFieldCount(CAPTURE_RULES.linkProvenance, entry)), {
+    message:
+      '`linkedFromCaptureId`, `linkedFromContentHash` and `linkHref` must be present together',
+    path: ['linkedFromCaptureId']
+  })
+  // The same version rule for the launched browser's values, the two Capture
+  // Methods and the stage-2 inventory values included: a schema-6 reader's
+  // strict capture shape has none of them. No refine ties a value to a
+  // Capture Method, as for the capture engine's fields, because a Duplicate
+  // re-anchors its source's facts under its own method.
+  .refine(...readerGate(CAPTURE_RULES.launchedBrowser))
+  // A version names nothing without its product, the rule `egressLabel`
+  // follows. A product without a version does not contradict itself, so it is
+  // admitted (first-slice D2). The family is the engine's own fact and stands
+  // apart.
+  .refine((entry) => entry.browserVersion === undefined || entry.browserProduct !== undefined, {
+    message: '`browserVersion` requires `browserProduct`',
+    path: ['browserVersion']
+  })
+  // A passive rule on any other method contradicts itself (maintainer ruling,
+  // 2026-10-31); a Duplicate re-anchors its source's rule under its own method.
+  .refine(
+    (entry) =>
+      entry.passiveRule === undefined ||
+      entry.method === 'launched-passive' ||
+      entry.method === 'duplicate',
+    {
+      message: '`passiveRule` requires method `launched-passive` or `duplicate`',
+      path: ['passiveRule']
+    }
+  )
+  // The same version rule for the browser connection: a schema-7 reader's
+  // strict capture shape has no `browserConnection`. No refine ties it to a
+  // Capture Method, for the reason the launched browser's values give.
+  .refine(...readerGate(CAPTURE_RULES.browserConnection))
+  // The same version rule for the companion values: a schema-7 reader's strict
+  // capture shape has neither the method nor the two absent forms.
+  .refine(...readerGate(CAPTURE_RULES.companion))
+  // A `companion` Capture never lifts the scroll lock (the Companion design,
+  // D9), so a record saying it did is refused, whether or not the phase was
+  // requested (maintainer ruling on #2378, 2026-12-09).
+  .refine(
+    (entry) => entry.method !== 'companion' || entry.scrollToLoad?.scrollLockLifted !== true,
+    {
+      message: 'method `companion` requires `scrollToLoad.scrollLockLifted` to be false',
+      path: ['scrollToLoad', 'scrollLockLifted']
+    }
+  )
+  .refine(...readerGate(CAPTURE_RULES.persona))
+  .refine(personaLabelNeedsId.check, personaLabelNeedsId.issue)
+  // The recapture and duplicate links name the method that makes them (#1000),
+  // at every schema version. They are ungated because no release writes a
+  // refused shape on any path it takes on its own (the survey and tag check in
+  // pull request 2180). The one shape a release could sign through a
+  // hand-typed console call, an empty recapture link, reads as no link and
+  // still verifies. A background Capture without a link is a first-time one
+  // (Add URLs, a Link Capture) and is not refused.
+  .refine((entry) => !hasRecaptureLink(entry) || entry.method === 'background', {
+    message: '`supersedesCaptureId` requires method `background`',
+    path: ['supersedesCaptureId']
+  })
+  .refine((entry) => duplicateFieldCount(entry) === 0 || entry.method === 'duplicate', {
+    message: '`duplicateOfCaptureId` and `duplicatedAt` require method `duplicate`',
+    path: ['method']
+  })
+  .refine((entry) => duplicateFieldCount(entry) !== 1, {
+    message: '`duplicateOfCaptureId` and `duplicatedAt` must be present together',
+    path: ['duplicateOfCaptureId']
+  })
+  .refine((entry) => entry.method !== 'duplicate' || duplicateFieldCount(entry) !== 0, {
+    message: 'method `duplicate` requires `duplicateOfCaptureId` and `duplicatedAt`',
+    path: ['duplicateOfCaptureId']
+  })
 
-function carriesEgressField(entry: {
-  egressKind?: unknown
-  egressLabel?: unknown
-  userAgent?: unknown
-  tlsSkipped?: unknown
-}): boolean {
-  const { egressKind, egressLabel, userAgent, tlsSkipped } = entry
-  return [egressKind, egressLabel, userAgent, tlsSkipped].some((field) => field !== undefined)
+// v1.0.1-beta.12 to beta.26 signed `supersedesCaptureId: ''` when a console
+// call handed the recapture queue one, so '' is no link rather than a refusal.
+function hasRecaptureLink(entry: { supersedesCaptureId?: string }): boolean {
+  return entry.supersedesCaptureId !== undefined && entry.supersedesCaptureId !== ''
+}
+
+function duplicateFieldCount(entry: {
+  duplicateOfCaptureId?: unknown
+  duplicatedAt?: unknown
+}): number {
+  const { duplicateOfCaptureId, duplicatedAt } = entry
+  return [duplicateOfCaptureId, duplicatedAt].filter((field) => field !== undefined).length
 }
 
 // Deletion of an anchored Exhibit. `captureId` and `contentHash` accept ANY
@@ -572,7 +983,7 @@ const ManifestDeletionEntrySchema = z
     reason: z.string().optional(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: schemaVersionField,
+    schemaVersion: schemaVersionField('deletion'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -605,7 +1016,7 @@ const ManifestTimestampEntrySchema = z
     toolVersion: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: z.number().int().min(2).max(MANIFEST_SCHEMA_VERSION),
+    schemaVersion: schemaVersionField('timestamp'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -613,10 +1024,7 @@ const ManifestTimestampEntrySchema = z
   // A schema-3 reader's strict timestamp shape has no `subject`, so an entry
   // carrying one below version 4 would read there as a broken chain rather
   // than "verifier too old" (ADR-0023, X25). Refused here for the same reason.
-  .refine((entry) => entry.subject === undefined || entry.schemaVersion >= 4, {
-    message: '`subject` requires schemaVersion 4',
-    path: ['schemaVersion']
-  })
+  .refine(...readerGate(TIMESTAMP_RULES.subject))
 
 // Signed audit record of an evidence-package export (#124). schemaVersion is
 // pinned >=2 so the entry MUST carry a signature, matching the timestamp entry.
@@ -649,8 +1057,9 @@ const ManifestExportEntrySchema = z
     // entries keep identical canonical bodies and chain hashes. Both MUST stay
     // `.optional()` with NO `.default()`: a required key makes every legacy
     // export entry fail this .strict() schema ('Invalid entry shape'), and a
-    // default is injected into the parsed output manifestChain re-hashes,
-    // breaking every legacy export entry ('Entry hash mismatch').
+    // default reaches readers unhashed (ManifestEntrySchema says why) and
+    // breaks every export-entry.json without the key, whose check re-hashes
+    // the parsed output ('export-entry.json entry hash mismatch').
     scope: z.literal('selection').optional(),
     captureIds: z.array(z.string()).optional(),
     // Export class (#399, ADR-0010). Present-means-working-copy: an evidence
@@ -660,7 +1069,7 @@ const ManifestExportEntrySchema = z
     exportClass: z.literal('working-copy').optional(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: z.number().int().min(2).max(MANIFEST_SCHEMA_VERSION),
+    schemaVersion: schemaVersionField('export'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -692,7 +1101,7 @@ const ManifestArchiveExportEntrySchema = z
     packageHash: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: z.number().int().min(2).max(MANIFEST_SCHEMA_VERSION),
+    schemaVersion: schemaVersionField('archive-export'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -718,7 +1127,7 @@ const ManifestImportEntrySchema = z
     toolVersion: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: z.number().int().min(2).max(MANIFEST_SCHEMA_VERSION),
+    schemaVersion: schemaVersionField('import'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -755,8 +1164,11 @@ const ManifestExhibitEntrySchema = z
     // OMITTED means "the chain's own writer", whose code the Owner's
     // `member-add` for that writer carries — which keeps every schema-3 entry
     // valid and gives a single-member Case the same rule as a shared one. Never
-    // `.default()`: an injected value would change the re-hashed body.
+    // `.default()` (ManifestEntrySchema says why).
     memberCode: memberCodeField.optional(),
+    // The Persona fields (schema 7), described at the capture entry above.
+    personaId: personaIdField.optional(),
+    personaLabel: personaLabelField.optional(),
     // Storage-root-relative path of the stored bytes (`{caseId}/...`), the
     // same form `derivation.outputPath` and the `exhibits` row record.
     path: z.string(),
@@ -768,17 +1180,16 @@ const ManifestExhibitEntrySchema = z
     toolVersion: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: schemaVersion3Field,
+    schemaVersion: schemaVersionField('exhibit'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
   .strict()
   // Same rule as `subject` on a timestamp: a schema-3 reader has no
   // `memberCode`, so the field is only ever valid on an entry stamped 4.
-  .refine((entry) => entry.memberCode === undefined || entry.schemaVersion >= 4, {
-    message: '`memberCode` requires schemaVersion 4',
-    path: ['schemaVersion']
-  })
+  .refine(...readerGate(EXHIBIT_RULES.memberCode))
+  .refine(...readerGate(EXHIBIT_RULES.persona))
+  .refine(personaLabelNeedsId.check, personaLabelNeedsId.issue)
 
 // The parameters that determined a derivation's output bytes (#1319); a
 // thumbnail's are `ThumbnailParameters` in thumbnails.ts. One flat map for
@@ -816,7 +1227,7 @@ const ManifestDerivationEntrySchema = z
     derivationToolVersion: z.string(),
     // OMITTED on entries written before #1319, which recorded none. Schema 3
     // is amended in place rather than bumped, as X46 amended `capture`, and
-    // never `.default()`: an injected value would change the re-hashed body.
+    // never `.default()` (ManifestEntrySchema says why).
     derivationParameters: DerivationParametersSchema.optional(),
     outputHash: z.string(),
     outputPath: z.string(),
@@ -826,7 +1237,7 @@ const ManifestDerivationEntrySchema = z
     toolVersion: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: schemaVersion3Field,
+    schemaVersion: schemaVersionField('derivation'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -860,7 +1271,7 @@ const ManifestRenumberEntrySchema = z
     toolVersion: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: schemaVersion3Field,
+    schemaVersion: schemaVersionField('renumber'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -894,7 +1305,7 @@ const ManifestMemberAddEntrySchema = z
     toolVersion: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: schemaVersion4Field,
+    schemaVersion: schemaVersionField('member-add'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -913,7 +1324,7 @@ const ManifestMemberRevokeEntrySchema = z
     toolVersion: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: schemaVersion4Field,
+    schemaVersion: schemaVersionField('member-revoke'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -946,7 +1357,7 @@ const ManifestMergeEntrySchema = z
     toolVersion: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: schemaVersion4Field,
+    schemaVersion: schemaVersionField('merge'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
@@ -968,12 +1379,16 @@ const ManifestExcludeEntrySchema = z
     toolVersion: z.string(),
     index: z.number().int().nonnegative(),
     prevHash: z.string(),
-    schemaVersion: schemaVersion4Field,
+    schemaVersion: schemaVersionField('exclude'),
     signature: z.string().optional(),
     entryHash: z.string()
   })
   .strict()
 
+// No field of a member schema may carry a `.default()`. Readers use this
+// schema's output as the entry, but the chain walk hashes the line as written
+// (#1674), so an injected value would reach them without the signed hash
+// covering it.
 export const ManifestEntrySchema = z.discriminatedUnion('type', [
   ManifestCaptureEntrySchema,
   ManifestDeletionEntrySchema,
@@ -1129,6 +1544,81 @@ export const WORKING_COPY_MARKER_FILENAME = 'WORKING-COPY.json'
 export const WorkingCopyMarkerSchema = z.object({
   exportClass: z.literal('working-copy')
 })
+
+// --- Annotation layers: annotations.shapes_json ---------------------------
+//
+// What this version can draw, one member for each kind of `AnnotationShape`. A
+// layer reaches it as text an earlier or later version wrote, or another member
+// sent. Sizes may be zero or negative, `fill` may be absent, and a key not
+// named here is allowed. `z.number()` refuses NaN and the infinities, which
+// JSON stores as null.
+
+const annotationBox = { x: z.number(), y: z.number(), w: z.number(), h: z.number() }
+
+export const AnnotationShapeSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('draw'),
+    id: z.string(),
+    points: z
+      .array(z.number())
+      .min(6)
+      .max(2 * MAX_STROKE_POINTS)
+      .refine((points) => points.length % 2 === 0),
+    stroke: z.string().regex(/^#[\da-f]{6}$/i),
+    strokeWidth: z.number().int().min(1).max(10)
+  }),
+  z.object({
+    kind: z.literal('label'),
+    id: z.string(),
+    x: z.number(),
+    y: z.number(),
+    text: z
+      .string()
+      .refine((value) => value.trim().length > 0)
+      .refine((value) => !XML_FORBIDDEN.test(value), 'holds a character XML forbids'),
+    color: z.string().regex(/^#[\da-f]{6}$/i),
+    size: z.enum(['S', 'M', 'L']),
+    wrapWidth: z.number().min(MIN_LABEL_WIDTH).optional()
+  }),
+  z.object({
+    kind: z.literal('rect'),
+    id: z.string(),
+    ...annotationBox,
+    stroke: z.string(),
+    strokeWidth: z.number(),
+    fill: z.string().optional()
+  }),
+  z.object({
+    kind: z.literal('arrow'),
+    id: z.string(),
+    x1: z.number(),
+    y1: z.number(),
+    x2: z.number(),
+    y2: z.number(),
+    stroke: z.string(),
+    strokeWidth: z.number()
+  }),
+  z.object({
+    kind: z.literal('highlight'),
+    id: z.string(),
+    ...annotationBox,
+    color: z.string()
+  }),
+  z.object({
+    kind: z.literal('redact'),
+    id: z.string(),
+    ...annotationBox,
+    mode: z.literal('solid')
+  }),
+  z.object({
+    kind: z.literal('pin'),
+    id: z.string(),
+    x: z.number(),
+    y: z.number(),
+    number: z.number(),
+    pinId: z.string()
+  })
+]) satisfies z.ZodType<AnnotationShape>
 
 // --- Settings file --------------------------------------------------------
 
@@ -1308,6 +1798,7 @@ export const BirdbrainSettingsSchema = z.object({
     .default('captures'),
   hasCompletedOnboarding: z.boolean().optional().default(false),
   detailsPanelCollapsed: z.boolean().optional().default(false),
+  custodySectionOpen: z.boolean().optional().default(false),
   tooltipsSeen: z.record(z.string(), z.boolean()).optional().default({}),
   // Coach-mark tour state (#404). `onboardingChapters` records which chapters
   // have run so none auto-fires twice; `isFreshInstall` is latched once at
@@ -1322,12 +1813,18 @@ export const BirdbrainSettingsSchema = z.object({
   // by `seedDemoCaseIfNeeded` and nowhere else, and that has one caller —
   // startup. Replaying the tour imports nothing. Not the only thing standing
   // between an install and a second copy either: this write can fail, and the
-  // `is_demo` probe in the database is what holds when it does (#1301).
+  // two database probes in `seedDemoCaseIfNeeded` are what hold when it does
+  // (#1301, #1333).
   demoCaseSeeded: z.boolean().optional().default(false),
+  // Lenient: a value that does not parse reads as none, rather than failing the whole file
+  // over to the defaults.
+  launchedBrowserExecutable: z.string().catch('').optional().default(''),
+  launchedBrowserVersions: z.record(z.string(), z.string()).catch({}).optional().default({}),
   releaseChannel: z.enum(['stable', 'beta']).optional().default('stable'),
   autoCheckForUpdates: z.boolean().optional().default(true),
   egress: StoredEgressSchema.optional().default({ kind: 'direct' }),
-  sharingRelayUrl: z.string().optional().default('')
+  sharingRelayUrl: z.string().optional().default(''),
+  vpnWarningMutedNetworks: z.array(z.string()).optional().default([])
 })
 
 // Used on load: user may have an older settings file missing newer keys, so
@@ -1337,8 +1834,12 @@ export const BirdbrainSettingsSchema = z.object({
 export const PartialBirdbrainSettingsSchema = BirdbrainSettingsSchema.partial()
 
 // Used on edit: the load schema with `tsaUrl` strict (see TsaUrlEditSchema), and an
-// Egress the Operator chose, never the unavailable marker.
-export const SettingsUpdateSchema = PartialBirdbrainSettingsSchema.extend({
+// Egress the Operator chose, never the unavailable marker. The launched browser keys are
+// stripped: main spawns the chosen executable, so only the main process sets them.
+export const SettingsUpdateSchema = PartialBirdbrainSettingsSchema.omit({
+  launchedBrowserExecutable: true,
+  launchedBrowserVersions: true
+}).extend({
   tsaUrl: TsaUrlEditSchema.optional().default(DEFAULT_TSA_URL),
   egress: EgressSettingSchema.optional(),
   sharingRelayUrl: RelayUrlEditSchema.optional()

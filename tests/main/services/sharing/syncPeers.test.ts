@@ -115,6 +115,21 @@ describe('sync session between peers (#1512)', () => {
     rmSync(root, { recursive: true, force: true })
   })
 
+  it.each(['', '   '])('refuses a new merge with a blank operator name (%j)', async (name) => {
+    await activate(A)
+    addDocument(CASE_ID, A, 1)
+    const source = recordSource(CASE_ID, A)
+    await activate(B)
+    const before = ownChainText(CASE_ID)
+    updateSettings({ operatorName: name })
+    await expect(pull(CASE_ID, source)).rejects.toThrow('Operator name required')
+    expect(ownChainText(CASE_ID)).toBe(before)
+    expect(mergeEntries(CASE_ID)).toEqual([])
+    updateSettings({ operatorName: '  Bob Member  ' })
+    await pull(CASE_ID, source)
+    expect(mergeEntries(CASE_ID).map((entry) => entry.operatorName)).toEqual(['Bob Member'])
+  })
+
   it('first sync copies the Owner chain byte for byte and writes exactly one merge', async () => {
     await activate(A)
     const doc = addDocument(CASE_ID, A, 1)
@@ -581,6 +596,61 @@ describe('sync session between peers (#1512)', () => {
     expect(sha(onDisk(tampered.path))).toBe(tampered.contentHash)
   })
 
+  // D14 of docs/plans/2026-10-10-capture-engine-first-slice.md: whichever of SC-2 and step 9
+  // merged second adds this test, and step 9 writes the record.
+  it('fetches a Transaction Record only when its bytes hash to the signed entry', async () => {
+    await activate(A)
+    const record = Buffer.from('invented warc.gz bytes of a background capture')
+    const capture = await addCapture(CASE_ID, A, 1, { transactionRecord: record })
+    const source = recordSource(CASE_ID, A)
+    const path = defaultCaptureStore.artifactPaths(CASE_ID, capture.captureId, 'warc.gz').rel
+    expect(source.files.has(path)).toBe(true)
+    source.files.set(path, Uint8Array.from(Buffer.from('a record altered in transit')))
+
+    await activate(B)
+    const result = await pull(CASE_ID, source)
+    expect(result.errors).toEqual([
+      {
+        kind: 'hash-mismatch',
+        detail: `${path}: expected ${capture.transactionRecordHash}, received ${sha('a record altered in transit')}`
+      }
+    ])
+    expect(existsSync(join(getStorageRoot(), path))).toBe(false)
+
+    source.files.set(path, Uint8Array.from(record))
+    const again = await pull(CASE_ID, source)
+    expect(again.errors).toEqual([])
+    expect(again.blobsReceived).toBe(1)
+    expect(sha(onDisk(path))).toBe(capture.transactionRecordHash)
+  })
+
+  // D14 and step 10 of the same plan: SC-2 merged first, so step 10 adds the test for the PDF.
+  it('fetches a PDF only when its bytes hash to the signed entry', async () => {
+    await activate(A)
+    const pdf = Buffer.from('%PDF-1.4 invented print of a background capture')
+    const capture = await addCapture(CASE_ID, A, 1, { pdf })
+    const source = recordSource(CASE_ID, A)
+    const path = defaultCaptureStore.artifactPaths(CASE_ID, capture.captureId, 'pdf').rel
+    expect(source.files.has(path)).toBe(true)
+    source.files.set(path, Uint8Array.from(Buffer.from('a PDF altered in transit')))
+
+    await activate(B)
+    const result = await pull(CASE_ID, source)
+    expect(result.errors).toEqual([
+      {
+        kind: 'hash-mismatch',
+        detail: `${path}: expected ${capture.pdfHash}, received ${sha('a PDF altered in transit')}`
+      }
+    ])
+    expect(existsSync(join(getStorageRoot(), path))).toBe(false)
+
+    source.files.set(path, Uint8Array.from(pdf))
+    const again = await pull(CASE_ID, source)
+    expect(again.errors).toEqual([])
+    expect(again.blobsReceived).toBe(1)
+    expect(sha(onDisk(path))).toBe(capture.pdfHash)
+  })
+
   it('leaves a file the peer does not hold for a later session, without an error', async () => {
     await activate(A)
     const doc = addDocument(CASE_ID, A, 1)
@@ -616,8 +686,19 @@ describe('sync session between peers (#1512)', () => {
     expect(result.errors).toEqual([])
     // The apply step wrote Alice's Capture row before the rows step needed it.
     expect(result.capturesApplied).toBe(1)
-    expect(result.rowsApplied).toBe(6)
-    expect(listNotes(CASE_ID).map((n) => n.title)).toEqual(['Alice note'])
+    // The six rows, and the pin's Note, which travels with the pin at its version (#2540).
+    expect(result.rowsApplied).toBe(7)
+    expect(
+      listNotes(CASE_ID)
+        .filter((n) => n.pin === undefined)
+        .map((n) => n.title)
+    ).toEqual(['Alice note'])
+    expect(readRow('notes', { id: pin.id }, A.installationId)?.version).toBe(
+      readRow('annotation_pins', { id: pin.id }, A.installationId)?.version
+    )
+    expect(getAnnotations(capture.captureId).pins.map((p) => [p.body, p.noteState])).toEqual([
+      ['alice pin', 'note']
+    ])
     expect(listTags()).toEqual([tag])
     expect(getTagsForCapture(capture.captureId)).toEqual([tag])
     expect(getTagsForNote(note.id)).toEqual([tag])
@@ -641,7 +722,7 @@ describe('sync session between peers (#1512)', () => {
     const removal = await pull(CASE_ID, tombstoned)
     expect(removal.errors).toEqual([])
     expect(removal.rowsApplied).toBe(1)
-    expect(listNotes(CASE_ID)).toEqual([])
+    expect(listNotes(CASE_ID).map((n) => n.id)).toEqual([pin.id])
     expect(readRow('notes', { id: note.id }, A.installationId)?.deletedAt).not.toBeNull()
   })
 

@@ -12,7 +12,9 @@
 # trusted_prepass), and the rest is named in the step summary. And how much: the
 # spend cap below holds a cycle past its limits, and holds when it cannot count.
 # It counts only the runs GitHub still lists, and anyone with write access can
-# delete a finished run. The ceiling is then dispatch.yml's schedule: a fire
+# delete a finished run; a local host adds the cycles its own ledger records
+# (DISPATCH_LOCAL_LEDGER), of which the pre-gate on Actions has no record. The
+# ceiling on Actions is then dispatch.yml's schedule: a fire
 # every hour since ADR-0045 (every 4 hours when the maintainer accepted the
 # ceiling on 2026-09-28), one run at a time, and a job that skips any start or
 # re-run but a scheduled first attempt or his, so 24 cycles a day plus any he
@@ -29,7 +31,8 @@
 #
 # $1 = mode. report mode always runs; it exists to compare a runner's
 # classification against an interactive session's.
-# Env: GH_TOKEN (machine token), LOGIN (machine login, optional).
+# Env: GH_TOKEN (machine token), LOGIN (machine login, optional),
+#      DISPATCH_LOCAL_LEDGER (optional: a local host's record of its paid cycles).
 # Output: run=true|false, reason.
 set -euo pipefail
 
@@ -54,20 +57,18 @@ me="${LOGIN:-}"
 # REST names the Copilot reviewer's inline comments `Copilot` and its reviews
 # `copilot-pull-request-reviewer[bot]`. The maintainer's login is in lib.sh.
 maintainer="$MAINTAINER"
-review_bots='["coderabbitai[bot]","chatgpt-codex-connector[bot]","Copilot","copilot-pull-request-reviewer[bot]"]'
+review_bots='["chatgpt-codex-connector[bot]","Copilot","copilot-pull-request-reviewer[bot]"]'
 # Every label this step reads, and whose adding (labeled) and removing
 # (unlabeled) count: m is the maintainer, p the pipeline. A label's trusted state
 # is the one the newest counted event set, and an item with no counted event
 # does not carry it. This step puts a label back on when its trusted state is
-# on, and takes it off when that state is off and strip is set. Two are never
-# taken off: evidence-affecting, which no automation removes, and
-# ready-for-agent, which would leave the issue with no triage label.
+# on, and takes it off when that state is off and strip is set. One is never
+# taken off: ready-for-agent, which would leave the issue with no triage label.
 # "Session rules" in the skill holds the same table; change both.
 label_trust="$(jq -n -c --arg park "$AWAITING_MAINTAINER_LABEL" '{
   "agent-pr": {labeled: "mp", unlabeled: "mp", strip: true},
   "agent-wip": {labeled: "mp", unlabeled: "mp", strip: true},
   ($park): {labeled: "mp", unlabeled: "m", strip: true},
-  "evidence-affecting": {labeled: "mp", unlabeled: "mp", strip: false},
   "ready-for-agent": {labeled: "m", unlabeled: "mp", strip: false},
   "queued": {labeled: "m", unlabeled: "m", strip: true},
   "process": {labeled: "mp", unlabeled: "mp", strip: true}
@@ -103,6 +104,25 @@ cap_target_since="$(date -u -d "$CAP_PER_TARGET_WINDOW" +%FT%TZ)"
 # GitHub allows a re-run up to 30 days after a run's first attempt.
 cap_rerun_since="$(date -u -d '30 days ago' +%FT%TZ)"
 
+# A local host (scripts/dispatch-workflow/phase.sh) has no Actions run to count, so it
+# records each paid cycle it starts as one JSON line in DISPATCH_LOCAL_LEDGER, with at
+# least {at, targets} in the shape paid_cycles gives. Prints the lines since
+# cap_total_since as [{at, targets}], and [] when no ledger is named. A named ledger that
+# is missing, or a line of any other shape, fails the count, and the caller holds: a
+# record this step cannot read is a cycle it cannot count.
+local_cycles() {
+  [ -n "${DISPATCH_LOCAL_LEDGER:-}" ] || { echo '[]'; return 0; }
+  [ -f "$DISPATCH_LOCAL_LEDGER" ] || return 1
+  jq -c -n --arg since "$cap_total_since" '[inputs
+    | if type == "object"
+        and ((.at | type) == "string")
+        and (.at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+        and (.targets == null
+          or ((.targets | type) == "array" and all(.targets[]; type == "number")))
+      then . else error("not a ledger line") end
+    | select(.at >= $since) | {at, targets}]' "$DISPATCH_LOCAL_LEDGER"
+}
+
 decide() {
   echo "run=$1" >> "$out"
   echo "reason=$2" >> "$out"
@@ -118,12 +138,16 @@ decide() {
 cap_paid=""
 cap_held=""
 start() {
-  local reason="$2" n last used
+  local reason="$2" n last used here
   local -a targets
   read -ra targets <<<"$1"
   if [ -z "$cap_paid" ]; then
     cap_paid="$(paid_cycles)" \
       || decide false "could not count the paid cycles already started, so the spend cap holds this one: $reason"
+    here="$(local_cycles)" \
+      || decide false "could not read the local host's record of its paid cycles, so the spend cap holds this one: $reason"
+    cap_paid="$(jq -c -n --argjson listed "$cap_paid" --argjson here "$here" '$listed + $here')" \
+      || decide false "could not count the paid cycles: $reason"
   fi
   used="$(jq length <<<"$cap_paid")" || decide false "could not count the paid cycles: $reason"
   if [ "$used" -ge "$CAP_TOTAL" ]; then
@@ -277,12 +301,21 @@ pushed_by() {
 
 # Every comment, review comment and review on PR $1 as {login, at, trusted}.
 # $2 is the PR's author: the review bots are trusted only when it is the pipeline.
+# The review fleet's comments are left out (ADR-0057): its relay is posted with the
+# maintainer's token and its state comment by the pipeline, and neither is either
+# one acting on the PR. Codex's answer to the relay still counts, as a review bot's.
+# A marker counts only from the account that posts that kind of comment, so a
+# comment that quotes one is still activity.
 activity() {
   local bots='[]'
   if [ -n "$me" ] && [ "$2" = "$me" ]; then bots="$review_bots"; fi
   {
     gh api --paginate "repos/$R/issues/$1/comments?per_page=100" \
-      | jq -c '.[] | {login: .user.login, at: .created_at}'
+      | jq -c --arg owner "$maintainer" --arg me "$me" '.[]
+        | (.body // "") as $b
+        | select((($me != "" and .user.login == $me and ($b | test("<!-- review-fleet:state ")))
+            or (.user.login == $owner and ($b | test("<!-- review-fleet:relay ")))) | not)
+        | {login: .user.login, at: .created_at}'
     gh api --paginate "repos/$R/pulls/$1/comments?per_page=100" \
       | jq -c '.[] | {login: .user.login, at: .created_at}'
     gh api --paginate "repos/$R/pulls/$1/reviews?per_page=100" \
@@ -304,6 +337,21 @@ newest_trusted() {
       | .at' <<<"$1" | sort | tail -1
 }
 
+# The time the last round on PR JSON $1 read its reviews, from the line dispatch writes in the
+# description's Review findings section (ADR-0060), or nothing. A time in the future is ignored,
+# so an edited description cannot hold off activity that has not happened yet.
+answered_through() {
+  local at now
+  # Only the Review findings section counts: the same text quoted elsewhere in the body, such as
+  # an example in Proof, is not dispatch's record.
+  at="$(jq -r '.body // ""' <<<"$1" | tr -d '\r' \
+    | awk '/^## /{h = $0; sub(/[ \t]+$/, "", h); in_section = (h == "## Review findings")} in_section' \
+    | grep -oE '<!-- review findings answered through [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z -->' \
+    | tail -1 | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z')" || return 0
+  now="$(date -u +%FT%TZ)"
+  [[ "$at" > "$now" ]] || printf '%s' "$at"
+}
+
 # Name untrusted activity in $2 on PR $1 newer than $3. It is reported, never counted.
 report_untrusted() {
   jq -r --arg pr "$1" --arg after "$3" \
@@ -311,6 +359,44 @@ report_untrusted() {
       | select(length > 0)
       | "PR #\($pr) has activity from outside the trust list, not counted: \(join(", "))"' \
     <<<"$2" >> "$summary"
+}
+# Marking PR $1 ready is how the machine account asks Codex for a review (ADR-0067).
+mark_ready() {
+  gh pr ready "$1" -R "$R" >/dev/null || gh pr ready "$1" -R "$R" >/dev/null
+}
+# The draft and ready events on PR $1 after time $2, oldest first.
+draft_events() {
+  # The $since is jq's.
+  # shellcheck disable=SC2016
+  list "repos/$R/issues/$1/events?per_page=100" | jq -c --arg since "$2" '
+    [.[] | select((.event == "convert_to_draft" or .event == "ready_for_review") and .created_at > $since)
+      | {event, by: (.actor.login // ""), at: .created_at}] | sort_by(.at)'
+}
+# Asks Codex once more to read head $2 of PR $1, committed at $3, when merge-gate waits only on
+# that review. No model runs here. Codex answers in minutes, so half an hour of silence means it
+# missed the push. Fails when it asked nothing, so the caller has the gate judged again instead.
+ask_codex_again() {
+  local gate events since cutoff
+  [ -n "$me" ] || return 1
+  gate="$(list "repos/$R/commits/$2/statuses?per_page=100" | jq -r '[.[]
+    | select(.context == "merge-gate" and .creator.login == "github-actions[bot]")][0].description // ""')" \
+    || return 1
+  # Any other reason, such as a change OpenAI wrote, needs more than a new request.
+  [[ "$gate" =~ no\ second-family\ review\ of\ this\ commit:\ (the\ )?Codex ]] || return 1
+  events="$(draft_events "$1" "$3")" || return 1
+  if jq -e 'any(.[]; .event == "convert_to_draft")' <<<"$events" >/dev/null; then
+    echo "PR #$1: Codex was already asked again for ${2:0:8} and has not finished it; it needs a local review or the maintainer" >> "$summary"
+    return 1
+  fi
+  since="$(jq -r --arg head "$3" 'last.at // $head' <<<"$events")" || return 1
+  cutoff="$(date -u -d '30 minutes ago' +%FT%TZ)"
+  [[ "$since" < "$cutoff" ]] || return 1
+  gh pr ready "$1" -R "$R" --undo >/dev/null || return 1
+  if mark_ready "$1"; then
+    echo "PR #$1 is approved, but Codex has not finished reading ${2:0:8}; asked it again" >> "$summary"
+  else
+    echo "PR #$1 was made a draft to ask Codex again and could not be marked ready; the next fire retries" >> "$summary"
+  fi
 }
 
 # Every open PR is read, because one whose agent-pr someone else removed still
@@ -324,9 +410,8 @@ for n in $(jq -r '.[].number' <<<"$pulls"); do
   reconcile PR "$n" agent-pr "$(jq -c '.["agent-pr"]' <<<"${states[$n]}")" "$names"
   jq -e '.["agent-pr"].on' <<<"${states[$n]}" >/dev/null || continue
   prs="$(jq -c --argjson n "$n" '. + [$n]' <<<"$prs")"
-  for l in "$AWAITING_MAINTAINER_LABEL" evidence-affecting; do
-    reconcile PR "$n" "$l" "$(jq -c --arg l "$l" '.[$l]' <<<"${states[$n]}")" "$names"
-  done
+  reconcile PR "$n" "$AWAITING_MAINTAINER_LABEL" \
+    "$(jq -c --arg l "$AWAITING_MAINTAINER_LABEL" '.[$l]' <<<"${states[$n]}")" "$names"
 done
 
 # Open issues that carry a claim or both queue labels, or had a label change
@@ -380,12 +465,13 @@ fi
 
 # The required checks merge.sh would refuse commit $1 on, as it reads them: a
 # required check with no check run or status of its name, or any of them not
-# green, whoever posted it. Deciding section 2a over one runs a cycle that
+# green, whoever posted it, except that a merge-gate status counts only from the
+# workflow token, as the ruleset requires. Deciding section 2a over one runs a cycle that
 # refuses on every fire, and a branch workflow can create a failing check run
 # under any name, so this step holds 2a instead; a hold costs nothing. Empty
 # when the rules or the checks cannot be read, which reads as "run".
 merge_refusal() {
-  local runs st
+  local runs st gate
   [ -n "$required" ] || return 0
   # The $c is jq's.
   # shellcheck disable=SC2016
@@ -393,10 +479,15 @@ merge_refusal() {
       | {name, green: (.status == "completed" and (.conclusion as $c
           | ["success", "skipped", "neutral"] | index($c)) != null)}]')" \
     && st="$(gh api "repos/$R/commits/$1/status?per_page=100" \
-      --jq '[.statuses[] | {name: .context, green: (.state == "success")}]')" \
+      --jq '[.statuses[] | select(.context != "merge-gate")
+        | {name: .context, green: (.state == "success")}]')" \
+    && gate="$(list "repos/$R/commits/$1/statuses?per_page=100" \
+      | jq -c '[.[] | select(.context == "merge-gate" and .creator.login == "github-actions[bot]")
+        | {name: .context, green: (.state == "success")}][:1]')" \
     || return 0
-  jq -n -r --argjson req "$required" --argjson runs "$runs" --argjson st "$st" '
-    ($runs + $st) as $all
+  jq -n -r --argjson req "$required" --argjson runs "$runs" --argjson st "$st" \
+    --argjson gate "$gate" '
+    ($runs + $st + $gate) as $all
     | [$req[] as $n | [$all[] | select(.name == $n)] as $m
         | if ($m | length) == 0 then "\($n) (missing)" else ($m[] | select(.green | not) | $n) end]
     | unique | join(", ")'
@@ -445,7 +536,7 @@ for n in $(jq -r '.[]' <<<"$prs"); do
     success) ;;
     # cleanup.sh posts failure on a pre-pass its own run interrupted, and posts
     # no verdict comment with it. Read as a verdict, that failure is terminal
-    # and the review is never retried, so a non-evidence PR can never earn the
+    # and the review is never retried, so the PR can never earn the
     # success section 2a requires.
     failure)
       if [[ "$desc" == "$CLEANUP_FAILURE_PREFIX"* ]]; then
@@ -494,12 +585,14 @@ for n in $(jq -r '.[]' <<<"$prs"); do
   fi
   # On a success verdict the pipeline's own comment is necessarily newer than
   # the head, and the skill classifies pipeline-authored activity as
-  # non-actionable. Counting it would run a full cycle every fire against an
-  # evidence PR that is only waiting on a human, which cannot auto-merge and so
-  # never stops. On a failure verdict the fix round is still owed, so the
+  # non-actionable. Counting it would run a full cycle every fire against a
+  # PR that is only waiting on the maintainer, and so never stops. On a failure verdict the fix round is still owed, so the
   # pipeline's own verdict counts there.
   after="$head_at"
   than="its head ($head_at)"
+  # The Review findings section records when the last round started reading the reviews
+  # (ADR-0060).
+  through="$(answered_through "$pr")"
   if [ -n "$woken_at" ]; then
     newest="$(newest_trusted "$items" others)"
     if [[ "$answered" > "$head_at" ]]; then
@@ -508,41 +601,63 @@ for n in $(jq -r '.[]' <<<"$prs"); do
     fi
   elif [ "$state" = success ]; then
     newest="$(newest_trusted "$items" others)"
+    # Activity after the recorded read is owed whether or not the round pushed: a comment posted
+    # while a fix round ran is older than the head it pushed, yet nothing answered it.
+    if [ -n "$through" ]; then
+      after="$through"
+      than="the review findings answered through $through"
+    fi
   else
     newest="$(newest_trusted "$items" all)"
+  fi
+  # A review/fleet failure posted after the last recorded read is owed a cycle too, on a woken
+  # PR as on any other with a passing pre-pass: no comment announces it (ADR-0060), and a woken
+  # PR's later reply does not stand for having read it.
+  if [ "$state" = success ]; then
+    fleet_after="${through:-$head_at}"
+    fleet_than="its head ($head_at)"
+    [ -z "$through" ] || fleet_than="the review findings answered through $through"
+    fleet="$(trusted_statuses "$R" "$sha" "$me" \
+      | jq -c '.["review/fleet"] // {state: "absent", at: ""}')"
+    if [ "$(jq -r .state <<<"$fleet")" = failure ] && [[ "$(jq -r .at <<<"$fleet")" > "$fleet_after" ]]; then
+      start "$n" "PR #$n has review/fleet failing at its head since $(jq -r .at <<<"$fleet"), newer than $fleet_than" \
+        || continue
+    fi
   fi
   if [ -n "$newest" ] && [[ "$newest" > "$after" ]]; then
     start "$n" "PR #$n has activity at $newest newer than $than" || continue
   fi
-  # Section 2a never merges a PR carrying evidence-affecting, in its trusted
-  # state or as it stands (merge.sh refuses on the second), so this step starts
-  # no 2a cycle for one. It does not read the linked issue's label, on which
-  # merge.sh and the skill refuse too: a cycle started over that refuses and
-  # writes nothing, and the spend cap bounds how often it repeats.
+  # A request to Codex that stopped between its two halves left the PR a draft.
+  if [ "$state" = success ] && [ "$draft" = true ] && [ -n "$me" ] \
+    && jq -e --arg me "$me" 'last | .event == "convert_to_draft" and .by == $me' \
+      <<<"$(draft_events "$n" "$head_at")" >/dev/null; then
+    mark_ready "$n" && echo "PR #$n was left a draft by an earlier request to Codex; marked it ready" >> "$summary"
+  fi
   if [ "$state" = success ] && [ "$draft" = false ]; then
-    if jq -e '.["evidence-affecting"].on' <<<"$st" >/dev/null; then
-      echo "PR #$n is evidence-affecting; section 2a never merges it" >> "$summary"
-    elif jq -e '[.labels[].name] | index("evidence-affecting")' <<<"$pr" >/dev/null; then
-      echo "PR #$n carries evidence-affecting from outside the trust list; section 2a does not merge it" >> "$summary"
-    else
-      refused="$(merge_refusal "$sha")"
-      if [ "$refused" = merge-gate ]; then
-        # The verdict that made this PR mergeable is a commit status, which reruns nothing, so
-        # merge-gate still holds its pre-verdict result (ADR-0041). Re-run its last attempt and
-        # leave the merge to the next fire, which reads the fresh result.
-        gate_run="$(gh api "repos/$R/commits/$sha/check-runs?per_page=100" \
-          --jq '[.check_runs[] | select(.name == "merge-gate") | .details_url][0] // ""' \
-          | sed -n 's|.*/actions/runs/\([0-9]*\).*|\1|p')"
-        if [ -n "$gate_run" ] && gh api -X POST "repos/$R/actions/runs/$gate_run/rerun" >/dev/null; then
-          echo "PR #$n is approved, ready and non-evidence; merge-gate was stale, so its run $gate_run was re-run for the next fire" >> "$summary"
-        else
-          echo "PR #$n is approved, ready and non-evidence, but merge-gate is not green and could not be re-run" >> "$summary"
-        fi
-      elif [ -n "$refused" ]; then
-        echo "PR #$n is approved, ready and non-evidence, but merge.sh would refuse it: required check(s) $refused not green at its head" >> "$summary"
+    refused="$(merge_refusal "$sha")"
+    if [ "$refused" = merge-gate ] && ask_codex_again "$n" "$sha" "$head_at"; then
+      : # The ready event has merge-gate judged again, and Codex's answer does once more.
+    elif [ "$refused" = merge-gate ] || [ "$refused" = 'merge-gate (missing)' ]; then
+      # The verdict that made this PR mergeable is a commit status, which reruns nothing, so
+      # merge-gate may still hold its pre-verdict result (ADR-0041). Re-run its red run, or have
+      # the status judged again when no run is red, and leave the merge to the next fire,
+      # which reads the fresh result.
+      gate_run="$(gh api "repos/$R/commits/$sha/check-runs?per_page=100" \
+        --jq '[.check_runs[] | select(.name == "merge-gate" and .status == "completed" and .conclusion != "success")
+          | .details_url][0] // ""' \
+        | sed -n 's|.*/actions/runs/\([0-9]*\).*|\1|p')"
+      if [ -n "$gate_run" ] && gh api -X POST "repos/$R/actions/runs/$gate_run/rerun" >/dev/null; then
+        echo "PR #$n is approved and ready; merge-gate was stale, so its run $gate_run was re-run for the next fire" >> "$summary"
+      elif [ -z "$gate_run" ] && gh api -X POST "repos/$R/actions/workflows/merge-gate-status.yml/dispatches" \
+        -f ref=main -f "inputs[sha]=$sha" >/dev/null; then
+        echo "PR #$n is approved and ready; merge-gate was not green, so it is judged again for the next fire" >> "$summary"
       else
-        start "$n" "PR #$n is approved, ready and non-evidence; section 2a may merge it" || continue
+        echo "PR #$n is approved and ready, but merge-gate is not green and could not be judged again" >> "$summary"
       fi
+    elif [ -n "$refused" ]; then
+      echo "PR #$n is approved and ready, but merge.sh would refuse it: required check(s) $refused not green at its head" >> "$summary"
+    else
+      start "$n" "PR #$n is approved and ready; section 2a may merge it" || continue
     fi
   fi
 done

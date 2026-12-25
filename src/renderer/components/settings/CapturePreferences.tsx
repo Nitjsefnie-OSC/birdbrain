@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { Check } from 'lucide-react'
 import type { BirdbrainSettings } from '@shared/types'
+import { validateIgnorePattern, validateIgnorePatternAsStored } from '@shared/urlPatterns'
 import { Card, CardContent, Input, Button, Label } from '@renderer/components/ui'
+import { FoundBrowsers } from '@renderer/components/launchedBrowser/FoundBrowsers'
 
 interface CapturePreferencesProps {
   settings: BirdbrainSettings
@@ -10,19 +12,31 @@ interface CapturePreferencesProps {
 
 export function CapturePreferences({ settings, onUpdate }: CapturePreferencesProps) {
   const [newPattern, setNewPattern] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const { ignoredUrlPatterns } = settings
+
+  const savePatterns = (next: string[]) => {
+    setError(null)
+    onUpdate({ ignoredUrlPatterns: next })
+  }
 
   const addPattern = () => {
-    if (!newPattern.trim()) return
-    onUpdate({
-      ignoredUrlPatterns: [...settings.ignoredUrlPatterns, newPattern.trim()]
-    })
+    const pattern = newPattern.trim()
+    if (!pattern) return
+    // The same refusal as the per-case list (AutoCaptureCard), before the
+    // pattern appears in the list rather than after main refuses it. Only the
+    // typed pattern is checked: main exempts the patterns already stored.
+    const validation = validateIgnorePattern(pattern)
+    if (!validation.ok) {
+      setError(validation.reason)
+      return
+    }
+    savePatterns([...ignoredUrlPatterns, pattern])
     setNewPattern('')
   }
 
   const removePattern = (index: number) => {
-    onUpdate({
-      ignoredUrlPatterns: settings.ignoredUrlPatterns.filter((_, i) => i !== index)
-    })
+    savePatterns(ignoredUrlPatterns.filter((_, i) => i !== index))
   }
 
   return (
@@ -44,7 +58,7 @@ export function CapturePreferences({ settings, onUpdate }: CapturePreferencesPro
                 type="checkbox"
                 checked={settings.captureScreenshots}
                 onChange={(e) => onUpdate({ captureScreenshots: e.target.checked })}
-                className="peer h-4 w-4 cursor-pointer appearance-none rounded border border-border-strong bg-canvas transition-colors checked:border-accent checked:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-card"
+                className="peer h-4 w-4 cursor-pointer appearance-none rounded border border-control bg-canvas transition-colors checked:border-accent-fill checked:bg-accent-fill focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-card"
               />
               <Check
                 aria-hidden="true"
@@ -55,55 +69,68 @@ export function CapturePreferences({ settings, onUpdate }: CapturePreferencesPro
             <span className="text-sm text-text-secondary">Capture screenshots</span>
           </label>
 
-          {/* The session dedupe window is hidden for the same reason as the mode radio
-              below: its only consumer is the commented-out background.ts:322, so moving the
-              slider changes nothing. It governs the auto paths only — repeat manual captures
-              are deduped server-side by MANUAL_DEDUPE_WINDOW_MS, which is unaffected. */}
+          {/* autoCaptureMode and dedupeWindowSeconds have no control: the extension code that
+              acted on them is gone (#2377), so neither changes what is captured. Both stay in
+              the settings schema and in /api/status. */}
 
           <div>
-            <Label>Ignored URL patterns</Label>
+            <Label htmlFor="ignored-url-pattern">Ignored URL patterns</Label>
             <div className="mb-2 flex gap-2">
               <Input
+                id="ignored-url-pattern"
                 type="text"
                 value={newPattern}
                 onChange={(e) => setNewPattern(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && addPattern()}
                 className="flex-1 py-1.5 font-mono"
-                placeholder="e.g. *.google.com or facebook.com"
               />
               <Button variant="ghost" size="sm" onClick={addPattern}>
                 Add
               </Button>
             </div>
+            {error && (
+              <p className="mb-2 text-xs text-danger-fg" data-testid="ignore-pattern-error">
+                {error}
+              </p>
+            )}
             <p className="mb-2 text-xs text-text-muted">
               Substring (<code className="text-text-muted">google.com</code>), wildcards (
               <code className="text-text-muted">*.facebook.com*</code>), or regex (
               <code className="text-text-muted">/pattern/i</code>)
             </p>
             <div className="space-y-1">
-              {settings.ignoredUrlPatterns.map((pattern, i) => (
-                <div
-                  key={pattern}
-                  className="flex items-center justify-between rounded bg-elevated px-2 py-1"
-                >
-                  <span className="font-mono text-xs text-text-muted">{pattern}</span>
-                  <button
-                    onClick={() => removePattern(i)}
-                    className="text-xs text-text-muted hover:text-danger-fg"
-                  >
-                    &times;
-                  </button>
-                </div>
-              ))}
+              {ignoredUrlPatterns.map((pattern, i) => {
+                const validation = validateIgnorePatternAsStored(pattern)
+                return (
+                  <div key={pattern} className="rounded bg-elevated px-2 py-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-xs text-text-muted">{pattern}</span>
+                      <button
+                        onClick={() => removePattern(i)}
+                        className="text-xs text-text-muted hover:text-danger-fg"
+                      >
+                        &times;
+                      </button>
+                    </div>
+                    {!validation.ok && (
+                      <p
+                        className="mt-0.5 text-xs text-danger-fg"
+                        data-testid="ignore-pattern-invalid"
+                      >
+                        {validation.reason}
+                      </p>
+                    )}
+                  </div>
+                )
+              })}
             </div>
           </div>
 
-          {/* The selector auto-capture mode radio is not rendered while auto-capture is
-              out of service. Both auto paths in extension/src/background.ts are commented
-              out behind HOTFIX markers (#211), so every mode behaves as 'notify' — selector
-              matches update the extension badge and nothing is captured. The stored setting
-              and its schema are left untouched, so restoring the control is a revert rather
-              than a migration. See #570; #571 tracks whether auto-capture returns at all. */}
+          <p className="text-xs text-text-muted" data-testid="auto-capture-suspended">
+            Passive capture is chosen when you launch a browser.
+          </p>
+
+          <FoundBrowsers />
         </div>
       </CardContent>
     </Card>

@@ -47,12 +47,35 @@ jobs:
           tar -xzf gitleaks.tar.gz gitleaks
           ./gitleaks version
 
-      # Scans every commit on every ref, not just the pushed branch, so a secret
-      # committed to any historical branch fails the build. Known false positives
-      # are allowlisted by content in .gitleaks.toml (read from the repo root) or
-      # by fingerprint in .gitleaksignore.
+      # A push to main and a manual run scan every commit on every ref, so a secret
+      # committed to any branch fails the build there. A pull request scans the commits
+      # it adds over its base and no other branch: with `--all`, a finding on one open
+      # branch turns this check red on every other open pull request. The job keeps its
+      # name, which says "full history", so a rule that requires the check by name still
+      # matches. Known false positives are allowlisted by content in .gitleaks.toml (read
+      # from the repo root) or by fingerprint in .gitleaksignore.
       - name: Scan git history
-        run: ./gitleaks git --log-opts="--all" --redact --no-banner --verbose
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != pull_request ]; then
+            ./gitleaks git --log-opts="--all" --redact --no-banner --verbose
+            exit
+          fi
+          # Missing input fails: an empty range would scan nothing and pass.
+          if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            echo "::error::no base or head commit for this pull request" >&2
+            exit 1
+          fi
+          commits="$(git rev-list --count "$BASE_SHA..$HEAD_SHA")" || exit 1
+          if [ "$commits" -eq 0 ]; then
+            echo "::error::no commits in $BASE_SHA..$HEAD_SHA" >&2
+            exit 1
+          fi
+          echo "Scanning the $commits commit(s) in $BASE_SHA..$HEAD_SHA"
+          ./gitleaks git --log-opts="$BASE_SHA..$HEAD_SHA" --redact --no-banner --verbose
 
   dependencies:
     name: Dependency audit
@@ -63,12 +86,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       # No `cache: pnpm` here: this job never installs, so the pnpm store is only
       # present when the cache restore hits. On a lockfile-changing PR the key
       # misses and setup-node's post-run save fails the job on the missing path.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
 
@@ -97,7 +120,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
 
@@ -128,7 +151,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
 

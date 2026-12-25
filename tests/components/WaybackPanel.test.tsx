@@ -7,7 +7,7 @@ import type { ReactNode } from 'react'
 import { WaybackPanel } from '@renderer/components/captures/WaybackPanel'
 import { useAppStore } from '@renderer/stores/appStore'
 import type { Capture, WaybackSnapshot } from '@shared/types'
-import { fakeBridge } from '../renderer/fakeBridge'
+import { fakeBridge, quietVpnWarning } from '../renderer/fakeBridge'
 
 // Hoisted: the mock factory runs while the panel's import graph is still
 // loading, which is before a plain top-level const would be initialised.
@@ -89,7 +89,8 @@ beforeEach(() => {
   }
   fakeBridge({
     wayback,
-    captures: { openExternal: vi.fn().mockResolvedValue(undefined) }
+    captures: { openExternal: vi.fn().mockResolvedValue(undefined) },
+    egress: quietVpnWarning()
   })
   useAppStore.getState().setWaybackSelection(null)
 })
@@ -107,6 +108,22 @@ describe('WaybackPanel', () => {
     expect(screen.getByTestId('wayback-idle')).toBeDefined()
     expect(screen.getByTestId('wayback-summary').textContent).toBe('Not looked up yet')
     expect(wayback.lookup).not.toHaveBeenCalled()
+  })
+
+  it('claims no snapshot count in the footer before a lookup (#889)', () => {
+    renderPanel()
+    expect(screen.getByTestId('wayback-footer').textContent).toBe('Not looked up yet')
+  })
+
+  it('reports zero snapshots in the footer once a lookup found none', async () => {
+    wayback.lookup.mockResolvedValue({ snapshots: [], closestIndex: null, checkedAt: CAPTURE_AT })
+    renderPanel()
+    fireEvent.click(screen.getByTestId('wayback-lookup-btn'))
+    await screen.findByTestId('wayback-empty')
+    expect(screen.getByTestId('wayback-summary').textContent).toBe('No snapshots found')
+    expect(screen.getByTestId('wayback-footer').textContent).toMatch(
+      /^0 snapshots total · 0 in range · checked /
+    )
   })
 
   it('carries the archive.org disclosure on the look-up control, not as a standing line', () => {
@@ -264,7 +281,7 @@ describe('WaybackPanel', () => {
     const openExternal = vi.fn(async () => {
       throw cause
     })
-    fakeBridge({ wayback, captures: { openExternal } })
+    fakeBridge({ wayback, captures: { openExternal }, egress: quietVpnWarning() })
     await renderWithResult()
 
     fireEvent.click(screen.getAllByLabelText('Open snapshot')[0])
@@ -328,7 +345,7 @@ it('copies and opens the snapshot archive URL from its context menu', async () =
   const writeText = vi.fn().mockResolvedValue(undefined)
   const openExternal = vi.fn().mockResolvedValue(undefined)
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
-  fakeBridge({ wayback, captures: { openExternal } })
+  fakeBridge({ wayback, captures: { openExternal }, egress: quietVpnWarning() })
   await renderWithResult()
   const row = screen.getAllByTestId('wayback-snapshot-row')[0]
   fireEvent.contextMenu(row)

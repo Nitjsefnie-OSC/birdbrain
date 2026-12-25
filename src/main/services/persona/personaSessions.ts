@@ -1,10 +1,17 @@
 import { readdirSync, rmSync } from 'fs'
 import { join, resolve } from 'path'
 import { app, session, safeStorage } from 'electron'
-import type { Session } from 'electron'
-import type { CookieRejection, PersonaImportResult, PersonaStorageState } from '@shared/types'
+import type { FromPartitionOptions, Session } from 'electron'
+import type {
+  CookieRejection,
+  PersonaImportResult,
+  PersonaProfilesResult,
+  PersonaStorageState
+} from '@shared/types'
+import type { PersonaCookieSummary } from '@shared/ipc'
 import * as personaRepo from '@main/services/db/personaRepo'
 import { readCookieFile, type ImportedCookie } from '@main/services/persona/cookieFiles'
+import { removePersonaProfiles } from '@main/services/launchedBrowser/profiles'
 import { logger } from '@main/services/logger'
 
 // One persistent Electron partition per Persona (ADR-0030, mechanism). The
@@ -12,8 +19,8 @@ import { logger } from '@main/services/logger'
 // keeps it unencrypted in the partition's `Cookies` database under the
 // user-data folder, because Electron's `EnableCookieEncryption` fuse is off
 // in the build Birdbrain ships (turning it on is #88), and nothing here
-// copies the file's bytes under the install. Phase 3 renders through the
-// partition; this phase only seeds and clears it.
+// copies the file's bytes under the install. A background render under the
+// Persona loads its page on the partition (`openRenderSession`).
 export function partitionForPersona(personaId: string): string {
   return `persist:persona-${personaId}`
 }
@@ -33,13 +40,25 @@ export function cookieUrl(cookie: Pick<ImportedCookie, 'domain' | 'path' | 'secu
 }
 
 export interface PersonaSessionDeps {
-  fromPartition?: (partition: string) => Session
+  fromPartition?: (partition: string, options: FromPartitionOptions) => Session
   nowSeconds?: () => number
 }
 
+// Electron documents that a session's options cannot change once its
+// partition has been opened, so every opener goes through here: none of them
+// can be the first to open a Persona's partition with the HTTP cache on.
 function resolveSession(personaId: string, deps: PersonaSessionDeps): Session {
-  const fromPartition = deps.fromPartition ?? ((p: string) => session.fromPartition(p))
-  return fromPartition(partitionForPersona(personaId))
+  const fromPartition =
+    deps.fromPartition ??
+    ((p: string, options: FromPartitionOptions) => session.fromPartition(p, options))
+  return fromPartition(partitionForPersona(personaId), { cache: false })
+}
+
+// The session a background render under the Persona loads its page on. The
+// queue has read the Persona as live, runs one render on the session at a time,
+// and holds a delete until that render has ended (`withPersonaStopped`).
+export function openRenderSession(personaId: string, deps: PersonaSessionDeps = {}): Session {
+  return resolveSession(personaId, deps)
 }
 
 // Import and delete for one persona run one at a time. Without this a delete
@@ -57,18 +76,25 @@ function serialised<T>(personaId: string, run: () => Promise<T>): Promise<T> {
   return next
 }
 
+export interface ImportCookiesDeps extends PersonaSessionDeps {
+  // Fills the launched browser's profiles from the same parsed cookies, once the partition holds
+  // them (#1833): the launched-browser service's `seedPersonaProfiles`.
+  seedProfiles: (cookies: readonly ImportedCookie[]) => Promise<PersonaProfilesResult>
+}
+
 // Reads the file, loads every accepted cookie into the Persona's partition,
-// records the count and time on the row, and returns what was and was not
-// loaded. A cookie Chromium itself refuses (a `__Host-` name on an insecure
-// URL, say) joins the rejection list as `rejected-by-session` rather than
-// failing the whole import, so the operator learns exactly which rows the
-// session will not carry. The store is flushed before the row records the
-// import, since Chromium defers cookie writes and a quit in between would
-// otherwise leave a recorded import with nothing on disk.
+// records the count and time on the row, then seeds the launched browser's
+// profiles unless it accepted none, and returns what was and was not loaded.
+// A cookie Chromium itself refuses (a `__Host-` name on an insecure URL, say)
+// joins the rejection list as `rejected-by-session` rather than failing the
+// whole import, so the operator learns exactly which rows the session will
+// not carry. The store is flushed before the row records the import, since
+// Chromium defers cookie writes and a quit in between would otherwise leave a
+// recorded import with nothing on disk.
 export function importCookies(
   personaId: string,
   filePath: string,
-  deps: PersonaSessionDeps = {}
+  deps: ImportCookiesDeps
 ): Promise<PersonaImportResult> {
   return serialised(personaId, () => runImport(personaId, filePath, deps))
 }
@@ -76,7 +102,7 @@ export function importCookies(
 async function runImport(
   personaId: string,
   filePath: string,
-  deps: PersonaSessionDeps
+  deps: ImportCookiesDeps
 ): Promise<PersonaImportResult> {
   if (!personaRepo.getPersona(personaId)) throw new PersonaNotFoundError(personaId)
   const nowSeconds = deps.nowSeconds ?? (() => Math.floor(Date.now() / 1000))
@@ -105,16 +131,53 @@ async function runImport(
   await ses.cookies.flushStore()
   const importedAt = new Date().toISOString()
   personaRepo.recordImport(personaId, accepted, importedAt)
-  return { accepted, rejected, importedAt }
+  const profiles: PersonaProfilesResult =
+    accepted === 0
+      ? { state: 'not-seeded', reason: 'no-cookies' }
+      : await deps.seedProfiles(parsed.cookies)
+  return { accepted, rejected, importedAt, profiles }
+}
+
+// How many cookies the Persona's partition holds and when the earliest one
+// expires. A cookie with no `expirationDate` is counted and has no part in
+// the expiry. It queues behind an import or a delete of the same Persona, so
+// it never reads a half-loaded store or opens a deleted Persona's partition.
+export function describePersona(
+  personaId: string,
+  deps: PersonaSessionDeps = {}
+): Promise<PersonaCookieSummary> {
+  return serialised(personaId, async () => {
+    if (!personaRepo.getPersona(personaId)) throw new PersonaNotFoundError(personaId)
+    const cookies = await resolveSession(personaId, deps).cookies.get({})
+    let earliestExpiry: number | null = null
+    for (const { expirationDate } of cookies) {
+      if (expirationDate === undefined) continue
+      if (earliestExpiry === null || expirationDate < earliestExpiry) {
+        earliestExpiry = expirationDate
+      }
+    }
+    return { count: cookies.length, earliestExpiry }
+  })
+}
+
+export interface ClearPersonaDeps extends PersonaSessionDeps {
+  sessionDataPath?: string
+  removeBrowserProfiles?: (sessionDataPath: string, personaId: string) => void
 }
 
 // Clearing the partition is the security action and always runs first
 // (ADR-0030): a delete that soft-deleted the row and then failed to clear
-// would hide a Persona whose cookies were still on disk.
-export function clearPersona(personaId: string, deps: PersonaSessionDeps = {}): Promise<boolean> {
+// would hide a Persona whose cookies were still on disk. The launched
+// browser's profiles go next, before the soft delete, so a failed removal
+// leaves the row live too. Nothing here refuses the delete: the delete
+// handler refuses one whose Persona's browser is launched before anything
+// changes, and holds every launch off the Persona until this settles.
+export function clearPersona(personaId: string, deps: ClearPersonaDeps = {}): Promise<boolean> {
+  const { removeBrowserProfiles = removePersonaProfiles } = deps
   return serialised(personaId, async () => {
     if (!personaRepo.getPersona(personaId)) return false
     await resolveSession(personaId, deps).clearStorageData()
+    removeBrowserProfiles(deps.sessionDataPath ?? app.getPath('sessionData'), personaId)
     return personaRepo.softDeletePersona(personaId)
   })
 }

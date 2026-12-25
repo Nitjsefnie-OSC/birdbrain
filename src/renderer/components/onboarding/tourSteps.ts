@@ -119,8 +119,8 @@ const caseSteps = (demoCase: boolean): TourStep[] => [
     route: 'captures',
     title: 'You’re inside a case',
     body:
-      'Everything you see is scoped to this case. Click the name to switch cases or ' +
-      'start a new one.',
+      'Everything you see is scoped to this case. Click the name for its menu, where ' +
+      'Switch Case… changes cases.',
     kbd: accelerator('K', { join: ' ' }),
     kbdNote: 'opens the switcher anywhere'
   },
@@ -136,9 +136,7 @@ const caseSteps = (demoCase: boolean): TourStep[] => [
     target: 'selectors',
     route: 'signals',
     title: 'Selectors watch for patterns',
-    body:
-      'Emails, wallets, panel IPs — matches are highlighted across every capture, and ' +
-      'auto-capture can log pages that hit.'
+    body: 'Emails, wallets, panel IPs — matches are highlighted across every capture.'
   },
   {
     screen: 'Notes',
@@ -176,15 +174,16 @@ const caseSteps = (demoCase: boolean): TourStep[] => [
       'jump to it.'
   },
   {
-    target: 'export',
+    // Export is an item of the Case menu, so the step rings the Case name and names the item.
+    target: 'caseswitcher',
     route: 'overview',
     title: 'Export the case',
     body: demoCase
       ? 'Every artifact is hashed on capture and sealed in a signed manifest — and a package ' +
         'built from this demo case says so on its cover sheet. Delete it when you are done, or ' +
-        'keep it and carry on.'
+        'keep it and carry on. Export is in the menu on the Case name.'
       : 'Every artifact is hashed on capture and sealed in a signed manifest — export the whole ' +
-        'case or just a selection, cover sheet included.',
+        'case or just a selection, cover sheet included. Export is in the menu on the Case name.',
     final: true
   }
 ]
@@ -303,6 +302,29 @@ export function shouldAutoFire(
 }
 
 export const ALL_CHAPTERS: TourChapter[] = ['intro', 'ext', 'case']
+
+/** The chapters `OnboardingTour` starts on its own; `ext` only ever runs as a replay. */
+export const AUTO_FIRE_CHAPTERS: TourChapter[] = ['intro', 'case']
+
+/** The `onboardingChapters` key under which the Share mark records its dismissal. */
+export const SHARE_MARK_KEY = 'share'
+
+/**
+ * The one exception to the fresh-install rule above: the Share mark
+ * (docs/design-handoff/2026-10-28-share-a-case/, frame A) shows once to every
+ * installation, upgrades included, the first time it opens a Case after the
+ * control arrives. It is a single dismissible card pointed at a new control,
+ * not a chapter, which is a smaller interruption than the rule was written
+ * for; the exception is recorded in the 2026-10-28 feasibility assessment.
+ * It waits until no chapter is still due to auto-fire, so a fresh install's
+ * case chapter is never interrupted by it. Only the auto-fired chapters count:
+ * `ext` never starts on its own, so finishing intro and case leaves its key unset.
+ */
+export function shouldShowShareMark(settings: AutoFireSettings | undefined): boolean {
+  if (!settings) return false
+  if (settings.onboardingChapters?.[SHARE_MARK_KEY]) return false
+  return AUTO_FIRE_CHAPTERS.every((chapter) => !shouldAutoFire(settings, chapter))
+}
 
 export type TourOutcome = 'finished' | 'skipped'
 

@@ -1,5 +1,7 @@
 import { create } from 'zustand'
-import type { CaptureEvent, FieldHit } from '@shared/types'
+import type { CaptureEvent, FieldHit, LaunchedBrowserNotice } from '@shared/types'
+import type { ExtensionConnectionEvent } from '@shared/ipc'
+import type { ExtensionVersions } from '@renderer/lib/extensionVersion'
 
 // The viewer's tab lives in the store rather than in CaptureViewer because the
 // captures route has to know about it: the Wayback tab takes the full width,
@@ -17,7 +19,12 @@ export interface WaybackSelection {
 
 interface AppState {
   sessionActive: boolean
+  // The Active Case the last session event named, or null. Not the Case on screen: a Capture
+  // Session records into its Active Case wherever the Operator is looking.
+  activeCaseId: string | null
   connectedToExtension: boolean
+  // The connected extension's reported version beside the app's, or null while none is connected.
+  extensionVersions: ExtensionVersions | null
   selectedCaptureId: string | null
   selectedCaptureIds: Set<string>
   // Which note the Notes tab should mark as selected when it next renders.
@@ -56,13 +63,53 @@ interface AppState {
     lastError?: { message: string; timestamp: string }
   }
   commandPaletteOpen: boolean
+  // The search over the Case's pin notes (#2548): the text it opens with, or null while closed.
+  // `opening` tells one opening from the next, which can come during the exit animation.
+  pinSearch: { query: string; opening: number } | null
+  // A text handed to the Case's own search, which takes it and the caret. A new object each time,
+  // so the same text can be handed over twice.
+  caseSearchRequest: { query: string } | null
+  // An image Exhibit to open in its editor on the Data screen, which takes it (#2540).
+  imageRequest: string | null
+  // The Case the launched browser's start dialog is open for, or null while it is closed or
+  // open with no Case named.
+  startDialogCaseId: string | null
+  // The start dialog is open with no Case named, where no Case is on screen: it asks which Case.
+  startDialogPicking: boolean
+  // The Operator hid the Capture Session panel on Case screens from the top bar's recording
+  // mark. It shows again with the mark, and with the next launched browser.
+  captureSessionPanelHidden: boolean
+  // The confirmation before a Capture Session with a launched browser open stops (`1i`), opened
+  // from the panel's Stop….
+  stopConfirmOpen: boolean
+  // Clicked Captures (#1832): the tab the Operator picked as the capture target, whether the next
+  // Capture runs Scroll-to-load (off by default, per Capture), and the tab picker the shortcut
+  // and Choose tab… open.
+  captureTargetId: string | null
+  scrollToLoadNext: boolean
+  tabPickerOpen: boolean
+  // The notice of how the last launched browser closed that the Operator dismissed. Main keeps
+  // its notice until the next launch.
+  dismissedLaunchNotice: LaunchedBrowserNotice | null
+  // The Share mark is on screen, so the top bar's pill wears its ring.
+  shareMarkOpen: boolean
+  // A tour chapter is running, so the Share mark stays off screen.
+  tourRunning: boolean
   // How many Dialogs are logically open. A count rather than a boolean because
   // dialogs nest, and the inner one closing must not disarm the outer. It is
   // what keyboard guards read: `role="dialog"` survives the close for the
   // length of the exit animation, so the DOM cannot answer this (#686).
   openDialogCount: number
   panelCollapsedForced: boolean
+  // The selected capture's tab. Each capture keeps the tab it was left on in
+  // `viewerTabs` for the session, so moving between captures does not carry one
+  // capture's tab (the full-width Wayback tab above all) onto the next.
   activeViewerTab: CaptureViewerTab
+  viewerTabs: Record<string, CaptureViewerTab>
+  // Whether the Operator is annotating the selected Capture's screenshot. The route folds the
+  // Capture list for it and the viewer swaps its header. It holds only on the Screenshot tab, so
+  // selecting no Capture, or one that opens on another tab, ends it.
+  annotating: boolean
   // Which archive.org snapshot the Wayback compare shows on the right (#401).
   // It lives here because the panel that picks it is an aside of the captures
   // route while the pane that replays it is inside the viewer, and neither is
@@ -78,15 +125,39 @@ interface AppState {
   // count, not the object, tells one opening from the next; the exact check's answer
   // belongs to one opening.
   viewerHitOpening: number
+  // The Captures a run of link clicks came through, oldest first, for the viewer's Back
+  // (#1735). Only a link click pushes; every other selection empties it, so it never
+  // describes anything but that run. Not persisted, like the viewer's tab.
+  captureTrail: string[]
 
   setSessionActive: (active: boolean) => void
+  setActiveCaseId: (caseId: string | null) => void
   setConnectedToExtension: (connected: boolean) => void
+  setExtensionConnection: (event: ExtensionConnectionEvent) => void
   setCommandPaletteOpen: (open: boolean) => void
   toggleCommandPalette: () => void
+  openPinSearch: (query?: string) => void
+  closePinSearch: () => void
+  searchWholeCase: (query: string) => void
+  takeCaseSearchRequest: () => void
+  openImageExhibit: (exhibitId: string) => void
+  takeImageRequest: () => void
+  openStartDialog: (caseId: string) => void
+  openStartDialogPicker: () => void
+  closeStartDialog: () => void
+  setCaptureSessionPanelHidden: (hidden: boolean) => void
+  setStopConfirmOpen: (open: boolean) => void
+  setCaptureTargetId: (targetId: string | null) => void
+  setScrollToLoadNext: (on: boolean) => void
+  setTabPickerOpen: (open: boolean) => void
+  dismissLaunchNotice: (notice: LaunchedBrowserNotice) => void
+  setShareMarkOpen: (open: boolean) => void
+  setTourRunning: (running: boolean) => void
   registerOpenDialog: () => void
   unregisterOpenDialog: () => void
   setPanelCollapsedForced: (forced: boolean) => void
   setActiveViewerTab: (tab: CaptureViewerTab) => void
+  setAnnotating: (annotating: boolean) => void
   setWaybackSelection: (selection: WaybackSelection | null) => void
   setViewerHit: (hit: FieldHit | null) => void
   setSelectedCaptureId: (id: string | null) => void
@@ -94,6 +165,8 @@ interface AppState {
   setSelectedSignalId: (id: string | null) => void
   setSearchQuery: (query: string) => void
   selectCapture: (id: string) => void
+  followCaptureLink: (id: string) => void
+  goBackInTrail: (liveIds: ReadonlySet<string>) => void
   toggleCaptureSelection: (id: string) => void
   selectAllCaptures: (ids: string[]) => void
   clearCaptureSelection: () => void
@@ -113,16 +186,52 @@ interface AppState {
   clearCaptureEvents: () => void
 }
 
-function selectedCaptureState(id: string | null) {
-  return ({ viewerHit }: AppState) => ({
-    selectedCaptureId: id,
-    viewerHit: viewerHit?.exhibitId === id ? viewerHit : null
-  })
+function selectedCaptureState(
+  id: string | null,
+  captureTrail: string[] = [],
+  unviewedTab: CaptureViewerTab = 'screenshot'
+) {
+  return ({ viewerHit, viewerTabs, annotating }: AppState) => {
+    const activeViewerTab = (id && viewerTabs[id]) || unviewedTab
+    return {
+      selectedCaptureId: id,
+      annotating: annotating && id !== null && activeViewerTab === 'screenshot',
+      viewerHit: viewerHit?.exhibitId === id ? viewerHit : null,
+      activeViewerTab,
+      // Recorded on open, not only on a tab click, so Back and a reselect return a
+      // capture opened from a link to the tab it opened on.
+      viewerTabs: id && !viewerTabs[id] ? { ...viewerTabs, [id]: activeViewerTab } : viewerTabs,
+      captureTrail
+    }
+  }
 }
+
+const MAX_CAPTURE_EVENTS = 50
+
+// The feed keeps the newest 50 rows, but a running background job's 'received' row goes last: the
+// Recapture controls read it as the job still running, and a large batch's 'queued' rows would
+// otherwise push it out. Those rows go too, oldest first, only when nothing else is left to
+// drop. The event just added, at index 0, always stays.
+function capCaptureEvents(events: CaptureEvent[]): CaptureEvent[] {
+  let excess = events.length - MAX_CAPTURE_EVENTS
+  if (excess <= 0) return events
+  const kept = [...events]
+  for (let i = kept.length - 1; i > 0 && excess > 0; i--) {
+    const { type, source, jobId } = kept[i]
+    if (type === 'received' && source === 'recapture' && jobId !== undefined) continue
+    kept.splice(i, 1)
+    excess--
+  }
+  return kept.slice(0, MAX_CAPTURE_EVENTS)
+}
+
+let pinSearchOpenings = 0
 
 export const useAppStore = create<AppState>((set) => ({
   sessionActive: false,
+  activeCaseId: null,
   connectedToExtension: false,
+  extensionVersions: null,
   selectedCaptureId: null,
   selectedCaptureIds: new Set(),
   selectedNoteId: null,
@@ -138,23 +247,72 @@ export const useAppStore = create<AppState>((set) => ({
   captureEvents: [],
   captureStats: { successCount: 0, failCount: 0, skipCount: 0 },
   commandPaletteOpen: false,
+  pinSearch: null,
+  caseSearchRequest: null,
+  imageRequest: null,
+  startDialogCaseId: null,
+  startDialogPicking: false,
+  captureSessionPanelHidden: false,
+  stopConfirmOpen: false,
+  captureTargetId: null,
+  scrollToLoadNext: false,
+  tabPickerOpen: false,
+  dismissedLaunchNotice: null,
+  shareMarkOpen: false,
+  tourRunning: false,
   openDialogCount: 0,
   panelCollapsedForced: false,
   activeViewerTab: 'screenshot',
+  viewerTabs: {},
+  annotating: false,
   waybackSelection: null,
   viewerHit: null,
   viewerHitOpening: 0,
+  captureTrail: [],
 
   setSessionActive: (active) => set({ sessionActive: active }),
+  setActiveCaseId: (caseId) => set({ activeCaseId: caseId }),
   setConnectedToExtension: (connected) => set({ connectedToExtension: connected }),
+  setExtensionConnection: ({ connected, version, appVersion }) =>
+    set({
+      connectedToExtension: connected,
+      extensionVersions: connected ? { version, appVersion } : null
+    }),
   setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
   toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),
+  openPinSearch: (query = '') => set({ pinSearch: { query, opening: ++pinSearchOpenings } }),
+  closePinSearch: () => set({ pinSearch: null }),
+  // Closes the pin note search in the same step, so its focus goes back before the field takes it.
+  searchWholeCase: (query) => set({ pinSearch: null, caseSearchRequest: { query } }),
+  takeCaseSearchRequest: () => set({ caseSearchRequest: null }),
+  openImageExhibit: (exhibitId) => set({ imageRequest: exhibitId }),
+  takeImageRequest: () => set({ imageRequest: null }),
+  openStartDialog: (caseId) => set({ startDialogCaseId: caseId, startDialogPicking: false }),
+  openStartDialogPicker: () => set({ startDialogCaseId: null, startDialogPicking: true }),
+  closeStartDialog: () => set({ startDialogCaseId: null, startDialogPicking: false }),
+  setCaptureSessionPanelHidden: (hidden) => set({ captureSessionPanelHidden: hidden }),
+  setStopConfirmOpen: (open) => set({ stopConfirmOpen: open }),
+  setCaptureTargetId: (targetId) => set({ captureTargetId: targetId }),
+  setScrollToLoadNext: (on) => set({ scrollToLoadNext: on }),
+  setTabPickerOpen: (open) => set({ tabPickerOpen: open }),
+  dismissLaunchNotice: (notice) => set({ dismissedLaunchNotice: notice }),
+  setShareMarkOpen: (open) => set({ shareMarkOpen: open }),
+  setTourRunning: (running) => set({ tourRunning: running }),
   registerOpenDialog: () => set((s) => ({ openDialogCount: s.openDialogCount + 1 })),
   // Clamped: an unbalanced release would otherwise drive the count negative and
   // leave every later guard reading "no dialog" while one is up.
   unregisterOpenDialog: () => set((s) => ({ openDialogCount: Math.max(0, s.openDialogCount - 1) })),
   setPanelCollapsedForced: (forced) => set({ panelCollapsedForced: forced }),
-  setActiveViewerTab: (tab) => set({ activeViewerTab: tab }),
+  setActiveViewerTab: (tab) =>
+    set(({ selectedCaptureId, viewerTabs, annotating }) => ({
+      activeViewerTab: tab,
+      viewerTabs: selectedCaptureId ? { ...viewerTabs, [selectedCaptureId]: tab } : viewerTabs,
+      annotating: annotating && tab === 'screenshot'
+    })),
+  setAnnotating: (annotating) =>
+    set(({ selectedCaptureId, activeViewerTab }) => ({
+      annotating: annotating && selectedCaptureId !== null && activeViewerTab === 'screenshot'
+    })),
   setWaybackSelection: (selection) => set({ waybackSelection: selection }),
   setViewerHit: (hit) => set((s) => ({ viewerHit: hit, viewerHitOpening: s.viewerHitOpening + 1 })),
   setSelectedCaptureId: (id) => set(selectedCaptureState(id)),
@@ -163,6 +321,26 @@ export const useAppStore = create<AppState>((set) => ({
   setSearchQuery: (query) => set({ searchQuery: query }),
 
   selectCapture: (id) => set(selectedCaptureState(id)),
+
+  followCaptureLink: (id) =>
+    set((s) => {
+      const from = s.selectedCaptureId
+      if (from === null || from === id) return {}
+      // A Capture with no tab of its own opens on the tab the link was clicked in.
+      return selectedCaptureState(id, [...s.captureTrail, from], s.activeViewerTab)(s)
+    }),
+
+  // Pops past Captures deleted since they were pushed. With none left alive the trail
+  // empties and the selection stays.
+  goBackInTrail: (liveIds) =>
+    set((s) => {
+      const { captureTrail } = s
+      for (let i = captureTrail.length - 1; i >= 0; i--) {
+        const id = captureTrail[i]
+        if (liveIds.has(id)) return selectedCaptureState(id, captureTrail.slice(0, i))(s)
+      }
+      return { captureTrail: [] }
+    }),
 
   toggleCaptureSelection: (id) =>
     set((s) => {
@@ -266,16 +444,25 @@ export const useAppStore = create<AppState>((set) => ({
   addCaptureEvent: (event) =>
     set((s) => {
       let existing = s.captureEvents
-      // Terminal events replace the matching 'received' spinner
-      if (event.type === 'stored' || event.type === 'failed' || event.type === 'skipped') {
-        const idx = existing.findIndex(
-          (e) => e.type === 'received' && e.url === event.url && e.source === event.source
+      // A background job keeps one row: each of its events replaces the row its last event left,
+      // matched by job id, so two jobs for one address never clear each other's row. A terminal
+      // event with no job (the extension, the launched browser, a URL the queue refused at
+      // enqueue) replaces a 'received' row from its own source and address that has no job.
+      const { jobId, type, url, source } = event
+      const terminal = type === 'stored' || type === 'failed' || type === 'skipped'
+      let idx = -1
+      if (jobId) {
+        idx = existing.findIndex((e) => e.jobId === jobId)
+      } else if (terminal) {
+        idx = existing.findIndex(
+          (e) =>
+            e.type === 'received' && e.jobId === undefined && e.url === url && e.source === source
         )
-        if (idx !== -1) {
-          existing = [...existing.slice(0, idx), ...existing.slice(idx + 1)]
-        }
       }
-      const events = [event, ...existing].slice(0, 50)
+      if (idx !== -1) {
+        existing = [...existing.slice(0, idx), ...existing.slice(idx + 1)]
+      }
+      const events = capCaptureEvents([event, ...existing])
       const stats = { ...s.captureStats }
       if (event.type === 'stored') stats.successCount++
       if (event.type === 'failed') {

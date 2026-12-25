@@ -17,27 +17,39 @@ import {
   Plus,
   StickyNote,
   ChevronRight,
-  ChevronDown
+  ChevronDown,
+  Pencil,
+  UserRound
 } from 'lucide-react'
-import type { Capture } from '@shared/types'
+import type { Capture, CaptureMethod } from '@shared/types'
+import {
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuSeparator,
+  MenuShortcut,
+  MenuTrigger
+} from '@renderer/components/ui'
 import { MemberCodeChip } from '@renderer/components/sharing/MemberCodeChip'
 import {
   captureAttribution,
   useCaptureSharing
 } from '@renderer/components/sharing/useCaptureSharing'
 import { CaptureSharingDetails } from '@renderer/components/sharing/CaptureSharingDetails'
-import {
-  notesQueryOptions,
-  useNotesMutations,
-  useRecaptureMutations,
-  useVerifyCapture
-} from '@renderer/lib/queries'
+import { notesQueryOptions, useNotesMutations } from '@renderer/lib/api/notes'
+import { annotationsQueryOptions } from '@renderer/lib/api/annotations'
+import { useRecaptureMutations } from '@renderer/lib/api/recapture'
+import { captureContentQueryOptions, useVerifyCapture } from '@renderer/lib/api/captures'
+import { settingsQueryOptions, useSettingsMutations } from '@renderer/lib/api/settings'
+import { personasQueryOptions } from '@renderer/lib/api/personas'
 import { useAppStore } from '@renderer/stores/appStore'
+import { ContactStoppedError } from '@renderer/lib/vpnWarning'
 import { useFavorites } from '@renderer/hooks/useFavorites'
 import { useReduceMotion } from '@renderer/hooks/useReduceMotion'
 import { useTimeTick } from '@renderer/hooks/useTimeTick'
 import { presets } from '@renderer/lib/motion/presets'
 import { formatRelativeTime } from '@renderer/lib/formatRelativeTime'
+import { formatUtcTimestamp } from '@renderer/components/captures/waybackPanelModel'
 import { accelerator } from '@renderer/lib/accelerator'
 import { TagBadge } from '@renderer/components/tags/TagBadge'
 import { TagEditorPopover } from '@renderer/components/captures/TagEditorPopover'
@@ -47,7 +59,19 @@ import { NoteEditor } from '@renderer/components/notes/NoteEditor'
 import { useNoteEditor } from '@renderer/components/notes/useNoteEditor'
 import { getProvenanceColor } from '@renderer/components/captures/getProvenanceColor'
 import { ForensicsTab } from '@renderer/components/captures/ForensicsTab'
+import { CaptureMethodSection } from '@renderer/components/captures/CaptureMethodSection'
 import { CAPTURE_METHOD_LABELS } from '@renderer/components/captures/captureMethodLabel'
+import { RecaptureWithPersonaDialog } from '@renderer/components/captures/RecaptureWithPersonaDialog'
+import { PinsTab, type MemberPins } from '@renderer/components/captures/annotation/PinsTab'
+import {
+  layerRows,
+  memberLayerViews,
+  memberName
+} from '@renderer/components/captures/annotation/memberLayers'
+import {
+  useHiddenMembers,
+  useLayersStore
+} from '@renderer/components/captures/annotation/layersStore'
 
 interface Props {
   capture: Capture
@@ -61,6 +85,16 @@ interface Props {
   onDelete: () => void
   onOpenAddNote: () => void
 }
+
+// The Persona row's wording per Capture Method (ADR-0030; #1833 and #600, ruling 47). Any other
+// method shows no row, a duplicate that carries a Persona included (#1499, "Out of scope"). A
+// Map, so a method column that holds an inherited object key such as `constructor` finds no
+// wording.
+const PERSONA_WORDING = new Map<CaptureMethod, string>([
+  ['background', 'persona session used'],
+  ['launched', "captured in the Persona's launched browser"],
+  ['launched-passive', "taken without a click in the Persona's launched browser"]
+])
 
 export function CaptureDetailsPanel({
   capture,
@@ -84,19 +118,74 @@ export function CaptureDetailsPanel({
   const { tags } = useCaptureTagEditor(capture.id)
   const verify = useVerifyCapture(capture.id, caseId)
   const { enqueue } = useRecaptureMutations(caseId)
+  const { data: settings } = useQuery(settingsQueryOptions)
+  const { update: updateSettings } = useSettingsMutations()
+  // An unread list offers no second Recapture, as no Persona does.
+  const { data: personas = [] } = useQuery(personasQueryOptions)
+  const [personaDialogOpen, setPersonaDialogOpen] = useState(false)
+  // Read before it says there are none, so a Capture with annotations never flashes the empty
+  // state while they load.
+  const { data: annotationBundle, isSuccess: annotationsRead } = useQuery(
+    annotationsQueryOptions(capture.id)
+  )
+  // The viewer's own query and test: a Capture with no screenshot has nothing to annotate.
+  const { data: screenshot } = useQuery(captureContentQueryOptions(capture.id, 'png'))
+  const annotationsKnown = !!screenshot && annotationsRead
+  // Every other member's annotations shown here (#2546).
+  const memberLayers = memberLayerViews(annotationBundle?.others)
+  const memberPins: MemberPins[] = (annotationBundle?.others ?? []).map((m) => ({
+    authorInstallationId: m.authorInstallationId,
+    name: memberName(m),
+    hue: m.authorHue,
+    verified: m.verified,
+    pins: m.pins,
+    deletedPins: m.deletedPins
+  }))
+  const annotationCount =
+    (annotationBundle?.annotations?.shapes.length ?? 0) +
+    memberLayers.reduce((n, m) => n + m.shapes.length, 0)
+  // Every Capture with a screenshot has the Pins tab, with its own empty state when there are no
+  // pins (#2541). A deleted pin's row counts as one: its number stays retired.
+  const noAnnotations =
+    annotationsKnown &&
+    annotationCount === 0 &&
+    annotationBundle.deletedPins.length === 0 &&
+    memberPins.every((m) => m.deletedPins.length === 0)
+  const ownName = sharing.members?.members.find(
+    (m) => m.installationId === sharing.members?.installationId
+  )?.operatorName
+  // The Layers tab, in a Shared Case only (#2547).
+  const hiddenMembers = useHiddenMembers(caseId)
+  const setMemberHidden = useLayersStore((s) => s.setHidden)
+  const layers =
+    sharing.caseShared && sharing.members && annotationBundle
+      ? {
+          rows: layerRows({
+            roster: sharing.members,
+            others: annotationBundle.others ?? [],
+            own: {
+              shapes: annotationBundle.annotations?.shapes ?? [],
+              pins: annotationBundle.pins.length
+            },
+            hidden: hiddenMembers
+          }),
+          onSwitch: (installationId: string, hidden: boolean) =>
+            setMemberHidden(caseId, installationId, hidden)
+        }
+      : undefined
 
   const [tagPopoverOpen, setTagPopoverOpen] = useState(false)
   const tagAnchorRef = useRef<HTMLButtonElement>(null)
 
-  const [menuOpen, setMenuOpen] = useState(false)
   const [recaptureError, setRecaptureError] = useState<{
     captureId: string
     message: string
   } | null>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
-  const menuAnchorRef = useRef<HTMLButtonElement>(null)
 
-  const [custodyOpen, setCustodyOpen] = useState(true)
+  // The section opens and closes on the click. The settings write remembers the choice for the
+  // next mount and the next launch, and a write that fails must not keep the section shut.
+  const [custodyChoice, setCustodyChoice] = useState<boolean | null>(null)
+  const custodyOpen = custodyChoice ?? settings?.custodySectionOpen ?? false
 
   // A background recapture emits a 'received' event at the start of its job and a
   // terminal 'stored'/'failed' event when it finishes; the store keeps the
@@ -117,26 +206,9 @@ export function CaptureDetailsPanel({
     setTagPopoverOpen(false)
   }, [capture.id])
 
-  useEffect(() => {
-    if (!menuOpen) return
-    function onDocClick(e: MouseEvent) {
-      const target = e.target as Node
-      if (menuRef.current?.contains(target)) return
-      if (menuAnchorRef.current?.contains(target)) return
-      setMenuOpen(false)
-    }
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') setMenuOpen(false)
-    }
-    document.addEventListener('mousedown', onDocClick)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('mousedown', onDocClick)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [menuOpen])
-
-  const captureNotes = notes.filter((n) => n.captureId === capture.id)
+  // Without the Notes of its pins (#2540): the field edits the latest note here, and typing in it
+  // would otherwise write over a pin's note.
+  const captureNotes = notes.filter((n) => n.captureId === capture.id && !n.pin)
   const noteCount = captureNotes.length
 
   const inline = useInlineNoteEditor({
@@ -183,6 +255,7 @@ export function CaptureDetailsPanel({
 
   const isFavorite = favorites.has(capture.id)
   const provenance = getProvenanceColor(capture.lastVerifiedStatus)
+  const personaWording = PERSONA_WORDING.get(capture.method)
 
   let hostname = capture.url
   try {
@@ -206,8 +279,22 @@ export function CaptureDetailsPanel({
     onOpenAddNote()
   }
 
+  function startAnnotating() {
+    const { setActiveViewerTab, setAnnotating } = useAppStore.getState()
+    setActiveViewerTab('screenshot')
+    setAnnotating(true)
+  }
+
+  function setCustodyOpen(open: boolean) {
+    setCustodyChoice(open)
+    updateSettings.mutate({ custodySectionOpen: open })
+  }
+
+  function toggleCustody() {
+    setCustodyOpen(!custodyOpen)
+  }
+
   function handleRecapture() {
-    setMenuOpen(false)
     setRecaptureError(null)
     enqueue.mutate(
       { urls: [capture.url], supersedesCaptureId: capture.id },
@@ -218,17 +305,17 @@ export function CaptureDetailsPanel({
             setRecaptureError({ captureId: capture.id, message: reason })
           }
         },
-        onError: (err) =>
+        onError: (err) => {
+          // Stopped at the VPN warning: nothing was sent, and nothing failed.
+          if (err instanceof ContactStoppedError) return
           setRecaptureError({
             captureId: capture.id,
             message: err instanceof Error ? err.message : 'Recapture failed'
           })
+        }
       }
     )
   }
-
-  const menuItemClass =
-    'flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-text-secondary hover:bg-elevated disabled:opacity-50'
 
   return (
     <motion.div
@@ -271,122 +358,77 @@ export function CaptureDetailsPanel({
             </span>
           </span>
           <div className="ml-auto flex items-center gap-0.5">
-            <div className="relative">
-              <button
-                ref={menuAnchorRef}
-                onClick={() => setMenuOpen((v) => !v)}
+            <Menu>
+              <MenuTrigger
                 title="Capture actions"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
+                aria-label="Capture actions"
                 data-testid="capture-details-actions-btn"
                 className="flex h-7 w-7 items-center justify-center rounded-md text-text-muted hover:bg-elevated hover:text-text-secondary"
               >
                 <MoreHorizontal className="h-3.5 w-3.5" />
-              </button>
-              {menuOpen && (
-                <div
-                  ref={menuRef}
-                  role="menu"
-                  className="absolute right-0 top-full z-50 mt-1 w-56 rounded-lg border border-border-strong bg-card py-1 shadow-xl"
+              </MenuTrigger>
+              <MenuContent>
+                <MenuItem
+                  data-testid="capture-details-star-btn"
+                  onSelect={() => toggleFavorite(capture.id)}
                 >
-                  <button
-                    role="menuitem"
-                    data-testid="capture-details-star-btn"
-                    onClick={() => {
-                      toggleFavorite(capture.id)
-                      setMenuOpen(false)
-                    }}
-                    className={menuItemClass}
+                  <Star
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      isFavorite ? 'fill-amber-400 text-amber-600' : 'text-text-muted'
+                    }`}
+                  />
+                  {isFavorite ? 'Unstar' : 'Star'}
+                </MenuItem>
+                <MenuItem onSelect={onOpenExternal}>
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                  Open URL
+                </MenuItem>
+                <MenuItem data-testid="capture-details-copy-url-btn" onSelect={onCopyUrl}>
+                  <Copy className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                  Copy URL
+                  <MenuShortcut>{accelerator('C')}</MenuShortcut>
+                </MenuItem>
+                <MenuItem data-testid="capture-details-copy-hash-btn" onSelect={onCopyHash}>
+                  <Hash className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                  Copy SHA-256
+                </MenuItem>
+                <MenuItem
+                  data-testid="capture-details-recapture-btn"
+                  disabled={enqueue.isPending || isRecapturing}
+                  onSelect={handleRecapture}
+                >
+                  <RefreshCcw
+                    className={`h-3.5 w-3.5 shrink-0 text-text-muted ${
+                      isRecapturing ? 'animate-spin' : ''
+                    }`}
+                  />
+                  {isRecapturing ? 'Recapturing…' : 'Recapture current page'}
+                </MenuItem>
+                {personas.length > 0 && (
+                  <MenuItem
+                    data-testid="capture-details-recapture-persona-btn"
+                    disabled={isRecapturing}
+                    onSelect={() => setPersonaDialogOpen(true)}
                   >
-                    <Star
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        isFavorite ? 'fill-amber-400 text-amber-600' : 'text-text-muted'
-                      }`}
-                    />
-                    {isFavorite ? 'Unstar' : 'Star'}
-                  </button>
-                  <button
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false)
-                      onOpenExternal()
-                    }}
-                    className={menuItemClass}
-                  >
-                    <ExternalLink className="h-3.5 w-3.5 shrink-0 text-text-muted" />
-                    Open URL
-                  </button>
-                  <button
-                    role="menuitem"
-                    data-testid="capture-details-copy-url-btn"
-                    onClick={() => {
-                      setMenuOpen(false)
-                      onCopyUrl()
-                    }}
-                    className={menuItemClass}
-                  >
-                    <Copy className="h-3.5 w-3.5 shrink-0 text-text-muted" />
-                    Copy URL
-                    <span className="ml-auto text-[10px] text-text-faint">{accelerator('C')}</span>
-                  </button>
-                  <button
-                    role="menuitem"
-                    data-testid="capture-details-copy-hash-btn"
-                    onClick={() => {
-                      setMenuOpen(false)
-                      onCopyHash()
-                    }}
-                    className={menuItemClass}
-                  >
-                    <Hash className="h-3.5 w-3.5 shrink-0 text-text-muted" />
-                    Copy SHA-256
-                  </button>
-                  <button
-                    role="menuitem"
-                    data-testid="capture-details-recapture-btn"
-                    disabled={enqueue.isPending || isRecapturing}
-                    onClick={handleRecapture}
-                    className={menuItemClass}
-                  >
-                    <RefreshCcw
-                      className={`h-3.5 w-3.5 shrink-0 text-text-muted ${
-                        isRecapturing ? 'animate-spin' : ''
-                      }`}
-                    />
-                    {isRecapturing ? 'Recapturing…' : 'Recapture current page'}
-                  </button>
-                  <button
-                    role="menuitem"
-                    data-testid="capture-details-duplicate-btn"
-                    disabled={isDuplicating}
-                    onClick={() => {
-                      setMenuOpen(false)
-                      onDuplicate()
-                    }}
-                    className={menuItemClass}
-                  >
-                    <CopyPlus className="h-3.5 w-3.5 shrink-0 text-text-muted" />
-                    {isDuplicating ? 'Duplicating…' : 'Duplicate'}
-                  </button>
-                  <div className="my-1 border-t border-border" />
-                  <button
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false)
-                      // The item unmounts with the menu, so the confirm dialog
-                      // would record a detached opener and have nowhere to hand
-                      // focus back to. The menu's own trigger is where it goes.
-                      menuAnchorRef.current?.focus()
-                      onDelete()
-                    }}
-                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-danger-fg hover:bg-elevated"
-                  >
-                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                    Delete capture
-                  </button>
-                </div>
-              )}
-            </div>
+                    <UserRound className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                    Recapture with Persona…
+                  </MenuItem>
+                )}
+                <MenuItem
+                  data-testid="capture-details-duplicate-btn"
+                  disabled={isDuplicating}
+                  onSelect={onDuplicate}
+                >
+                  <CopyPlus className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                  {isDuplicating ? 'Duplicating…' : 'Duplicate'}
+                </MenuItem>
+                <MenuSeparator />
+                <MenuItem danger onSelect={onDelete}>
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  Delete capture
+                </MenuItem>
+              </MenuContent>
+            </Menu>
             <button
               onClick={onCollapse}
               title="Collapse details"
@@ -407,6 +449,14 @@ export function CaptureDetailsPanel({
           </p>
         )}
         <CaptureSharingDetails key={capture.id} capture={capture} sharing={sharing} />
+        {/* Sends recapture:enqueueCaptures with this one id, as the other two places do. Main
+            sets supersedesCaptureId on the job, which isRecapturing above reads. */}
+        <RecaptureWithPersonaDialog
+          caseId={caseId}
+          captureIds={[capture.id]}
+          open={personaDialogOpen}
+          onOpenChange={setPersonaDialogOpen}
+        />
       </section>
 
       {/* Metadata */}
@@ -428,7 +478,7 @@ export function CaptureDetailsPanel({
           icon={<Calendar className="h-3.5 w-3.5" />}
           label="Captured"
           value={
-            <span title={new Date(capture.timestamp).toLocaleString()}>
+            <span title={formatUtcTimestamp(capture.timestamp)}>
               {[
                 formatRelativeTime(capture.timestamp, now),
                 capture.format === 'mhtml' ? 'MHTML Archive' : 'HTML Page',
@@ -439,13 +489,71 @@ export function CaptureDetailsPanel({
             </span>
           }
         />
+        {personaWording && capture.personaLabel && (
+          <MetadataRow
+            icon={<UserRound className="h-3.5 w-3.5" />}
+            label="Persona"
+            value={
+              <span data-testid="capture-details-persona" className="flex flex-wrap gap-x-1">
+                <span
+                  className="max-w-full truncate text-text-primary"
+                  title={capture.personaLabel}
+                >
+                  {capture.personaLabel}
+                </span>
+                <span className="text-text-muted">{`· ${personaWording}`}</span>
+              </span>
+            }
+          />
+        )}
       </section>
+
+      {noAnnotations && (
+        <section
+          data-testid="capture-details-annotations-empty"
+          className="border-b border-border px-5 py-4 [&:last-child]:border-b-0"
+        >
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-text-faint">
+            Annotations
+          </span>
+          <p className="mt-2 text-xs font-medium text-text-primary">No annotations yet</p>
+          <p className="mt-0.5 text-[11px] text-text-muted">The stored screenshot never changes.</p>
+          <button
+            type="button"
+            onClick={startAnnotating}
+            className="mt-2 -ml-2 flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-accent hover:bg-accent-subtle"
+          >
+            <Pencil className="h-3 w-3" />
+            Annotate
+          </button>
+        </section>
+      )}
+
+      {annotationsKnown && (
+        <PinsTab
+          // Its filter and flashes belong to one Capture.
+          key={capture.id}
+          captureId={capture.id}
+          pins={annotationBundle.pins}
+          deletedPins={annotationBundle.deletedPins}
+          hue={annotationBundle.annotations?.authorHue}
+          members={memberPins}
+          ownName={ownName}
+          layers={layers}
+        />
+      )}
+
+      <CaptureMethodSection
+        capture={capture}
+        caseId={caseId}
+        onShowCustody={() => setCustodyOpen(true)}
+      />
 
       {/* Chain of custody (absorbs the old Forensics tab) */}
       <section className="border-b border-border [&:last-child]:border-b-0">
         <div className="flex items-center gap-2 px-5 py-3.5">
           <button
-            onClick={() => setCustodyOpen((v) => !v)}
+            onClick={toggleCustody}
             aria-expanded={custodyOpen}
             data-testid="custody-section-toggle"
             className="flex min-w-0 flex-1 items-center gap-2 text-left"
@@ -465,7 +573,7 @@ export function CaptureDetailsPanel({
             {verify.isPending ? 'Verifying…' : 'Re-verify'}
           </button>
           <button
-            onClick={() => setCustodyOpen((v) => !v)}
+            onClick={toggleCustody}
             aria-label={custodyOpen ? 'Collapse chain of custody' : 'Expand chain of custody'}
             className="text-text-muted hover:text-text-secondary"
           >

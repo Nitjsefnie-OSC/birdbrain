@@ -8,6 +8,26 @@ export const MAX_MHTML_SIZE = 200 * 1024 * 1024
 // screenshot whose *encoded PNG* exceeds this.
 export const MAX_SCREENSHOT_SIZE = 100 * 1024 * 1024
 
+// The Transaction Record's budget (docs/plans/2026-10-10-capture-engine-first-slice.md, open
+// question 3): the `maxTotalBufferSize` and `maxResourceBufferSize` every recording session is
+// sent, the cap on body bytes a render holds across its sessions (D17, item 7), and the largest
+// decoded body it keeps. The inventory signs both, so a change needs no schema step.
+export const TRANSACTION_RECORD_TOTAL_BYTES = 50_000_000
+export const TRANSACTION_RECORD_RESOURCE_BYTES = 10_000_000
+
+// The Network events a render's Transaction Record holds at most, by count and by the length of
+// their JSON. Past either, the record is absent as `failed` and the Capture stores. Not signed.
+export const TRANSACTION_RECORD_MAX_EVENTS = 25_000
+export const TRANSACTION_RECORD_MAX_EVENT_BYTES = 25_000_000
+
+// The background render's PDF bounds (docs/plans/2026-10-10-capture-engine-first-slice.md, step
+// 10). `printToPDF` hands the whole file to the main process as one Buffer, so the render skips
+// the print for a page taller than MAX_PDF_CONTENT_HEIGHT_PX CSS pixels and discards a PDF over
+// MAX_PDF_SIZE bytes; either records the PDF absent as `failed`, and the Capture stores. The
+// validation record gives the fixture sizes behind both values. Neither is signed.
+export const MAX_PDF_SIZE = 100 * 1024 * 1024
+export const MAX_PDF_CONTENT_HEIGHT_PX = 50_000
+
 // Budget the extension spends on a full-page screenshot before it stops adding
 // slices (bytes). Measured on the *raw RGBA bitmap*, which is a different
 // quantity from MAX_SCREENSHOT_SIZE above — a bitmap this large is ~25
@@ -22,11 +42,10 @@ export const MAX_SCREENSHOT_BITMAP_BYTES = 100 * 1024 * 1024
 // deduplicate a session (that is dedupeWindowSeconds below).
 export const MANUAL_DEDUPE_WINDOW_MS = 5_000
 
-// Default session dedupe window (seconds) — how long the same URL is skipped
+// Default session dedupe window (seconds) — how long the same URL was skipped
 // on the auto-capture paths. Settings seeds from it and the capture server
-// sends the configured value on /api/status; nothing applies it today, because
-// the extension's only consumer is inside the HOTFIX-disabled auto-capture
-// block (extension/src/background.ts).
+// sends the configured value on /api/status; nothing applies it, because the
+// extension's auto-capture code, its only consumer, is removed (#2377).
 export const DEFAULT_DEDUPE_WINDOW_SECONDS = 60
 
 // Upper bound on ids in one batch capture operation (#394). The snapshot query
@@ -53,6 +72,10 @@ export const SIGNAL_COVERAGE_CAPTURES = 24
 // Only a semantics change on an existing selector rescans without this bound.
 export const RETRO_MAX_CAPTURES = 500
 
+// The one sentence for an action refused because no Operator name is saved (#2361, ruling 1). A
+// notice that opens another way replaces the leading "No " and keeps the rest.
+export const NO_OPERATOR_NAME = 'No Operator name. Set one in Settings → Operator.'
+
 // Audit manifest filename, written alongside captures in each case directory.
 export const MANIFEST_FILENAME = 'manifest.jsonl'
 
@@ -76,7 +99,22 @@ export const IMPORT_ID_MAPS_DIRECTORY = 'import-id-maps'
 // `memberCode` on `exhibit` and the optional `subject` on `timestamp`
 // (docs/specs/2026-09-19-collaborative-cases-design.md). v5 adds the optional
 // Egress fields on `capture` (ADR-0032, #1694): `egressKind`, `egressLabel`,
-// `userAgent` and `tlsSkipped`.
+// `userAgent` and `tlsSkipped`. v6 adds the capture engine's optional fields
+// on `capture` (docs/plans/2026-10-10-capture-engine-first-slice.md, D1):
+// `inventory`, `scrollToLoad`, `transactionRecordHash`, `boundTls`,
+// `boundTlsAbsent` and `pdfHash`, and the link provenance fields (ADR-0040):
+// `linkedFromCaptureId`, `linkedFromContentHash` and `linkHref`. v7 adds the
+// launched browser's values on `capture`
+// (docs/specs/2026-10-10-capture-engine-launched-browser-design.md, "Manifest,
+// schema, and verifier"): the Capture Methods `launched` and
+// `launched-passive`, `browserProduct`, `browserVersion`, `browserFamily`,
+// `passiveRule`, the inventory reasons `page-not-recorded`,
+// `back-forward-cache` and `not-taken-passive`, and the Transaction Record
+// part's `servedByServiceWorker`, `requestBodiesWithheld` and
+// `httpCacheDisabled`; and the Persona fields `personaId` and `personaLabel`
+// on `capture` and `exhibit` (ADR-0030). v8 adds the optional
+// `browserConnection` on `capture`, `pipe` or `port` (ADR-0034, amended
+// 2026-12-01), which a launched browser in port mode must state.
 //
 // A per-entry `schemaVersion` is the MINIMUM reader version that entry needs,
 // NOT this constant: appendManifestEntry stamps each entry from the per-type
@@ -84,7 +122,7 @@ export const IMPORT_ID_MAPS_DIRECTORY = 'import-id-maps'
 // shapes a schema-2 verifier can still read. That separation is what lets this
 // reader ship before anything writes a v3 entry — a distributed verifier must
 // never meet a version it cannot read before it has had the chance to update.
-export const MANIFEST_SCHEMA_VERSION = 5
+export const MANIFEST_SCHEMA_VERSION = 8
 
 // Default RFC 3161 trusted-timestamp authority (#120, decision D6/#112).
 // DigiCert's unauthenticated endpoint: no account/API key, and its root is

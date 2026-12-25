@@ -13,11 +13,18 @@ with an empty body. This skill supplies it and then checks the result instead of
 ## Run
 
 ```shell
-.claude/skills/merge-pr/scripts/merge.sh <n>              # you, as the maintainer
+.claude/skills/merge-pr/scripts/merge.sh <n> --admin      # you, as the maintainer (see below)
 .claude/skills/merge-pr/scripts/merge.sh <n> --cli agh    # the dispatcher (ADR-0027)
 .claude/skills/merge-pr/scripts/merge.sh <n> --dry-run    # stop after composing the message
-.claude/skills/merge-pr/scripts/merge.sh <n> --admin      # emergency: merge through the bypass
+.claude/skills/merge-pr/scripts/merge.sh <n> --admin --wait   # also wait out a stale merge-gate
 ```
+
+**Under `gh`, pass `--admin`.** The main-merge-authority ruleset (2026-10-24) has an `update`
+rule on `main` whose bypass covers only the admin role and the machine account, and
+auto-merge exercises no bypass. So the plain call fails with "the base branch policy
+prohibits the merge" on every PR, the `merge` label's auto-merge arms and never fires, and
+the bypass is the maintainer's path until that rule is changed or dropped. The script never
+adds the flag itself, and `agh` refuses it.
 
 `--cli agh` defines `agh` from `BIRDBRAIN_AGENT_GH_TOKEN` and refuses to continue unless it
 authenticates as the machine account.
@@ -32,23 +39,38 @@ authenticates as the machine account.
    it is not green, and does not refuse.
 3. The body passes `post-pr-body` (the linter tolerates a cloud-proxy footer after the
    attribution line). Under `gh` the check runs with `--any-author`, so a human-written body
-   without the attribution line passes; under `agh` the line is required. A body that fails is
-   fixed with `pr edit <n> --body-file <file>` first.
-4. `evidence-affecting`, on the PR or an issue named on its `Closes` line: refused under
-   `agh` (ADR-0005, ADR-0014); under `gh` it proceeds, because the maintainer running it is the
-   human review. A label read that fails refuses the merge rather than reading as "no label."
-5. The `merge-gate` check (ADR-0041) replaces the code-owner review rule, so no author needs
+   without the attribution line passes; under `agh` the line is required. Both run it with
+   `--posted`, so a Yes body whose screenshots are local files or missing is refused. A body
+   that fails is fixed with `pr edit <n> --body-file <file>` first.
+4. The `merge-gate` check (ADR-0041) replaces the code-owner review rule, so no author needs
    the bypass. When it is the red check, the script first re-runs the last attempt of every red
-   `merge-gate` run at head, because a pre-pass verdict is a commit status and triggers nothing.
-   `--admin` takes the ruleset bypass for an emergency; the script never chooses it, and `agh`
-   refuses it.
+   completed `merge-gate` run at head, because a pre-pass verdict is a commit status and
+   does not start that job; a run still in progress is left to finish. When no run is red or in
+   progress, it starts `merge-gate-status.yml` at the head instead.
+   Only a `merge-gate` status from `github-actions[bot]` counts. Without `--wait` it then
+   refuses, and the caller runs it again once the gate is green. With `--wait [minutes]`
+   (15 by default) it polls those runs, or waits for the new status, itself and re-reads every check once, so the
+   `approved` label or a body edit that left the gate stale usually costs one call. It takes another
+   when both a run and the status were stale, or when an earlier run's verdict ends the wait.
 
-The routine maintainer path is the `merge` label, not this script: `.github/workflows/merge-on-label.yml`
-composes the same message with `scripts/compose.mjs` and enables auto-merge as the machine
-account.
+A gate that stays red with `second-family` in its reason needs a review or a resolved thread, not
+another run: see "The second-family review" in `docs/agents/background-jobs.md` (ADR-0067).
 
-The dispatcher's other conditions (a `success` pre-pass verdict on this sha, slot state, the
-blocking-tier path list) stay the dispatcher's to establish.
+If the PR carries `review:fleet`, run the script as the maintainer through `gh`. It disables
+any existing auto-merge before reading checks. After those checks pass, it re-reads the fleet's
+linked contracts through the live merge gate and immediately requests a squash merge at the
+checked head. A changed contract refuses the request. The dispatcher cannot merge fleet PRs.
+The immediate REST request either merges or refuses; it queues no future merge. A later
+contract edit still needs a fresh maintainer invocation because the reads and merge are
+separate GitHub operations.
+
+For fleet PRs, the `merge` label path disables auto-merge and refuses. For other PRs,
+`.github/workflows/merge-on-label.yml` composes the same message with `scripts/compose.mjs`
+and enables auto-merge as the machine account; the ruleset above keeps it from firing today.
+
+The dispatcher's other conditions (a `success` pre-pass verdict on this sha, slot state) stay
+the dispatcher's to establish. The script reads no `evidence-affecting` label: it gates nothing
+since ADR-0064.
 
 ## What it does
 

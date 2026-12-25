@@ -48,12 +48,20 @@ export function LegacyHtmlViewer({ captureId, emptyLabel = 'No HTML available' }
   if (error) {
     return <div className="p-4 text-sm text-danger-fg">{String(error)}</div>
   }
-  if (!fileUrl) {
+  // captures:getHtmlUrl answers null once it has looked and found no file, so only
+  // null is a missing artefact; undefined is the lookup still in flight (#951).
+  if (fileUrl === null) {
     return <div className="p-4 text-text-muted">{emptyLabel}</div>
   }
+  if (!fileUrl) {
+    return <div className="p-4 text-text-muted">Loading HTML...</div>
+  }
 
+  // Keyed by its file, so another Capture mounts a new guest rather than loading into
+  // this one: the main process admits one file per guest (#896).
   return (
     <webview
+      key={fileUrl}
       data-testid="legacy-html-viewer"
       ref={ref as unknown as React.RefObject<HTMLElement>}
       src={fileUrl}

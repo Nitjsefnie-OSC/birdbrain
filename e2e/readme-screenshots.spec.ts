@@ -300,7 +300,11 @@ test.describe('README screenshots', () => {
         window as unknown as {
           birdbrain: { settings: { update: (p: object) => Promise<unknown> } }
         }
-      ).birdbrain.settings.update({ isFreshInstall: true, onboardingChapters: {} })
+      ).birdbrain.settings.update({
+        isFreshInstall: true,
+        // The Share mark is dismissed up front so the Case screenshots stay uncovered.
+        onboardingChapters: { share: true }
+      })
     })
     await page.reload()
     await page.waitForSelector('[data-testid="app-ready"]', { timeout: 15000 })
@@ -319,7 +323,7 @@ test.describe('README screenshots', () => {
 
     // --- 0b. New case wizard, filled in -------------------------------------
     await page.evaluate(() => {
-      window.location.hash = '/cases/new'
+      window.location.hash = '/cases/new?blank=true'
     })
     await page.waitForSelector('[data-testid="case-name-input"]', { timeout: 10000 })
     await page.fill('[data-testid="case-name-input"]', 'Velvet Fox storefront takedown')
@@ -462,6 +466,12 @@ test.describe('README screenshots', () => {
     }, caseId)
     await page.getByTestId('capture-item').first().waitFor({ timeout: 10000 })
 
+    // Chain of custody starts closed. The tour shows it open, and the choice
+    // holds for every capture selected after this one.
+    await page.getByTestId('capture-item').first().click()
+    await page.getByTestId('custody-section-toggle').click()
+    await expect(page.getByTestId('custody-section-body')).toBeVisible()
+
     // Verify every capture first so status chips read "Verified" everywhere.
     const itemCount = await page.getByTestId('capture-item').count()
     for (let i = 0; i < itemCount; i++) {
@@ -483,6 +493,8 @@ test.describe('README screenshots', () => {
     await shootBothThemes(page, 'screenshot-case')
 
     // --- 2. Annotate: rectangle + arrow + pinned comment --------------------
+    // The Screenshot view opens for reading; Annotate brings the tools (#2530).
+    await page.getByTestId('annotate-button').click()
     const rectangleTool = page.getByRole('button', { name: 'Rectangle' })
     await expect(rectangleTool).toBeVisible({ timeout: 10000 })
     await rectangleTool.click()
@@ -502,15 +514,17 @@ test.describe('README screenshots', () => {
     box = await stage.boundingBox()
     if (!box) throw new Error('no stage box')
     await page.mouse.click(box.x + box.width / 2 - 185, box.y + 352)
-    const pinTextarea = page.getByPlaceholder('What did you find?')
+    const pinTextarea = page.getByTestId('pin-popover').getByRole('textbox')
     await pinTextarea.waitFor({ timeout: 5000 })
     await pinTextarea.fill(
       'Crypto/gift-card-only payment and countdown pressure - classic storefront scam pattern.'
     )
     await page.waitForTimeout(400)
     await shootBothThemes(page, 'screenshot-annotate')
-    await page.getByRole('button', { name: /^save$/i }).click()
+    await page.getByRole('button', { name: 'Add pin' }).click()
     await page.waitForTimeout(1200)
+    // Annotating folds the list away; Done brings it back for the next step.
+    await page.getByRole('button', { name: /^Done/ }).click()
 
     // --- 3. Verify: chain of custody (clean capture, no annotations) -------
     await page.getByTestId('capture-item').filter({ hasText: 'Contact and Pay' }).first().click()
@@ -590,11 +604,8 @@ test.describe('README screenshots', () => {
     await page.waitForTimeout(300)
 
     // --- 4f. Export dialog ---------------------------------------------------
-    await page
-      .getByRole('button', { name: /export/i })
-      .first()
-      .click()
-    await page.getByRole('menuitem', { name: /export evidence report/i }).click()
+    await page.getByTestId('topbar-case-name').click()
+    await page.getByRole('menuitem', { name: 'Export…', exact: true }).click()
     await page.waitForTimeout(800)
     const purposeInput = page.getByPlaceholder(/Disclosure under/i)
     if (await purposeInput.isVisible().catch(() => false)) {

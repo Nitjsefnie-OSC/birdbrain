@@ -20,6 +20,7 @@ import { createCase } from '@main/services/db/caseRepo'
 import { insertCapture, setCaptureTrustedTime } from '@main/services/db/captureRepo'
 import { getExhibit, listExhibits } from '@main/services/db/exhibitRepo'
 import { insertDerivedFile } from '@main/services/db/derivedFileRepo'
+import * as stagingRepo from '@main/services/db/stagingRepo'
 import { getStagingFile, listStagingFiles } from '@main/services/db/stagingRepo'
 import {
   commitStagedFiles,
@@ -41,7 +42,8 @@ import {
   appendManifestEntry,
   initManifest,
   verifyManifestChain,
-  withManifestEntry
+  withManifestEntry,
+  withManifestSlot
 } from '@main/services/manifest'
 import { initInstallationId, resetInstallationId } from '@main/services/installationId'
 import { initSettings, updateSettings } from '@main/services/settings'
@@ -82,6 +84,9 @@ const PNG = Buffer.concat([
   Buffer.from('not really an image but the magic is right')
 ])
 const ZIP = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('zip payload')])
+
+const ONE_MB = 1024 * 1024
+const OVER_1_MB = Buffer.alloc(ONE_MB + 1)
 
 function sha256(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex')
@@ -199,12 +204,65 @@ describe('staging pool', () => {
 
     it('refuses a file over the ceiling and leaves neither file nor row', async () => {
       await expect(
-        uploadToStaging(caseId, [sourceFile('big.bin', ZIP)], { maxSizeBytes: 4 })
-      ).rejects.toThrow(/ceiling/)
+        uploadToStaging(caseId, [sourceFile('big.bin', OVER_1_MB)], { maxSizeBytes: ONE_MB })
+      ).rejects.toMatchObject({
+        name: 'IpcFailure',
+        code: 'STAGING_UPLOAD_FAILED',
+        message: 'big.bin was not added: it is over the 1 MB limit.'
+      })
       expect(listStagingFiles(caseId)).toHaveLength(0)
       expect(
         existsSync(join(caseDir, 'staging')) ? readdirEmpty(join(caseDir, 'staging')) : true
       ).toBe(true)
+    })
+
+    it.each([
+      { before: ['a.pdf', 'b.pdf'], says: ' 2 files before it are in the Staging Pool.' },
+      { before: ['a.pdf'], says: ' 1 file before it is in the Staging Pool.' },
+      { before: [], says: ' No other file was added.' }
+    ])('stops at a refused file and says what is pooled: $before', async ({ before, says }) => {
+      const upload = uploadToStaging(
+        caseId,
+        [
+          ...before.map((name) => sourceFile(name, PDF)),
+          sourceFile('big.bin', OVER_1_MB),
+          sourceFile('after.zip', ZIP)
+        ],
+        { maxSizeBytes: ONE_MB }
+      )
+      await expect(upload).rejects.toMatchObject({
+        name: 'IpcFailure',
+        code: 'STAGING_UPLOAD_FAILED',
+        message: `big.bin was not added: it is over the 1 MB limit.${says}`
+      })
+      expect(
+        listStagingFiles(caseId)
+          .map(({ name }) => name)
+          .sort()
+      ).toEqual(before)
+      expect(manifestLines(caseDir)).toEqual([])
+    })
+
+    it('names the file whose row could not be written, after one that was pooled', async () => {
+      const { insertStagingFile } = stagingRepo
+      const insert = vi
+        .spyOn(stagingRepo, 'insertStagingFile')
+        .mockImplementationOnce(insertStagingFile)
+        .mockImplementationOnce(() => {
+          throw new Error('database is locked')
+        })
+      try {
+        await expect(
+          uploadToStaging(caseId, [sourceFile('a.pdf', PDF), sourceFile('b.pdf', PDF)])
+        ).rejects.toMatchObject({
+          code: 'STAGING_UPLOAD_FAILED',
+          message:
+            'b.pdf was not added: database is locked. 1 file before it is in the Staging Pool.'
+        })
+      } finally {
+        insert.mockRestore()
+      }
+      expect(listStagingFiles(caseId).map(({ name }) => name)).toEqual(['a.pdf'])
     })
   })
 
@@ -298,6 +356,53 @@ describe('staging pool', () => {
         status: 'refused',
         reason: 'not_found'
       })
+    })
+
+    for (const blank of ['', '   ']) {
+      it(`refuses every file with operator_name_required when the name is ${JSON.stringify(blank)} (X47)`, async () => {
+        const staged = await uploadToStaging(caseId, [
+          sourceFile('report.pdf', PDF),
+          sourceFile('bundle.zip', ZIP)
+        ])
+        updateSettings({ operatorName: blank })
+        const before = readFileSync(join(caseDir, MANIFEST_FILENAME), 'utf-8')
+        const enqueueTimestamp = vi.fn()
+
+        const result = await commitStagedFiles(
+          caseId,
+          staged.map((row) => row.id),
+          { enqueueTimestamp }
+        )
+
+        expect(result.outcomes).toEqual(
+          staged.map((row) => ({
+            stagingId: row.id,
+            status: 'refused',
+            reason: 'operator_name_required'
+          }))
+        )
+        expect(readFileSync(join(caseDir, MANIFEST_FILENAME), 'utf-8')).toBe(before)
+        expect(listExhibits(caseId)).toHaveLength(0)
+        expect(enqueueTimestamp).not.toHaveBeenCalled()
+        for (const row of staged) {
+          expect(getStagingFile(row.id)).toBeDefined()
+          expect(existsSync(join(storageRoot, row.path))).toBe(true)
+        }
+      })
+    }
+
+    it('commits the refused file under the name once one is saved (X47)', async () => {
+      const [staged] = await uploadToStaging(caseId, [sourceFile('report.pdf', PDF)])
+      updateSettings({ operatorName: '' })
+      await commitStagedFiles(caseId, [staged.id])
+
+      updateSettings({ operatorName: '  Saved Operator  ' })
+      const result = await commitStagedFiles(caseId, [staged.id])
+
+      expect(result.outcomes[0]).toMatchObject({ stagingId: staged.id, status: 'committed' })
+      const [entry] = manifestLines(caseDir).filter((line) => line.type === 'exhibit')
+      expect(entry.operatorName).toBe('Saved Operator')
+      expect(verifyManifestChain(caseDir).valid).toBe(true)
     })
 
     it('rolls the entry back and returns the file to the pool when the row insert throws', async () => {
@@ -575,6 +680,80 @@ describe('staging pool', () => {
         })
       })
       expect(await worker.processPending()).toEqual({ stamped: 0, failed: 1 })
+      expect(manifestLines(caseDir).filter((line) => line.type === 'timestamp')).toHaveLength(0)
+    })
+
+    it("appends an attachment's stamp only once the Case's manifest slot is free (#639)", async () => {
+      const [staged] = await uploadToStaging(caseId, [sourceFile('bundle.zip', ZIP)])
+      const [committed] = (await commitStagedFiles(caseId, [staged.id])).outcomes
+      if (committed.status !== 'committed') throw new Error('commit failed')
+      const requester = granting()
+      let answered: () => void = () => {}
+      const tokenReturned = new Promise<void>((done) => {
+        answered = done
+      })
+      const worker = createTimestampWorker({
+        requestToken: async (contentHash) => {
+          const token = await requester(contentHash)
+          answered()
+          return token
+        }
+      })
+      const stamps = (): number =>
+        manifestLines(caseDir).filter((line) => line.type === 'timestamp').length
+
+      let stamping: Promise<boolean> | undefined
+      let whileHeld = -1
+      await withManifestSlot(caseDir, async () => {
+        stamping = worker.stampExhibit(committed.exhibitId)
+        // From the token on, the worker's path to its append is microtasks only, so one
+        // macrotask later it has either appended or queued on the slot.
+        await tokenReturned
+        await new Promise((resolve) => setImmediate(resolve))
+        whileHeld = stamps()
+      })
+
+      expect(whileHeld).toBe(0)
+      expect(await stamping).toBe(true)
+      expect(stamps()).toBe(1)
+    })
+
+    it('holds an attachment stamp while no operator name is set and signs it once one is saved (X47)', async () => {
+      const [staged] = await uploadToStaging(caseId, [sourceFile('bundle.zip', ZIP)])
+      const [committed] = (await commitStagedFiles(caseId, [staged.id])).outcomes
+      if (committed.status !== 'committed') throw new Error('commit failed')
+      updateSettings({ operatorName: '   ' })
+      const requestToken = granting()
+      const worker = createTimestampWorker({ requestToken })
+
+      expect(await worker.stampExhibit(committed.exhibitId)).toBe(false)
+      expect(await worker.processPending()).toEqual({ stamped: 0, failed: 1 })
+      expect(requestToken).not.toHaveBeenCalled()
+      expect(manifestLines(caseDir).filter((line) => line.type === 'timestamp')).toHaveLength(0)
+
+      updateSettings({ operatorName: 'Saved Operator' })
+      expect(await worker.processPending()).toEqual({ stamped: 1, failed: 0 })
+      const stamps = manifestLines(caseDir).filter((line) => line.type === 'timestamp')
+      expect(stamps.map((stamp) => [stamp.captureContentHash, stamp.operatorName])).toEqual([
+        [sha256(ZIP), 'Saved Operator']
+      ])
+      expect(verifyManifestChain(caseDir).valid).toBe(true)
+    })
+
+    it('holds an attachment stamp when the name is cleared while the request is in flight (X47)', async () => {
+      const [staged] = await uploadToStaging(caseId, [sourceFile('bundle.zip', ZIP)])
+      const [committed] = (await commitStagedFiles(caseId, [staged.id])).outcomes
+      if (committed.status !== 'committed') throw new Error('commit failed')
+      const grant = granting()
+      const requestToken = vi.fn(async (contentHash: string) => {
+        updateSettings({ operatorName: '' })
+        return grant(contentHash)
+      })
+      const worker = createTimestampWorker({ requestToken })
+
+      expect(await worker.stampExhibit(committed.exhibitId)).toBe(false)
+
+      expect(requestToken).toHaveBeenCalledTimes(1)
       expect(manifestLines(caseDir).filter((line) => line.type === 'timestamp')).toHaveLength(0)
     })
   })

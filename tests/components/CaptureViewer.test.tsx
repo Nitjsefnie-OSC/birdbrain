@@ -7,6 +7,7 @@ import type { Capture, CaptureLinks, FieldHit, FieldHitCheck } from '@shared/typ
 import { LEGACY_HTML_PARTITION } from '@shared/constants'
 
 vi.mock('@tanstack/react-router', () => ({
+  useNavigate: () => vi.fn(),
   useParams: () => ({ caseId: 'case1' })
 }))
 
@@ -16,7 +17,9 @@ vi.mock('@renderer/components/captures/annotation/AnnotationEditor', () => ({
   AnnotationEditor: () => null
 }))
 vi.mock('@renderer/components/captures/MhtmlViewer', () => ({
-  MhtmlViewer: () => <div data-testid="mhtml-viewer-stub" />
+  MhtmlViewer: ({ linkClicks }: { linkClicks: boolean }) => (
+    <div data-testid="mhtml-viewer-stub" data-link-clicks={String(linkClicks)} />
+  )
 }))
 vi.mock('@renderer/components/captures/CaptureDownloadMenu', () => ({
   CaptureDownloadMenu: () => null
@@ -30,6 +33,7 @@ import { useAppStore } from '@renderer/stores/appStore'
 import { fakeBridge } from '../renderer/fakeBridge'
 import { stubMatchMedia } from './matchMediaStub'
 import { stubResizeObserver } from './resizeObserverStub'
+import { pinNonUtcTimeZone } from './timeZoneStub'
 
 const capture: Capture = {
   id: 'cap1',
@@ -73,6 +77,7 @@ afterEach(() => {
   useAppStore.getState().setSelectedCaptureId(null)
   useAppStore.getState().setActiveViewerTab('screenshot')
   useAppStore.getState().setViewerHit(null)
+  useAppStore.setState({ captureTrail: [] })
 })
 
 describe('CaptureViewer provenance chrome (#827)', () => {
@@ -92,6 +97,41 @@ describe('CaptureViewer provenance chrome (#827)', () => {
     expect(useAppStore.getState().selectedCaptureId).toBe('cap0')
   })
 
+  // ADR-0040: a link Capture names the Capture whose stored page held the link.
+  it('links a link Capture back to the Capture it came from', async () => {
+    const source = { ...capture, id: 'cap0', title: 'Profile page' }
+    const linked = {
+      ...capture,
+      method: 'background' as const,
+      linkedFromCaptureId: 'cap0',
+      linkedFromContentHash: 'b'.repeat(64),
+      linkHref: 'http://example.com/linked'
+    }
+    fakeBridge({ captures: { list: vi.fn(async () => [linked, source]), getContent } })
+    renderViewer()
+
+    const link = await screen.findByTestId('linked-from-source')
+    expect(link.textContent).toBe('← From a link in Profile page')
+    fireEvent.click(link)
+    expect(useAppStore.getState().selectedCaptureId).toBe('cap0')
+  })
+
+  it('names a link source by its address when it has no title, and not at all once deleted', async () => {
+    const source = { ...capture, id: 'cap0', title: '', url: 'https://example.com/profile' }
+    const linked = { ...capture, linkedFromCaptureId: 'cap0' }
+    fakeBridge({ captures: { list: vi.fn(async () => [linked, source]), getContent } })
+    const { unmount } = renderViewer()
+    expect((await screen.findByTestId('linked-from-source')).textContent).toBe(
+      '← From a link in https://example.com/profile'
+    )
+    unmount()
+
+    fakeBridge({ captures: { list: vi.fn(async () => [linked]), getContent } })
+    renderViewer()
+    expect(await screen.findByText('Example evidence page')).toBeTruthy()
+    expect(screen.queryByTestId('linked-from-source')).toBeNull()
+  })
+
   it('still badges a duplicate whose source has been deleted', async () => {
     const duplicate = { ...capture, method: 'duplicate' as const, duplicateOfCaptureId: 'gone' }
     fakeBridge({ captures: { list: vi.fn(async () => [duplicate]), getContent } })
@@ -104,8 +144,8 @@ describe('CaptureViewer provenance chrome (#827)', () => {
   })
 
   // #466. The Wayback tab hides the details panel, the one other place the
-  // method shows, and at the default 1200px window it leaves the viewer 716px
-  // (1200 - 48px sidebar - 436px Wayback panel). The badge therefore has to be
+  // method shows, and at the default 1200px window it leaves the viewer 692px
+  // (1200 - 72px rail - 436px Wayback panel). The badge therefore has to be
   // back by 42rem (672px), not the 48rem the Download label waits for.
   it('keeps the method badge at the width the Wayback layout leaves the viewer', async () => {
     const duplicate = { ...capture, method: 'duplicate' as const, duplicateOfCaptureId: 'gone' }
@@ -115,6 +155,15 @@ describe('CaptureViewer provenance chrome (#827)', () => {
     const badge = await screen.findByTestId('method-badge')
     expect(badge.className).toContain('@2xl/viewer:inline-block')
     expect(badge.className).not.toContain('@3xl/viewer')
+  })
+
+  // #600: the viewer's badge reads the same label as Capture details.
+  it('badges a launched-passive capture as taken without a click', async () => {
+    const passive = { ...capture, method: 'launched-passive' as const }
+    fakeBridge({ captures: { list: vi.fn(async () => [passive]), getContent } })
+    renderViewer()
+
+    expect((await screen.findByTestId('method-badge')).textContent).toBe('Taken without a click')
   })
 
   it('leaves an ordinary extension capture unbadged', async () => {
@@ -241,7 +290,37 @@ describe('CaptureViewer tabs', () => {
     renderViewer()
     fireEvent.click(await screen.findByRole('tab', { name: 'Page' }))
 
-    expect(await screen.findByTestId('mhtml-viewer-stub')).toBeDefined()
+    expect((await screen.findByTestId('mhtml-viewer-stub')).dataset.linkClicks).toBe('true')
+  })
+
+  // #1735, plan A3.
+  it('shows Back to the Capture a link click came from while the trail holds one', async () => {
+    const from = { ...capture, id: 'cap0', title: 'Where the link was' }
+    const gone = 'deleted-since'
+    fakeBridge({ captures: { list: vi.fn(async () => [capture, from]), getContent } })
+    useAppStore.setState({ selectedCaptureId: 'cap1', captureTrail: ['cap0', gone] })
+    renderViewer()
+
+    const back = await screen.findByTestId('capture-trail-back')
+    expect(back.textContent).toBe('← Back to Where the link was')
+    fireEvent.click(back)
+
+    expect(useAppStore.getState().selectedCaptureId).toBe('cap0')
+    expect(useAppStore.getState().captureTrail).toEqual([])
+    await waitFor(() => expect(screen.queryByTestId('capture-trail-back')).toBeNull())
+  })
+
+  it('names a Capture with no title by its address on Back, and shows no Back with no trail', async () => {
+    const from = { ...capture, id: 'cap0', title: '', url: 'https://example.com/untitled' }
+    fakeBridge({ captures: { list: vi.fn(async () => [capture, from]), getContent } })
+    useAppStore.setState({ selectedCaptureId: 'cap1', captureTrail: ['cap0'] })
+    renderViewer()
+
+    expect((await screen.findByTestId('capture-trail-back')).textContent).toBe(
+      '← Back to https://example.com/untitled'
+    )
+    act(() => useAppStore.setState({ captureTrail: [] }))
+    expect(screen.queryByTestId('capture-trail-back')).toBeNull()
   })
 
   // #906. The Page tab used to render a pre-v11 capture through an
@@ -272,6 +351,19 @@ describe('CaptureViewer tabs', () => {
 
     expect(await screen.findByText('No HTML available')).toBeDefined()
   })
+
+  // #951. The missing-artefact copy waits for the lookup to answer null.
+  it('shows a loading state on the Page tab while the stored HTML is looked up', async () => {
+    const legacy: Capture = { ...capture, format: 'html' }
+    getHtmlUrl = vi.fn(() => new Promise<string | null>(() => {}))
+    fakeBridge({ captures: { list: vi.fn(async () => [legacy]), getContent, getHtmlUrl } })
+    renderViewer()
+    fireEvent.click(await screen.findByRole('tab', { name: 'Page' }))
+
+    expect(await screen.findByText('Loading HTML...')).toBeDefined()
+    expect(getHtmlUrl).toHaveBeenCalledWith('cap1')
+    expect(screen.queryByText('No HTML available')).toBeNull()
+  })
 })
 
 // #704. The Page tab renders a stored copy inside a guest that looks like a
@@ -286,7 +378,7 @@ describe('CaptureViewer archived-copy banner (#704)', () => {
     const banner = await screen.findByTestId('archived-copy-banner')
     expect(banner.textContent).toContain('Archived copy')
     // UTC-pinned, so this reads the same on every machine and in CI.
-    expect(banner.textContent).toContain('Captured Sat, Aug 1, 2026, 12:00 PM UTC')
+    expect(banner.textContent).toContain('Captured Aug 1, 2026 12:00:00 UTC')
   })
 
   it('states the same on a pre-v11 HTML capture, without claiming MHTML', async () => {
@@ -297,7 +389,7 @@ describe('CaptureViewer archived-copy banner (#704)', () => {
 
     const banner = await screen.findByTestId('archived-copy-banner')
     expect(banner.textContent).toContain('Archived copy')
-    expect(banner.textContent).toContain('Captured Sat, Aug 1, 2026, 12:00 PM UTC')
+    expect(banner.textContent).toContain('Captured Aug 1, 2026 12:00:00 UTC')
     // The claim holds for a capture that has no page.mhtml, so the copy must not
     // name one. Scoped to the banner — the tab body legitimately may.
     expect(banner.textContent).not.toMatch(/mhtml/i)
@@ -381,7 +473,6 @@ describe('CaptureViewer Text tab', () => {
     const paragraphs = [...panel.querySelectorAll('p')].map((p) => p.textContent)
     // Blank lines become breaks; a single line break stays inside its paragraph.
     expect(paragraphs).toEqual(['First line\nsame paragraph', 'Second paragraph', 'Third'])
-    expect(panel.firstElementChild?.className).toContain('max-w-[660px]')
   })
 
   it('reads the text sidecar into the panel that carries the selection bar', async () => {
@@ -634,5 +725,62 @@ describe('CaptureViewer exact check', () => {
       expect(screen.queryByTestId('field-hit-check-answer')).toBeNull()
       expect(screen.getByRole('button', PRESS)).toHaveProperty('disabled', false)
     })
+  })
+})
+
+// Design review of 2026-11-04: beside the docked rail the title had shortened to "C.". jsdom has
+// no layout, so e2e/captures-layout.spec.ts measures the title as the viewer narrows.
+describe('CaptureViewer title', () => {
+  it('shows the Capture title', async () => {
+    renderViewer()
+    const title = await screen.findByTestId('capture-viewer-title')
+    expect(title.textContent).toBe('Example evidence page')
+  })
+})
+
+// #1051, #718: every capture time the viewer prints reads the same on every machine.
+describe('CaptureViewer capture times', () => {
+  pinNonUtcTimeZone()
+
+  it('names the source of a duplicate by its capture time in UTC', async () => {
+    const source = { ...capture, id: 'cap0', timestamp: '2026-07-01T21:04:05.000Z' }
+    const duplicate = { ...capture, method: 'duplicate' as const, duplicateOfCaptureId: 'cap0' }
+    fakeBridge({ captures: { list: vi.fn(async () => [duplicate, source]), getContent } })
+    renderViewer()
+
+    expect((await screen.findByTestId('duplicate-link-source')).textContent).toBe(
+      '← Duplicate of Jul 1, 2026 21:04:05 UTC'
+    )
+  })
+
+  it('names both ends of a recapture by capture time in UTC', async () => {
+    const original = { ...capture, id: 'cap0', timestamp: '2026-07-01T21:04:05.000Z' }
+    const current = { ...capture, supersedesCaptureId: 'cap0' }
+    const later = {
+      ...capture,
+      id: 'cap2',
+      supersedesCaptureId: 'cap1',
+      timestamp: '2026-09-02T23:30:15.000Z'
+    }
+    fakeBridge({ captures: { list: vi.fn(async () => [current, original, later]), getContent } })
+    renderViewer()
+
+    expect((await screen.findByTestId('supersedes-link-original')).textContent).toBe(
+      '← Recapture of Jul 1, 2026 21:04:05 UTC'
+    )
+    expect(screen.getByTestId('supersedes-link-recapture').textContent).toBe(
+      'Recaptured Sep 2, 2026 23:30:15 UTC →'
+    )
+  })
+
+  it('dates the archived-copy banner in UTC', async () => {
+    const late = { ...capture, timestamp: '2026-08-01T21:04:05.000Z' }
+    fakeBridge({ captures: { list: vi.fn(async () => [late]), getContent, getHtmlUrl } })
+    renderViewer()
+    fireEvent.click(await screen.findByRole('tab', { name: 'Page' }))
+
+    expect((await screen.findByTestId('archived-copy-banner')).textContent).toContain(
+      'Captured Aug 1, 2026 21:04:05 UTC'
+    )
   })
 })

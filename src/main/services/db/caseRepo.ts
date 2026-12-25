@@ -3,7 +3,7 @@ import type { Case, CaseAutoCapturePolicy } from '@shared/types'
 import { isAutoCaptureExclusionMode } from '@shared/types'
 import type { CreateCaseParams, UpdateCaseParams } from '@shared/ipc'
 import { getDb, type ImportCtx } from '@main/services/db/core'
-import { removeCaseDependents } from '@main/services/db/workingRowRepo'
+import { removeCaseDependentsSigned } from '@main/services/sharing/workingRows'
 
 // Every case id, archived ones included, in a stable order. The Exhibit-model
 // backfill needs the archived Cases too: an archived Case is still evidence and
@@ -16,18 +16,19 @@ export function listAllCaseIds(): string[] {
   ).map((row) => row.id)
 }
 
-// Every Case with `shared_at` set, archived ones included: the Cases whose
-// rows and files other members hold copies of (#1512).
-export function listSharedCaseIds(): Set<string> {
-  const rows = getDb().prepare('SELECT id FROM cases WHERE shared_at IS NOT NULL').all() as Array<{
-    id: string
-  }>
-  return new Set(rows.map((row) => row.id))
-}
-
 export function listCases(): Case[] {
   const rows = getDb()
     .prepare('SELECT * FROM cases WHERE archived = 0 ORDER BY updated_at DESC, rowid DESC')
+    .all() as Array<Record<string, unknown>>
+  return rows.map(rowToCase)
+}
+
+// Every Case, archived ones included, in `listCases` order. The unreconciled-
+// deletion scan reads these: an archived Case keeps its manifest and capture
+// rows, so it can carry the same crash artefact (#670).
+export function listAllCases(): Case[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM cases ORDER BY updated_at DESC, rowid DESC')
     .all() as Array<Record<string, unknown>>
   return rows.map(rowToCase)
 }
@@ -122,10 +123,11 @@ export function setCaseDemo(id: string, isDemo: boolean): void {
 /**
  * Whether any case row carries `is_demo`, archived ones included.
  *
- * The database half of the demo-seeding latch (#1301). The other half lives in
- * settings.json, where the write can fail, so this is the check that still
- * holds on an unwritable userData directory. Archived rows count: an archived
- * demo case is one the operator already has.
+ * One of the two database probes `seedDemoCaseIfNeeded` runs behind its
+ * settings latch (#1301); the other, and what the pair leaves open, is stated
+ * there. The latch lives in settings.json, where the write can fail, and this
+ * still answers when it has. Archived rows count: an archived demo case is one
+ * the operator already has.
  */
 export function hasDemoCase(): boolean {
   return getDb().prepare('SELECT 1 FROM cases WHERE is_demo = 1 LIMIT 1').get() !== undefined
@@ -134,11 +136,80 @@ export function hasDemoCase(): boolean {
 export function deleteCase(id: string): boolean {
   const d = getDb()
   const run = d.transaction(() => {
-    removeCaseDependents([id])
+    // A note of another Case nobody shared that links a Capture of this one loses its link, and
+    // this installation's is signed again when it verified (storage design, "Clearing a link
+    // must not break a signature").
+    removeCaseDependentsSigned([id])
     return d.prepare('DELETE FROM cases WHERE id = ?').run(id)
   })
   const result = run()
   return result.changes > 0
+}
+
+// The columns that name a case, a capture or an exhibit without a foreign key
+// on some tables (v41, #1877), each with the rows of a case under it.
+const CASE_ROW_OWNERS: Record<string, string> = {
+  case_id: 'case_id = @id',
+  capture_id: 'capture_id IN (SELECT id FROM captures WHERE case_id = @id)',
+  exhibit_id: 'exhibit_id IN (SELECT id FROM exhibits WHERE case_id = @id)'
+}
+
+// A SQL condition over `table`'s own columns that holds for the rows belonging
+// to case `@id`, or null when nothing ties the table to a case. A row belongs
+// when one of the three columns above names the case, or when a foreign key of
+// the table points at a row that belongs, through any number of tables. A key
+// back to a table already on the path is not followed.
+function caseRowsCondition(table: string, path: string[]): string | null {
+  if (table === 'cases') return 'id = @id'
+  const d = getDb()
+  const columns = (
+    d.prepare('SELECT name FROM pragma_table_info(?)').all(table) as Array<{ name: string }>
+  ).map(({ name }) => name)
+  const conditions = Object.entries(CASE_ROW_OWNERS)
+    .filter(([column]) => columns.includes(column))
+    .map(([, condition]) => condition)
+  const keys = d
+    .prepare(
+      'SELECT "table" AS parent, "from" AS child, "to" AS target FROM pragma_foreign_key_list(?)'
+    )
+    .all(table) as Array<{ parent: string; child: string; target: string | null }>
+  for (const { parent, child, target } of keys) {
+    if (parent === table || path.includes(parent)) continue
+    const parentRows = caseRowsCondition(parent, [...path, table])
+    if (parentRows === null) continue
+    // A key that names no column points at the parent's primary key.
+    const parentKey =
+      target ??
+      (
+        d.prepare('SELECT name FROM pragma_table_info(?) WHERE pk = 1').get(parent) as {
+          name: string
+        }
+      ).name
+    conditions.push(`"${child}" IN (SELECT "${parentKey}" FROM "${parent}" WHERE ${parentRows})`)
+  }
+  return conditions.length > 0 ? conditions.map((condition) => `(${condition})`).join(' OR ') : null
+}
+
+// Every table other than `cases` holding a row that belongs to this case, as
+// `caseRowsCondition` defines belonging. The tables and their keys are read
+// from the live schema, so a table a later migration adds is listed when it
+// has one of the three columns or a foreign key that leads to a case. A table
+// that names a case by neither is not found.
+export function listCaseDependentTables(id: string): string[] {
+  const d = getDb()
+  const tables = d
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'cases' ORDER BY name"
+    )
+    .all() as Array<{ name: string }>
+  return tables
+    .map(({ name }) => ({ name, rows: caseRowsCondition(name, []) }))
+    .filter(
+      ({ name, rows }) =>
+        rows !== null &&
+        d.prepare(`SELECT 1 FROM "${name}" WHERE ${rows} LIMIT 1`).get({ id }) !== undefined
+    )
+    .map(({ name }) => name)
 }
 
 // --- Auto-capture exclusions (#400) ---

@@ -5,7 +5,14 @@
 // injected — this is the DOM that pageCapture.saveAsMHTML archives and that the
 // screenshot passes render.
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest'
-import { showToast, updateToast } from '../../extension/src/toast'
+import {
+  showToast,
+  TOAST_ID,
+  TOAST_MARKER,
+  TOAST_MARKER_VALUE,
+  TOAST_SELECTOR,
+  updateToast
+} from '../../extension/src/toast'
 import { removeInjectedBirdbrainUi } from '../../extension/src/captureHygiene'
 import { releaseCaptureUiSuppression } from '../../extension/src/captureSuppression'
 import {
@@ -15,7 +22,8 @@ import {
   SELECTION_BAR_SELECTOR
 } from '../../extension/src/selectionBar'
 import type { ActiveCaseSelectors } from '@shared/types'
-import type { SelectorMatchInfo } from '@shared/schemas'
+import type { CaptureCardDetails, SelectorMatchInfo } from '@shared/schemas'
+import { installTrustedInput, operatorMouseUp } from './trustedInput'
 
 type SendResponse = (response?: unknown) => void
 type Listener = (message: unknown, sender: unknown, sendResponse: SendResponse) => unknown
@@ -87,7 +95,7 @@ async function raiseSelectionBar(): Promise<void> {
   const selection = window.getSelection()!
   selection.removeAllRanges()
   selection.addRange(range)
-  document.dispatchEvent(new MouseEvent('mouseup'))
+  operatorMouseUp()
   await new Promise((resolve) => setTimeout(resolve, 0))
   await new Promise((resolve) => setTimeout(resolve, 0))
   expect(document.querySelector(SELECTION_BAR_SELECTOR)).not.toBeNull()
@@ -142,6 +150,8 @@ beforeAll(async () => {
       y: 100,
       toJSON: () => ({})
     }) as DOMRect
+  // Before the import below: the bar registers its mouseup listener once, at import
+  installTrustedInput()
   // Side-effecting import: registers the content script's onMessage listener
   await import('../../extension/src/content')
 })
@@ -151,6 +161,35 @@ beforeEach(() => {
   // leaves raised; every test here starts with the page un-suppressed
   releaseCaptureUiSuppression()
   sendMessageMock.mockReset()
+})
+
+describe('capture toast messages', () => {
+  it('relays the stored screenshot kind to the degraded card facts', () => {
+    setPageHtml(PAGE_HTML)
+    const card: CaptureCardDetails = {
+      caseId: 'case-1',
+      captureId: 'capture-1',
+      caseName: 'Nightjar',
+      title: 'Original evidence',
+      format: 'mhtml',
+      hash: 'a'.repeat(64),
+      manifestIndex: 42,
+      tags: []
+    }
+
+    dispatch({
+      type: 'UPDATE_CAPTURE_TOAST',
+      status: 'degraded',
+      message: 'Captured (screenshot too large)',
+      card,
+      storedScreenshot: 'none'
+    })
+
+    const shadow = document.getElementById('birdbrain-capture-toast')!.shadowRoot!
+    const facts = shadow.querySelector('.facts')!.textContent!
+    expect(facts).toMatch(/^No screenshot stored/)
+    expect(facts).not.toContain('Full page')
+  })
 })
 
 describe('PREPARE_FOR_CAPTURE (#379)', () => {
@@ -217,6 +256,64 @@ describe('PREPARE_FOR_CAPTURE (#379)', () => {
     expect(document.documentElement.outerHTML).toBe(baseline)
   })
 
+  it('leaves a page-owned element carrying the toast id in the serialised DOM', () => {
+    // Same defect as the bar's (#981): the toast host was matched on its id,
+    // so a page node sharing it was deleted before the bytes were taken.
+    setPageHtml(
+      '<main><p>Report abuse to evil@example.com immediately.</p>' +
+        `<div id="${TOAST_ID}">Page-owned, not ours</div></main>`
+    )
+    const baseline = document.documentElement.outerHTML
+
+    showToast({ status: 'capturing' })
+    expect(document.querySelector(TOAST_SELECTOR)?.shadowRoot).toBeInstanceOf(ShadowRoot)
+
+    expect(dispatch({ type: 'PREPARE_FOR_CAPTURE' })).toContainEqual({ ok: true })
+
+    expect(document.querySelector(TOAST_SELECTOR)).toBeNull()
+    expect(document.documentElement.outerHTML).toBe(baseline)
+
+    // The executeScript fallback is a separate hand-maintained list
+    releaseCaptureUiSuppression()
+    showToast({ status: 'capturing' })
+    expect(document.querySelector(TOAST_SELECTOR)?.shadowRoot).toBeInstanceOf(ShadowRoot)
+    removeInjectedBirdbrainUi()
+    expect(document.querySelector(TOAST_SELECTOR)).toBeNull()
+    expect(document.documentElement.outerHTML).toBe(baseline)
+  })
+
+  it('strips a toast host a pre-marker extension version left, in the fallback', () => {
+    // After an extension update the old content script is orphaned and its toast
+    // host stays in the tab; that host was built with the id and no marker.
+    setPageHtml(
+      '<main><p>Report abuse to evil@example.com immediately.</p>' +
+        `<div id="${TOAST_ID}">Page-owned, not ours</div></main>`
+    )
+    const baseline = document.documentElement.outerHTML
+
+    const legacy = document.createElement('div')
+    legacy.id = TOAST_ID
+    legacy.attachShadow({ mode: 'open' }).innerHTML =
+      '<div class="toast capturing visible"><span class="message">Capturing</span></div>'
+    document.body.appendChild(legacy)
+
+    removeInjectedBirdbrainUi()
+    expect(legacy.isConnected).toBe(false)
+    expect(document.documentElement.outerHTML).toBe(baseline)
+  })
+
+  it('removes the real toast when a page forges its marker earlier in the document', () => {
+    // The residual limit toast.ts documents: the forged node goes too, but it
+    // must not be the only one that goes and leave the real toast in the frame.
+    setPageHtml(`<main><div ${TOAST_MARKER}="${TOAST_MARKER_VALUE}">Forged</div></main>`)
+
+    showToast({ status: 'capturing' })
+    expect(document.querySelectorAll(TOAST_SELECTOR)).toHaveLength(2)
+
+    expect(dispatch({ type: 'PREPARE_FOR_CAPTURE' })).toContainEqual({ ok: true })
+    expect(document.querySelectorAll(TOAST_SELECTOR)).toHaveLength(0)
+  })
+
   it('removes a toast that is mid-dismissal without waiting for its timer', () => {
     setPageHtml(PAGE_HTML)
     updateToast({ status: 'success' })
@@ -238,7 +335,8 @@ describe('PREPARE_FOR_CAPTURE (#379)', () => {
   it('reports which teardown failed instead of claiming a clean page', () => {
     setPageHtml(PAGE_HTML)
     const host = document.createElement('div')
-    host.id = 'birdbrain-capture-toast'
+    host.id = TOAST_ID
+    host.setAttribute(TOAST_MARKER, TOAST_MARKER_VALUE)
     document.body.appendChild(host)
     // Simulate a teardown that cannot complete: the node refuses to be removed
     const remove = vi.spyOn(host, 'remove').mockImplementation(() => {

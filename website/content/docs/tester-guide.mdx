@@ -98,7 +98,7 @@ releases page and repeat the steps.
 The extension isn't on the Chrome Web Store yet, so it loads in developer mode. The
 extension card on the Birdbrain dashboard has a **Setup Guide** that walks through the steps
 and an **Open extension folder** button that opens the right folder for you. If a case is
-open, click the house icon (**Home**) at the top of the left sidebar to reach the dashboard.
+open, click **Home** at the top of the left sidebar to reach the dashboard.
 
 The short version:
 
@@ -109,8 +109,8 @@ The short version:
    a copy downloaded or unzipped from somewhere else, so the extension and the desktop app
    stay the same version.
 4. Click **Load unpacked** and select that folder, the one containing `manifest.json`.
-5. The Birdbrain icon appears in your Chrome toolbar. Back in the app, a green
-   **Connected** badge appears in the top bar.
+5. The Birdbrain icon appears in your Chrome toolbar. Back in the app, the extension
+   card on the dashboard reads **Browser Extension Connected**.
 
 Chrome keeps running the copy it loaded until you reload it, so an app update needs one
 more step from you (see [Updating](#updating)).
@@ -124,8 +124,8 @@ of the security policy describes them.
 
 ## Your first capture
 
-1. In the app, go to the dashboard and click **Start New Case**. Name the
-   case anything.
+1. In the app, go to the dashboard, click **Start New Case**, and choose
+   **Blank Case**. Name the case anything.
 2. Browse to any page in Chrome.
 3. Click the Birdbrain toolbar icon, then click **Capture now**. You can also right-click the
    page and choose **Birdbrain → Capture Full Page**.
@@ -134,7 +134,62 @@ of the security policy describes them.
 
 From there, explore: annotate screenshots, add notes and tags, define selectors, search the
 text of every capture in the case from the search box in the top bar (`Ctrl F`), and export the
-case when you're done.
+case when you're done: click its name in the top bar and choose **Export…**.
+
+## Share a case with teammates
+
+A Shared Case keeps one case in sync across installations of Birdbrain; it is designed for two to
+five. Every member holds a full copy, and no server holds the case. Each member's captures stay
+signed by their own installation. Sharing is not available on Intel Macs.
+
+Members should run the same version of Birdbrain and upgrade together. If a teammate's copy
+writes something your version cannot read, sync with that teammate pauses until you update, and
+**Members** names the teammate.
+
+### Invite a teammate
+
+Only the case's Owner, the installation that first shared it, can invite.
+
+1. Open the case, click its name in the top bar, and choose **Share this Case…**. The command
+   palette (`Ctrl+K`) and the case card's menu on the dashboard open the same screen. Once the
+   case is shared, the item reads **Members** and still opens it.
+2. Click **Invite**. Birdbrain shows an invite string; **Show QR** shows the same invite as a QR
+   code. Send the string to one person over a channel you already use. An invite works once and
+   expires after 24 hours, and Birdbrain must be open on your machine when they use it.
+3. When they use it, a join request shows their operator name and key fingerprint. To confirm
+   who sent it, ask them to read their fingerprint aloud over a channel you already trust.
+4. Enter their **Member Code**: up to three characters, A-Z and 0-9, fixed once you approve.
+   Their exhibit numbers carry it, for example `JO-1`. Click **Approve**, or **Decline**.
+
+### Join a case
+
+1. Click **Start New Case** on the dashboard and choose **Join a shared Case**. The command
+   palette (`Ctrl+K`) has the same action.
+2. Paste the invite. The **From** name is what the sender typed; if it is not who you expected,
+   stop.
+3. Click **Join**, then wait while the Owner approves. The case opens once they do.
+
+### Sync
+
+Sync runs by itself while Birdbrain is open on both machines and a teammate is reachable. **Sync
+now** on **Members** runs it straight away. Machines connect to each other directly where they can
+and fall back to a relay, n0's public relays by default. To use a relay you host, enter its address
+under **Relay URL** on a shared case's **Members** screen, then restart Birdbrain. The address
+applies to every Shared Case on this machine. Sync does not follow the Egress setting; [Network
+use](/docs/features#network-use) lists what the relay and your teammates can see.
+
+### Revoke a member
+
+The Owner clicks **Revoke** on a member's row. Birdbrain stops syncing with that member and
+records the revocation in the Owner's manifest. The revoked member keeps the copy they already
+hold. The same installation cannot rejoin that case, even with a new invite.
+
+### If the relay cannot be reached
+
+**Members** shows "Relay unreachable since" and the time. Click **Retry** first. If it persists,
+[report a problem](#reporting-a-problem) with the time shown, whether **Relay URL** is blank (the
+default relays) or your own relay, whether you work behind a VPN, proxy, Tor, or a
+workplace firewall, and your platform. Leave out the invite string and your teammates' names.
 
 ## Updating
 
@@ -190,22 +245,23 @@ versions present rather than newest-first, so a run of failed upgrades does not
 immediately fill the folder with copies of the same half-migrated state. It
 prunes older ones, so copy any snapshot you want to keep out of that
 folder. You can put one back from **Settings → Database → Utilities →
-Pre-Migration Snapshots**.
+Database copies**.
 
-**Restoring a snapshot cannot be undone.** The copy overwrites your current
-database, and Birdbrain does not keep the old one anywhere. Birdbrain provides no undo
-button and no aside file to rename back. If you might want the current state
-again, take a copy first with **Settings → Database → Utilities → Backup
-Database**, which writes the database wherever you choose, and export anything
-recorded since the snapshot that matters. Export is the only backup that
-includes capture files; **Backup Database** copies the database alone.
+**A restore saves a copy of your current database first.** **Restore from File**
+and a copy's **Restore** button both copy the database they replace into the
+same `db-snapshots` folder before they replace anything. If that copy cannot be
+saved, the restore does not go ahead and your database stays as it was.
+Birdbrain keeps the copy from your most recent restore in a slot of its own, so it
+never pushes out an update copy, and lists it first under **Database copies**.
+The result of a restore carries **Undo restore**, which restores that copy, and
+the copy's own **Restore** button does the same later. The copy holds the
+database alone: export is the only backup that includes capture files.
 
-**A failed restore is not a guarantee either.** If the restore fails, treat the
-result as unknown. A restore error does not prove the previous database is still
-intact, and case data can end up inconsistent. Check the case before carrying
-on, or restore a backup. The exception is a refusal whose message ends "Nothing was
-changed.", such as Restore from File turning down a file that is not a Birdbrain
-database: Birdbrain stopped before replacing anything, and your database stays as it was.
+**A failed restore says what it left.** A result titled "Not restored" means
+Birdbrain stopped before it replaced anything, and your database stays as it
+was. "The current database is unchanged and still open." means the replacement
+did not happen. If a restore leaves the database file unreadable, a dialog asks
+you to quit, and at the next start the recovery window offers the saved copies.
 
 Two more things a restore does not do, both worth knowing before you click it:
 
@@ -231,8 +287,10 @@ Two more things a restore does not do, both worth knowing before you click it:
   yourself. If some other program on your machine is holding that port, Birdbrain refuses to
   start rather than open a window that can't receive captures, and names the port in the error
   it shows. Close whatever is using it, then start Birdbrain again.
-- **Local-only data.** Captures live only on your machine, and export is the only backup that
-  includes capture files. Export anything you can't lose before updating or uninstalling.
+- **Local-only data, unless shared.** Captures live only on your machine unless you share their
+  case. A Shared Case copies them to every member's machine, and a revoked member keeps their
+  copy. Export is the only backup that includes capture files. Export anything you can't lose
+  before updating or uninstalling.
 - **Deleting a capture is not redacting it.** The files go, but the case manifest is
   append-only: the deleted capture's URL, capture time and hashes stay in it permanently and
   ship in every export that includes the audit trail. If a URL is sensitive, deleting the
@@ -268,13 +326,15 @@ The zip saves **only to your computer**. Birdbrain never uploads it or sends
 it anywhere. Attach it to the issue yourself, the same way you'd attach any
 other file. It contains:
 
-- the diagnostic log, plus the previous log file if the log has rotated
+- the diagnostic log, and the one before it if the log has rotated: ids, error codes, counts,
+  timings, stack traces, and the app's version and platform, with no URLs, case names or paths
+  from your computer
 - what you typed in the report form, the time you made the report, and, if you opened it with
   **Report this** on an error message, that error's log entry ID
 - your installation identifier
 - a record of your last 20 app launches: a random ID for each, when it started and ended,
-  whether it closed cleanly, whether its crash prompt was shown, and the version, platform and
-  install format it ran
+  whether it closed cleanly, whether it stopped on a fatal error, whether its crash prompt was
+  shown, and the version, platform and install format it ran
 - a snapshot of the app's state: the Birdbrain, Electron, Chrome and Node versions, your
   operating system, processor type and install format, how long the app has been running, each
   app process's type, ID, CPU and memory use, how far the app is lagging now and at worst in the
@@ -286,13 +346,16 @@ other file. It contains:
 It does **not** contain your captures, your case database, or your settings file. That is why no
 bug report needs a case archive, and there is no channel for sending one.
 
-Birdbrain writes the same installation identifier into the manifest entry of every capture you
-take, so attaching the bundle to a public issue links that issue to the evidence packages you
-export.
+An evidence package carries the same installation identifier, and the same case and capture ids
+that the log holds. A public issue with the bundle attached can therefore be linked to the
+packages you export.
 
-If Birdbrain closed unexpectedly last time (a crash, a forced quit, a power loss),
-it will offer to create a report automatically the next time you open it. Click
-**Create a report** on that prompt to file it the same way.
+If Birdbrain stopped on a fatal error last time, it will offer to create a report
+automatically the next time you open it. Click **Create a report** on that prompt
+to file it the same way. Ending Birdbrain from Task Manager, force-quitting it,
+or losing power does not raise the prompt, because nothing tells Birdbrain why it
+stopped. The record of your last 20 launches still shows those as not closing
+cleanly.
 
 You can also open **Settings → Diagnostics → Log** any time to see recent log
 entries in the app itself, filterable by level, with a button to reveal the raw

@@ -14,15 +14,14 @@ import { CaseSettingsRoute } from '@renderer/routes/cases/$caseId/settings'
 import { CaseWorkspace } from '@renderer/components/dashboard/cases/CaseWorkspace'
 import { fakeBridge } from '../renderer/fakeBridge'
 import { CASE_ID, members, settings, snapshot, sync } from './sharingFixtures'
+import { stubResizeObserver } from './resizeObserverStub'
 
 const SLOW = { timeout: 5000 }
 
 afterEach(cleanup)
 
-// Case settings (#1514) is registered the way Investigate is: declared under
-// the Case workspace and reachable by its address, with no entry point until
-// the sync defects #1951 and #1955 merge (tests/components/
-// CaseSettingsEntryPoints.test.tsx pins the absence).
+// Case settings (#1514) is declared under the Case workspace; its entry points
+// are pinned in tests/components/CaseSettingsEntryPoints.test.tsx.
 describe('the Case settings route', () => {
   it('sits under the Case workspace route in the app route tree', async () => {
     const router = createRouter({
@@ -50,6 +49,8 @@ describe('the Case settings route', () => {
 
 describe('the Case settings route in the Case workspace', () => {
   beforeEach(() => {
+    // The workspace measures its row for the Capture Session rail.
+    stubResizeObserver()
     const caseRow = {
       id: CASE_ID,
       name: 'Harbour inquiry',

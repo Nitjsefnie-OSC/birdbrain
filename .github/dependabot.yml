@@ -5,6 +5,11 @@ version: 2
 # updates are what keep them current — it rewrites the SHA and the trailing version
 # comment together.
 #
+# `/` reads .github/workflows/ and an action file at the root, nothing deeper. A composite
+# action under .github/actions/ pins its own actions, and Dependabot reads those only when the
+# action's directory is listed, so each one is named in `directories` below.
+# tests/ciWorkflowSharding.test.ts fails when one is left out.
+#
 # Known gap: Dependabot *vulnerability alerts* do not cover SHA-pinned actions, only
 # version-range ones. These weekly version PRs are therefore the only automated signal
 # for a compromised or patched action; an advisory affecting a pinned action will not
@@ -37,7 +42,10 @@ version: 2
 # before it is relied on again.
 updates:
   - package-ecosystem: github-actions
-    directory: '/'
+    directories:
+      - '/'
+      - '/.github/actions/setup-ci-deps'
+      - '/.github/actions/setup-apt-mirrors'
     schedule:
       interval: weekly
     commit-message:
@@ -74,16 +82,29 @@ updates:
       npm:
         patterns:
           - '*'
+        exclude-patterns:
+          # sharp is pinned exactly because thumbnail bytes it renders are anchored in
+          # signed derivation entries, so each bump needs its own PR and a re-anchor
+          # decision (#1321).
+          - 'sharp'
         update-types:
           - minor
           - patch
     ignore:
-      # dependency-cruiser 18.x declares engines.node ^22||^24||>=26 and exits 1
-      # under the Node 20 that .nvmrc pins, which is how #1465 turned the
-      # required lint check red on main until #1475 pinned it back to 17.x.
-      # Drop this entry when the repository moves to Node 22.
-      - dependency-name: 'dependency-cruiser'
-        versions: ['>=18']
+      # @babel/core 8 removed AssignmentPattern from the LVal alias, and
+      # babel-plugin-react-compiler 1.0.0 (still the newest release) checks a destructured
+      # default prop against it, so under Babel 8 the compiler silently skips every such
+      # component: #2040 landed it and 35 more renderer files lost memoisation, with the
+      # build green (react/react#36868). Drop this entry when a plugin release carries
+      # react/react#36956.
+      - dependency-name: '@babel/core'
+        versions: ['>=8']
+      # pdfjs-dist 6 depends on @napi-rs/canvas, which konva (a production dependency) links as
+      # its optional peer, so the bump adds a 30-35 MB native package to the shipped app and
+      # breaks build:notices (review of #2500). 5.6.205 stays the exact-pinned test reader under
+      # its audit exception. Drop this entry when a pdf.js release no longer brings the canvas in.
+      - dependency-name: 'pdfjs-dist'
+        versions: ['>=5.7']
       # vitest 5 (#1341) turned main red until #1387 migrated it; majors need a hand migration.
       - dependency-name: 'vitest'
         update-types: ['version-update:semver-major']

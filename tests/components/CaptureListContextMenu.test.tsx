@@ -22,7 +22,7 @@ vi.mock('@renderer/lib/notify', () => ({
 
 import { CaptureList } from '@renderer/components/captures/CaptureList'
 import { useAppStore } from '@renderer/stores/appStore'
-import { fakeBridge } from '../renderer/fakeBridge'
+import { fakeBridge, quietVpnWarning } from '../renderer/fakeBridge'
 
 function makeCapture(id: string, minutesAgo: number): Capture {
   const ts = new Date(Date.UTC(2026, 7, 1, 12, 0, 0) - minutesAgo * 60000).toISOString()
@@ -119,7 +119,8 @@ beforeEach(() => {
       duplicate
     },
     tags: { list: vi.fn(async () => TAGS), addToCaptures },
-    recapture: { enqueueCaptures }
+    recapture: { enqueueCaptures },
+    egress: quietVpnWarning()
   })
   useAppStore.setState({
     selectedCaptureId: null,
@@ -408,5 +409,103 @@ describe('capture row context menu, selection-aware (R20)', () => {
     // The next Escape, with no menu up, is the selection's again.
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(useAppStore.getState().selectedCaptureIds.size).toBe(0)
+  })
+})
+
+describe('capture row context menu, Recapture with Persona', () => {
+  const harbor = {
+    id: 'p-harbor',
+    label: 'Harbor Desk',
+    notes: '',
+    createdAt: '',
+    lastImportAt: null,
+    lastImportCount: null
+  }
+
+  function stubPersonas(list: (typeof harbor)[]) {
+    const { persona } = window.birdbrain
+    persona.list = vi.fn(async () => list)
+    persona.describe = vi.fn(async () => ({ count: 14, earliestExpiry: null }))
+  }
+
+  // The dialog opens once the menu has closed, so the row does not take focus back from it.
+  async function sendAsHarbor() {
+    fireEvent.click(await screen.findByTestId('context-menu-item-capture-recapture-persona'))
+    const dialog = await screen.findByTestId('recapture-persona-dialog')
+    fireEvent.click(await within(dialog).findByRole('radio', { name: /^Harbor Desk/ }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Recapture as Harbor Desk' }))
+    return dialog
+  }
+
+  it('offers no second Recapture while no Persona exists', async () => {
+    stubPersonas([])
+    renderList()
+    await waitFor(() => expect(window.birdbrain.persona.list).toHaveBeenCalled())
+    await openRowMenu(1)
+
+    expect(screen.getByTestId('context-menu-item-capture-recapture')).toBeTruthy()
+    expect(screen.queryByTestId('context-menu-item-capture-recapture-persona')).toBeNull()
+  })
+
+  it('recaptures the right-clicked row alone with the chosen Persona', async () => {
+    stubPersonas([harbor])
+    renderList()
+    await openRowMenu(1)
+    const dialog = await sendAsHarbor()
+
+    await waitFor(() =>
+      expect(enqueueCaptures).toHaveBeenCalledWith({
+        caseId: 'case1',
+        captureIds: ['cap-b'],
+        personaId: 'p-harbor'
+      })
+    )
+    expect(within(dialog).getByTestId('recapture-persona-subtitle').textContent).toBe(
+      'https://example.com/cap-b'
+    )
+  })
+
+  it('recaptures the whole selection with the chosen Persona and keeps it selected', async () => {
+    stubPersonas([harbor])
+    renderList()
+    const list = await rows()
+    check(list[0])
+    check(list[1])
+
+    fireEvent.contextMenu(list[1])
+    await screen.findByRole('menu')
+    const dialog = await sendAsHarbor()
+
+    await waitFor(() =>
+      expect(enqueueCaptures).toHaveBeenCalledWith({
+        caseId: 'case1',
+        captureIds: ['cap-a', 'cap-b'],
+        personaId: 'p-harbor'
+      })
+    )
+    expect(within(dialog).getByTestId('recapture-persona-subtitle').textContent).toBe(
+      '2 Captures · example.com'
+    )
+    expect(useAppStore.getState().selectedCaptureIds.size).toBe(2)
+  })
+
+  it('keeps the one-click Recapture free of a Persona, even on a Capture that carries one', async () => {
+    stubPersonas([harbor])
+    const { captures } = window.birdbrain
+    captures.list = vi.fn(async () =>
+      CAPTURES.map((capture) =>
+        capture.id === 'cap-b'
+          ? { ...capture, personaId: harbor.id, personaLabel: harbor.label }
+          : capture
+      )
+    )
+    renderList()
+    await openRowMenu(1)
+    await screen.findByTestId('context-menu-item-capture-recapture-persona')
+    fireEvent.click(screen.getByTestId('context-menu-item-capture-recapture'))
+
+    await waitFor(() => expect(enqueueCaptures).toHaveBeenCalledOnce())
+    expect(enqueueCaptures.mock.calls[0][0]).toEqual({ caseId: 'case1', captureIds: ['cap-b'] })
+    expect(enqueueCaptures.mock.calls[0][0]).not.toHaveProperty('personaId')
   })
 })

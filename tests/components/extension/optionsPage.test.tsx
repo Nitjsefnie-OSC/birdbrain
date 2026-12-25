@@ -46,11 +46,13 @@ function status(overrides: Partial<CaptureServerStatus> = {}): CaptureServerStat
 
 const createdTabs: string[] = []
 
-function stubChrome(): void {
+function stubChrome(
+  manifest: { version: string; version_name?: string } = { version: '1.2.3' }
+): void {
   vi.stubGlobal('chrome', {
     runtime: {
       lastError: undefined,
-      getManifest: () => ({ version: '1.2.3' })
+      getManifest: () => manifest
     },
     tabs: {
       create: ({ url }: { url: string }) => createdTabs.push(url)
@@ -87,7 +89,7 @@ afterEach(() => {
 })
 
 describe('extension options page', () => {
-  it('reads the token only after the status response that issues it', async () => {
+  it('reads the token only after the status response that supplies it', async () => {
     await renderPage()
 
     expect(await screen.findByText(MASK)).toBeTruthy()
@@ -152,7 +154,7 @@ describe('extension options page', () => {
     await renderPage()
 
     expect(await screen.findByText('Not issued yet')).toBeTruthy()
-    expect(screen.getByText(/The app issues one automatically on first contact/)).toBeTruthy()
+    expect(screen.getByText('Read from the app when this page connects.')).toBeTruthy()
   })
 
   it('renders a neutral state before the first status resolves', () => {
@@ -186,6 +188,13 @@ describe('extension options page', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Open Birdbrain settings' }))
 
     expect(createdTabs).toEqual(['birdbrain://settings'])
+  })
+
+  it('shows the full release string the build stamped into the manifest', async () => {
+    stubChrome({ version: '1.0.1.26', version_name: '1.0.1-beta.26' })
+    await renderPage()
+
+    expect(await screen.findByText(/v1\.0\.1-beta\.26$/)).toBeTruthy()
   })
 
   it('applies the app theme so the page does not fight the popup', async () => {

@@ -37,8 +37,12 @@ describe('DbTables accessible names (#1537)', () => {
     await screen.findByText('one')
 
     expect(screen.getByLabelText('Table').tagName).toBe('SELECT')
-    expect(screen.getByRole('button', { name: 'Previous page' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Next page' })).toBeTruthy()
+    // Icon-only outline buttons draw their edge in the control colour.
+    for (const name of ['Previous page', 'Next page']) {
+      const classes = screen.getByRole('button', { name }).className.split(/\s+/)
+      expect(classes).toContain('border-control')
+      expect(classes).not.toContain('border-border-strong')
+    }
     expect(screen.getByRole('button', { name: 'Edit row' })).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Delete row' })).toBeTruthy()
 
@@ -46,6 +50,50 @@ describe('DbTables accessible names (#1537)', () => {
     const dialog = screen.getByRole('dialog')
     expect(within(dialog).getByLabelText(/^id/).tagName).toBe('INPUT')
     expect(within(dialog).getByLabelText(/^value/)).toHaveProperty('value', 'one')
+  })
+})
+
+// #1069. The row controls show on a table with a column outside its key. Two such columns
+// reached selector_matches with match provenance; dbAdmin.test.ts pins that column shape.
+describe('DbTables row controls', () => {
+  const key = [
+    { name: 'selector_id', type: 'TEXT', pk: true },
+    { name: 'capture_id', type: 'TEXT', pk: true }
+  ]
+  const row = { selector_id: 'sel-1', capture_id: 'cap-1' }
+
+  it('offers edit and delete for the columns selector_matches has, with both provenance values in the editor', async () => {
+    const tableRows = vi.fn().mockResolvedValue({
+      rows: [{ ...row, matched_at: '2026-04-06T09:30:00.000Z', match_origin: 'rescan' }],
+      total: 1,
+      columns: [
+        ...key,
+        { name: 'matched_at', type: 'TEXT', pk: false },
+        { name: 'match_origin', type: 'TEXT', pk: false }
+      ]
+    })
+    fakeBridge({ db: { tableRows } })
+    renderTables()
+    await screen.findByText('rescan')
+
+    expect(screen.getByRole('button', { name: 'Delete row' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Edit row' }))
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByLabelText(/^match_origin/)).toHaveProperty('value', 'rescan')
+    expect(within(dialog).getByLabelText(/^matched_at/)).toHaveProperty(
+      'value',
+      '2026-04-06T09:30:00.000Z'
+    )
+  })
+
+  it('offers neither on a table whose every column is in its key', async () => {
+    const tableRows = vi.fn().mockResolvedValue({ rows: [row], total: 1, columns: key })
+    fakeBridge({ db: { tableRows } })
+    renderTables()
+    await screen.findByText('sel-1')
+
+    expect(screen.queryByRole('button', { name: 'Edit row' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Delete row' })).toBeNull()
   })
 })
 

@@ -11,7 +11,7 @@ import {
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { Readable } from 'stream'
-import { createHash } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 import { initStorage, ensureCaseDir, getStorageRoot } from '@main/services/storage'
 import { initDatabase, closeDatabase, getDb } from '@main/services/db/core'
 import { createCase } from '@main/services/db/caseRepo'
@@ -22,7 +22,8 @@ import {
   initManifest,
   verifyManifestChain,
   appendManifestEntry,
-  getManifestHead
+  getManifestHead,
+  type ManifestImportEntry
 } from '@main/services/manifest'
 import * as manifestModule from '@main/services/manifest'
 import { createCaptureStore, StagedRestoreError } from '@main/services/captureStore'
@@ -30,13 +31,32 @@ import type { CaptureStore } from '@main/services/captureStore'
 import type { BatchDeleteOutcome } from '@shared/ipc'
 import type { Capture } from '@shared/types'
 import { buildSyntheticToken } from '../../helpers/timestampFixtures'
+import { memberChainPath } from '../../../src/packages/evidence-package-layout/index'
 import { appendFutureEntry } from '../../helpers/futureManifestEntry'
 import {
+  ENGINE_BOUND_TLS,
+  ENGINE_FILES,
+  ENGINE_HASHES,
+  ENGINE_INVENTORY
+} from '../../helpers/captureEnginePackage'
+import {
+  ENGINE_ENTRY_FIELDS,
+  ENGINE_ENTRY_FIELDS_WITHOUT_FILES,
+  seedEngineCapture
+} from '../../helpers/captureEngineCapture'
+import { BoundTlsSchema, CaptureInventorySchema, ManifestEntrySchema } from '@shared/schemas'
+import { canonicalStringify } from '@shared/verify'
+import {
+  acquiredIds,
+  confirmedIdResolver,
   createCaptureLifecycle,
   BatchCrossCaseError,
+  UnconfirmedExhibitIdError,
   verifyCapture
 } from '@main/services/captureLifecycle'
 import type { AdmissionRequest } from '@main/services/captureLifecycle'
+import { createTimestampWorker } from '@main/services/timestampWorker'
+import { OperatorNameRequiredError } from '@main/services/operatorName'
 import { createSessionService } from '@main/services/session'
 import type { SessionService } from '@main/services/session'
 import { setAutoCapturePolicy, updateCase } from '@main/services/db/caseRepo'
@@ -251,6 +271,178 @@ describe('createCaptureLifecycle.ingest', () => {
     expect('headers' in captureEntry).toBe(false)
     expect(capture.id).toBeTruthy()
     expect(verifyManifestChain(join(tempDir, 'captures', caseId)).valid).toBe(true)
+  })
+
+  it('signs the inventory and Scroll-to-load record it is given, at schema 6, and mirrors both', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    const { inventory, scrollToLoad } = ENGINE_ENTRY_FIELDS_WITHOUT_FILES
+    const { capture } = await lifecycle.ingest(
+      buildIngestParams(caseId, Buffer.from('mhtml-body'), {
+        screenshot: Buffer.from('PNG-screenshot-bytes'),
+        method: 'background',
+        inventory,
+        scrollToLoad
+      })
+    )
+
+    const lines = readFileSync(join(tempDir, 'captures', caseId, 'manifest.jsonl'), 'utf-8')
+      .split('\n')
+      .filter((l) => l.trim().length > 0)
+    const captureEntry = JSON.parse(lines[lines.length - 1])
+    expect(captureEntry).toMatchObject({ inventory, scrollToLoad, schemaVersion: 6 })
+    expect(ManifestEntrySchema.safeParse(captureEntry).success).toBe(true)
+    const row = getCapture(capture.id)!
+    expect(row.inventory).toEqual(inventory)
+    expect(row.scrollToLoad).toEqual(scrollToLoad)
+    expect(verifyManifestChain(join(tempDir, 'captures', caseId)).valid).toBe(true)
+  })
+
+  // Step 9 of docs/plans/2026-10-10-capture-engine-first-slice.md.
+  it('stores the Transaction Record under the id it is given, signs its hash and Bound TLS Details, and mirrors them', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    const inventory = CaptureInventorySchema.parse({
+      ...ENGINE_INVENTORY,
+      pdf: { present: false, reason: 'not-taken' }
+    })
+    const boundTls = BoundTlsSchema.parse(ENGINE_BOUND_TLS)
+    const { capture } = await lifecycle.ingest(
+      buildIngestParams(caseId, Buffer.from('mhtml-body'), {
+        captureId: 'named-by-the-render',
+        screenshot: Buffer.from('PNG-screenshot-bytes'),
+        method: 'background',
+        inventory,
+        scrollToLoad: ENGINE_ENTRY_FIELDS.scrollToLoad,
+        transactionRecord: ENGINE_FILES.transactionRecord,
+        boundTls
+      })
+    )
+
+    expect(capture.id).toBe('named-by-the-render')
+    const lines = readFileSync(join(tempDir, 'captures', caseId, 'manifest.jsonl'), 'utf-8')
+      .split('\n')
+      .filter((l) => l.trim().length > 0)
+    const captureEntry = JSON.parse(lines[lines.length - 1])
+    const parsed = ManifestEntrySchema.safeParse(captureEntry)
+    expect(parsed.success ? [] : parsed.error.issues).toEqual([])
+    expect(captureEntry).toMatchObject({
+      captureId: 'named-by-the-render',
+      transactionRecordHash: ENGINE_HASHES.transactionRecord,
+      boundTls,
+      schemaVersion: 6
+    })
+    expect(
+      readFileSync(join(tempDir, 'captures', caseId, 'named-by-the-render.warc.gz')).equals(
+        ENGINE_FILES.transactionRecord
+      )
+    ).toBe(true)
+    const row = getCapture(capture.id)!
+    expect(row.transactionRecordHash).toBe(ENGINE_HASHES.transactionRecord)
+    expect(row.boundTls).toEqual(boundTls)
+    expect(row.boundTlsAbsent).toBeUndefined()
+    await expect(lifecycle.verify(capture.id)).resolves.toMatchObject({ status: 'verified' })
+  })
+
+  // Step 10 of docs/plans/2026-10-10-capture-engine-first-slice.md.
+  it('stores the PDF under the Capture id, signs its hash, and mirrors it', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    const inventory = CaptureInventorySchema.parse({
+      ...ENGINE_INVENTORY,
+      transactionRecord: { present: false, reason: 'failed' }
+    })
+    const { capture } = await lifecycle.ingest(
+      buildIngestParams(caseId, Buffer.from('mhtml-body'), {
+        captureId: 'printed-by-the-render',
+        screenshot: Buffer.from('PNG-screenshot-bytes'),
+        method: 'background',
+        inventory,
+        scrollToLoad: ENGINE_ENTRY_FIELDS.scrollToLoad,
+        boundTlsAbsent: 'not-recorded',
+        pdf: ENGINE_FILES.pdf
+      })
+    )
+
+    const lines = readFileSync(join(tempDir, 'captures', caseId, 'manifest.jsonl'), 'utf-8')
+      .split('\n')
+      .filter((l) => l.trim().length > 0)
+    const captureEntry = JSON.parse(lines[lines.length - 1])
+    const parsed = ManifestEntrySchema.safeParse(captureEntry)
+    expect(parsed.success ? [] : parsed.error.issues).toEqual([])
+    expect(captureEntry).toMatchObject({
+      captureId: 'printed-by-the-render',
+      pdfHash: ENGINE_HASHES.pdf,
+      inventory: { pdf: { present: true, afterCollection: true } },
+      schemaVersion: 6
+    })
+    expect(captureEntry).not.toHaveProperty('transactionRecordHash')
+    expect(
+      readFileSync(join(tempDir, 'captures', caseId, 'printed-by-the-render.pdf')).equals(
+        ENGINE_FILES.pdf
+      )
+    ).toBe(true)
+    expect(getCapture(capture.id)!.pdfHash).toBe(ENGINE_HASHES.pdf)
+    await expect(lifecycle.verify(capture.id)).resolves.toMatchObject({ status: 'verified' })
+  })
+
+  // Finding 6 of the review of #2000: ingest signed what it was given, so a pair the strict
+  // schema refuses reached the chain and broke it.
+  it('refuses, and writes nothing, an entry the strict schema refuses, before signing it', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    const manifestPath = join(tempDir, 'captures', caseId, 'manifest.jsonl')
+    const before = existsSync(manifestPath) ? readFileSync(manifestPath, 'utf-8') : ''
+    // A PDF the inventory says is absent: `pdfHash` without `inventory.pdf.present`.
+    const inventory = CaptureInventorySchema.parse({
+      ...ENGINE_INVENTORY,
+      transactionRecord: { present: false, reason: 'failed' },
+      pdf: { present: false, reason: 'failed' }
+    })
+    await expect(
+      lifecycle.ingest(
+        buildIngestParams(caseId, Buffer.from('mhtml-body'), {
+          captureId: 'mismatched',
+          screenshot: Buffer.from('PNG-screenshot-bytes'),
+          method: 'background',
+          inventory,
+          scrollToLoad: ENGINE_ENTRY_FIELDS.scrollToLoad,
+          boundTlsAbsent: 'not-recorded',
+          pdf: ENGINE_FILES.pdf
+        })
+      )
+    ).rejects.toThrow(/The capture entry fails the strict schema, so it was not signed: pdfHash/)
+    expect(existsSync(manifestPath) ? readFileSync(manifestPath, 'utf-8') : '').toBe(before)
+    expect(getCapture('mismatched')).toBeUndefined()
+    for (const type of ['mhtml', 'png', 'pdf', 'txt']) {
+      expect(existsSync(join(tempDir, 'captures', caseId, `mismatched.${type}`)), type).toBe(false)
+    }
+  })
+
+  it('writes no PDF file and signs no hash when given no PDF', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    const { capture } = await lifecycle.ingest(
+      buildIngestParams(caseId, Buffer.from('mhtml-body'), { captureId: 'not-printed' })
+    )
+    expect(existsSync(join(tempDir, 'captures', caseId, 'not-printed.pdf'))).toBe(false)
+    expect(getCapture(capture.id)!.pdfHash).toBeUndefined()
+    const lines = readFileSync(join(tempDir, 'captures', caseId, 'manifest.jsonl'), 'utf-8')
+      .split('\n')
+      .filter((l) => l.trim().length > 0)
+    expect(JSON.parse(lines[lines.length - 1])).not.toHaveProperty('pdfHash')
+  })
+
+  it('OMITS the inventory and Scroll-to-load record when given neither, below schema 6', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    const { capture } = await lifecycle.ingest(buildIngestParams(caseId, Buffer.from('mhtml-body')))
+
+    const lines = readFileSync(join(tempDir, 'captures', caseId, 'manifest.jsonl'), 'utf-8')
+      .split('\n')
+      .filter((l) => l.trim().length > 0)
+    const captureEntry = JSON.parse(lines[lines.length - 1])
+    expect('inventory' in captureEntry).toBe(false)
+    expect('scrollToLoad' in captureEntry).toBe(false)
+    expect(captureEntry.schemaVersion).toBeLessThan(6)
+    const row = getDb()
+      .prepare('SELECT inventory, scroll_to_load FROM captures WHERE id = ?')
+      .get(capture.id)
+    expect(row).toEqual({ inventory: null, scroll_to_load: null })
   })
 
   it('anchors the HTTP status in the manifest body and mirrors it on the row (#797)', async () => {
@@ -1284,18 +1476,6 @@ describe('createCaptureLifecycle.delete', () => {
     expect(verifyManifestChain(caseDir).valid).toBe(true)
   })
 
-  it('signs a renamed import under the row id when its id map fails its anchor', async () => {
-    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
-    const { row, caseDir } = await renamedImport(lifecycle)
-    const mapPath = join(caseDir, IMPORT_ID_MAP_FILENAME)
-    writeFileSync(mapPath, readFileSync(mapPath, 'utf-8').replace('{', '{"edited":true,'))
-
-    expect(await lifecycle.delete(row.id)).toBe(true)
-
-    const lines = readFileSync(join(caseDir, 'manifest.jsonl'), 'utf-8').split('\n')
-    expect(JSON.parse(lines.filter(Boolean).at(-1)!)).toMatchObject({ captureId: row.id })
-  })
-
   function manifestLines(caseDir: string): Record<string, unknown>[] {
     return readFileSync(join(caseDir, 'manifest.jsonl'), 'utf-8')
       .split('\n')
@@ -1303,9 +1483,71 @@ describe('createCaptureLifecycle.delete', () => {
       .map((line) => JSON.parse(line))
   }
 
-  it('signs under the row id when the entry at its index is not a capture entry', async () => {
+  // ADR-0059, rule 2: no `deletion` entry names a Capture by an id no signed record confirms.
+  // The Capture stays, with its row, its files and the chain as they were.
+  async function expectRefused(
+    lifecycle: ReturnType<typeof createCaptureLifecycle>,
+    row: Capture,
+    caseDir: string
+  ): Promise<void> {
+    const before = readFileSync(join(caseDir, 'manifest.jsonl'))
+    await expect(lifecycle.delete(row.id)).rejects.toEqual(new UnconfirmedExhibitIdError(row.id))
+    expect(readFileSync(join(caseDir, 'manifest.jsonl'))).toEqual(before)
+    expect(getCapture(row.id)).toBeDefined()
+    expect(existsSync(join(getStorageRoot(), row.mhtmlPath!))).toBe(true)
+  }
+
+  it.each([
+    ['deleted', (path: string): void => rmSync(path)],
+    [
+      'edited so it no longer matches its anchor',
+      (path: string): void =>
+        writeFileSync(path, readFileSync(path, 'utf-8').replace('{', '{"edited":true,'))
+    ]
+  ])('refuses to delete a renamed import when its id map is %s', async (_label, damage) => {
     const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
     const { row, caseDir } = await renamedImport(lifecycle)
+    damage(join(caseDir, IMPORT_ID_MAP_FILENAME))
+
+    await expectRefused(lifecycle, row, caseDir)
+  })
+
+  // Only a `capture` or `exhibit` entry acquires an id: an earlier deletion naming the row id,
+  // as a build before this one signed, confirms nothing.
+  it('refuses when only an earlier deletion names the row id', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    const { row, caseDir } = await renamedImport(lifecycle)
+    rmSync(join(caseDir, IMPORT_ID_MAP_FILENAME))
+    appendManifestEntry(caseDir, {
+      type: 'deletion',
+      captureId: row.id,
+      caseId: row.caseId,
+      timestamp: '2026-04-06T12:00:00.000Z',
+      contentHash: row.hash,
+      operatorId: 'op-1',
+      operatorName: 'Test Operator',
+      toolVersion: '0.1.0'
+    })
+    expect(verifyManifestChain(caseDir).valid).toBe(true)
+
+    await expectRefused(lifecycle, row, caseDir)
+  })
+
+  // A member chain that fails while the local Manifest verifies does not bring rule 6 into play.
+  it('refuses when a member chain fails and the local Manifest verifies', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    const { row, caseDir } = await renamedImport(lifecycle)
+    rmSync(join(caseDir, IMPORT_ID_MAP_FILENAME))
+    writeFileSync(join(caseDir, memberChainPath(randomUUID())), '{"not":"an entry"}\n')
+    expect(verifyManifestChain(caseDir).valid).toBe(true)
+
+    await expectRefused(lifecycle, row, caseDir)
+  })
+
+  // The stored index is editable; the anchored id map, not the index, confirms the rename.
+  it('signs a renamed import under its confirmed id when its index lands on another entry', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    const { signed, row, caseDir } = await renamedImport(lifecycle)
     const importEntry = manifestLines(caseDir).find((entry) => entry.type === 'import')!
     getDb()
       .prepare('UPDATE captures SET manifest_index = ? WHERE id = ?')
@@ -1313,23 +1555,34 @@ describe('createCaptureLifecycle.delete', () => {
 
     expect(await lifecycle.delete(row.id)).toBe(true)
 
-    expect(manifestLines(caseDir).at(-1)).toMatchObject({ type: 'deletion', captureId: row.id })
+    expect(manifestLines(caseDir).at(-1)).toMatchObject({
+      type: 'deletion',
+      captureId: signed.id
+    })
   })
 
-  it('signs a renamed import under the row id when its chain does not verify', async () => {
-    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
-    const { row, caseDir } = await renamedImport(lifecycle)
-    const path = join(caseDir, 'manifest.jsonl')
-    const tampered = manifestLines(caseDir).map((entry) =>
-      entry.type === 'capture' ? { ...entry, url: 'https://tampered.example' } : entry
-    )
-    writeFileSync(path, tampered.map((entry) => JSON.stringify(entry)).join('\n') + '\n')
-    expect(verifyManifestChain(caseDir).valid).toBe(false)
+  // ADR-0059, rule 6: a delete on a Case whose local Manifest does not verify signs the row id.
+  it.each([
+    ['present', (): void => {}],
+    ['deleted', (caseDir: string): void => rmSync(join(caseDir, IMPORT_ID_MAP_FILENAME))]
+  ])(
+    'signs a renamed import under the row id when its chain does not verify and its id map is %s',
+    async (_label, damage) => {
+      const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+      const { row, caseDir } = await renamedImport(lifecycle)
+      damage(caseDir)
+      const path = join(caseDir, 'manifest.jsonl')
+      const tampered = manifestLines(caseDir).map((entry) =>
+        entry.type === 'capture' ? { ...entry, url: 'https://tampered.example' } : entry
+      )
+      writeFileSync(path, tampered.map((entry) => JSON.stringify(entry)).join('\n') + '\n')
+      expect(verifyManifestChain(caseDir).valid).toBe(false)
 
-    expect(await lifecycle.delete(row.id)).toBe(true)
+      expect(await lifecycle.delete(row.id)).toBe(true)
 
-    expect(manifestLines(caseDir).at(-1)).toMatchObject({ type: 'deletion', captureId: row.id })
-  })
+      expect(manifestLines(caseDir).at(-1)).toMatchObject({ type: 'deletion', captureId: row.id })
+    }
+  )
 
   it('verifies the chain once for a renamed delete', async () => {
     const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
@@ -1457,9 +1710,10 @@ describe('createCaptureLifecycle.deleteMany (#394)', () => {
     }
   })
 
-  // #1815: the id each `deletion` entry names comes from one verified read
-  // per batch, and a Case with no import id map reads no chain at all.
-  it('reads no chain for a native batch', async () => {
+  // #1815: the id each `deletion` entry names comes from one read per batch.
+  // A native row's own id is acquired by its own entry, read from the raw
+  // lines once, so a native batch verifies no chain.
+  it('verifies no chain for a native batch', async () => {
     const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
     const captures = await ingestN(lifecycle, 3)
     const chainReads = vi.spyOn(manifestModule, 'readCaseChains')
@@ -1472,7 +1726,42 @@ describe('createCaptureLifecycle.deleteMany (#394)', () => {
 
     expect(deletedIds).toEqual(captures.map(({ id }) => id))
     expect(chainReads).not.toHaveBeenCalled()
-    expect(wholeReads).not.toHaveBeenCalled()
+    expect(wholeReads).toHaveBeenCalledTimes(1)
+  })
+
+  // ADR-0059, rule 2: a batch refuses each renamed Capture no signed record confirms, as an
+  // outcome, and goes on to the rest.
+  it('refuses the renamed Captures of a batch whose id map is gone and deletes the others', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    await ingestN(lifecycle, 2)
+    const archive = join(tempDir, 'renamed.birdbrain')
+    await exportCaseArchive(caseId, archive)
+    const { newCaseId } = await importCaseArchive(archive)
+    const newDir = join(tempDir, 'captures', newCaseId)
+    rmSync(join(newDir, IMPORT_ID_MAP_FILENAME))
+    const renamed = listCaptures(newCaseId)
+    const { capture: native } = await lifecycle.ingest(
+      buildIngestParams(newCaseId, Buffer.from('native after the import'))
+    )
+    const ids = [...renamed.map(({ id }) => id), native.id]
+    const baseIndex = getManifestHead(newDir).nextIndex
+
+    const result = await lifecycle.deleteMany(newCaseId, ids)
+
+    expect(result.outcomes).toEqual([
+      ...renamed.map(({ id }) => ({ captureId: id, status: 'rejected', reason: 'unconfirmed_id' })),
+      { captureId: native.id, status: 'deleted' }
+    ])
+    expect(result.deletedIds).toEqual([native.id])
+    expect(result.failedIds).toEqual([])
+    expect(result.manifest).toEqual({ baseIndex, committedEntries: 1 })
+    const deletions = readFileSync(join(newDir, 'manifest.jsonl'), 'utf-8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.type === 'deletion')
+    expect(deletions.map(({ captureId }) => captureId)).toEqual([native.id])
+    for (const { id } of renamed) expect(getCapture(id)).toBeDefined()
   })
 
   it('verifies the chain once for a batch of renamed Captures', async () => {
@@ -1841,6 +2130,84 @@ describe('createCaptureLifecycle.deleteMany (#394)', () => {
     expect(verifyManifestChain(caseDir).valid).toBe(true)
   })
 
+  // #639: a timestamp worker whose TSA answer arrives mid-batch. The token is released from inside
+  // the first item's staging, after the batch's first deletion entry is on disk; without the
+  // shared slot the worker's entry lands between two of the batch's entries.
+  describe('with the timestamp worker answering mid-batch (#639)', () => {
+    function workerReleasedMidBatch(): {
+      worker: ReturnType<typeof createTimestampWorker>
+      store: CaptureStore
+    } {
+      let release: () => void = () => {}
+      const answered = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const worker = createTimestampWorker({
+        requestToken: async (contentHash) => {
+          await answered
+          return buildSyntheticToken({ contentHash, genTime: new Date('2026-05-30T09:05:00Z') })
+        }
+      })
+      const real = createCaptureStore({ getRoot: getStorageRoot })
+      let staged = 0
+      const store: CaptureStore = {
+        ...real,
+        stageArtifacts: (cid, capId, names) => {
+          if (++staged === 1) release()
+          real.stageArtifacts(cid, capId, names)
+        }
+      }
+      return { worker, store }
+    }
+
+    it("appends the worker's entry after the batch's last entry, and both finish", async () => {
+      const probe = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+      const caps = await ingestN(probe, 4)
+      const batchIds = caps.slice(0, 3).map(({ id }) => id)
+      const { worker, store } = workerReleasedMidBatch()
+      const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub, store })
+
+      const stamping = worker.stampCapture(caps[3].id)
+      const [stamped, batch] = await Promise.all([stamping, lifecycle.deleteMany(caseId, batchIds)])
+
+      expect(stamped).toBe(true)
+      expect(batch.manifest).toEqual({ baseIndex: 4, committedEntries: 3 })
+      const tail = manifestEntries().slice(4)
+      expect(tail.map(({ type }) => type)).toEqual([
+        'deletion',
+        'deletion',
+        'deletion',
+        'timestamp'
+      ])
+      expect(tail.slice(0, 3).map(({ captureId }) => captureId)).toEqual(batchIds)
+      expect(verifyManifestChain(caseDir).valid).toBe(true)
+      expect(getCapture(caps[3].id)?.trustedTimeStatus).toBe('rfc3161')
+    })
+
+    it('appends no stamp for a Capture the batch it waited behind deleted', async () => {
+      const probe = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+      const caps = await ingestN(probe, 2)
+      const ids = caps.map(({ id }) => id)
+      const { worker, store } = workerReleasedMidBatch()
+      const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub, store })
+
+      const [stamped, batch] = await Promise.all([
+        worker.stampCapture(ids[1]),
+        lifecycle.deleteMany(caseId, ids)
+      ])
+
+      expect(stamped).toBe(false)
+      expect(batch.deletedIds).toEqual(ids)
+      expect(manifestEntries().map(({ type }) => type)).toEqual([
+        'capture',
+        'capture',
+        'deletion',
+        'deletion'
+      ])
+      expect(verifyManifestChain(caseDir).valid).toBe(true)
+    })
+  })
+
   it('single delete still surfaces an unlink fault as a throw, with the entry rolled back (#394 hoist keeps delete() semantics)', async () => {
     const probe = createCaptureLifecycle({ selectorLifecycle: selectorStub })
     const [cap] = await ingestN(probe, 1)
@@ -2178,6 +2545,130 @@ describe('createCaptureLifecycle.deleteMany (#394)', () => {
   })
 })
 
+// Known-answer test for the refused deletion (X47, #1332): with no operator name, a delete
+// signs nothing and removes nothing, and once a name is saved the same delete signs under it.
+describe('createCaptureLifecycle deletion without an operator name (X47)', () => {
+  let tempDir: string
+  let caseId: string
+  let caseDir: string
+  let selectorStub: SelectorLifecycle
+
+  beforeEach(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'birdbrain-lifecycle-unnamed-'))
+    initStorage(join(tempDir, 'captures'))
+    await initDatabase(':memory:')
+    initSettings(tempDir)
+    updateSettings({ operatorName: 'Test Operator' })
+    resetInstallationId()
+    initInstallationId(tempDir)
+    caseId = createCase({ name: 'Unnamed' }).id
+    ensureCaseDir(caseId)
+    caseDir = join(tempDir, 'captures', caseId)
+    initManifest(caseDir)
+    selectorStub = { runActiveSelectorsForCapture: vi.fn() } as unknown as SelectorLifecycle
+  })
+
+  afterEach(() => {
+    closeDatabase()
+    resetInstallationId()
+    rmSync(tempDir, { recursive: true, force: true })
+    vi.restoreAllMocks()
+  })
+
+  function chainBytes(): string {
+    return readFileSync(join(caseDir, 'manifest.jsonl'), 'utf-8')
+  }
+
+  async function ingestOne(
+    lifecycle: ReturnType<typeof createCaptureLifecycle>,
+    n: number
+  ): Promise<Capture> {
+    const { capture } = await lifecycle.ingest(
+      buildIngestParams(caseId, Buffer.from(`unnamed-body-${n}`), {
+        url: `https://example.com/unnamed-${n}`
+      })
+    )
+    return capture
+  }
+
+  for (const blank of ['', '   ']) {
+    it(`deleteMany refuses with operator_name_required and appends nothing (${JSON.stringify(blank)})`, async () => {
+      const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+      const a = await ingestOne(lifecycle, 1)
+      const b = await ingestOne(lifecycle, 2)
+      updateSettings({ operatorName: blank })
+      const before = chainBytes()
+
+      const result = await lifecycle.deleteMany(caseId, [a.id, b.id])
+
+      expect(result.outcomes).toEqual([
+        { captureId: a.id, status: 'rejected', reason: 'operator_name_required' },
+        { captureId: b.id, status: 'rejected', reason: 'operator_name_required' }
+      ])
+      expect(result.deletedIds).toEqual([])
+      expect(result.failedIds).toEqual([])
+      expect(result.manifest.committedEntries).toBe(0)
+      expect(chainBytes()).toBe(before)
+      for (const capture of [a, b]) {
+        expect(getCapture(capture.id)).toBeDefined()
+        expect(existsSync(join(getStorageRoot(), capture.mhtmlPath!))).toBe(true)
+      }
+    })
+
+    it(`delete refuses with OperatorNameRequiredError and appends nothing (${JSON.stringify(blank)})`, async () => {
+      const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+      const a = await ingestOne(lifecycle, 1)
+      updateSettings({ operatorName: blank })
+      const before = chainBytes()
+
+      await expect(lifecycle.delete(a.id)).rejects.toBeInstanceOf(OperatorNameRequiredError)
+
+      expect(chainBytes()).toBe(before)
+      expect(getCapture(a.id)).toBeDefined()
+      expect(existsSync(join(getStorageRoot(), a.mhtmlPath!))).toBe(true)
+    })
+  }
+
+  it('signs the deletion under the name once one is saved, trimmed as ingest trims it', async () => {
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+    const a = await ingestOne(lifecycle, 1)
+    const b = await ingestOne(lifecycle, 2)
+    updateSettings({ operatorName: '' })
+    await expect(lifecycle.delete(a.id)).rejects.toBeInstanceOf(OperatorNameRequiredError)
+
+    updateSettings({ operatorName: '  Saved Operator  ' })
+    expect(await lifecycle.delete(a.id)).toBe(true)
+    const batch = await lifecycle.deleteMany(caseId, [b.id])
+
+    expect(batch.deletedIds).toEqual([b.id])
+    const deletions = chainBytes()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.type === 'deletion')
+    expect(deletions.map((entry) => [entry.captureId, entry.operatorName])).toEqual([
+      [a.id, 'Saved Operator'],
+      [b.id, 'Saved Operator']
+    ])
+    expect(verifyManifestChain(caseDir).valid).toBe(true)
+  })
+
+  it('still removes a legacy html capture, which signs no entry', async () => {
+    const legacy = insertCapture({
+      caseId,
+      url: 'https://legacy.example.com',
+      title: 'Legacy',
+      hash: 'y'.repeat(64),
+      timestamp: '2026-04-05T12:00:00.000Z'
+    })
+    updateSettings({ operatorName: '' })
+    const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+
+    expect(await lifecycle.delete(legacy.id)).toBe(true)
+    expect(getCapture(legacy.id)).toBeUndefined()
+  })
+})
+
 describe('createCaptureLifecycle.verify', () => {
   let tempDir: string
   let caseId: string
@@ -2481,6 +2972,80 @@ describe('createCaptureLifecycle.verify', () => {
     )
   })
 
+  // The capture engine's two files are bound to the signed entry as the
+  // screenshot is: a changed file is tampered, an absent one missing (#1661).
+  describe('the Transaction Record and the PDF', () => {
+    const ENGINE_ID = 'engine-capture'
+    const cases = [
+      {
+        type: 'warc.gz',
+        label: 'Transaction Record',
+        column: 'transaction_record_hash',
+        hash: ENGINE_HASHES.transactionRecord
+      },
+      { type: 'pdf', label: 'PDF', column: 'pdf_hash', hash: ENGINE_HASHES.pdf }
+    ] as const
+
+    async function seeded(): Promise<Capture> {
+      const store = createCaptureStore({ getRoot: getStorageRoot })
+      const caseDir = join(getStorageRoot(), caseId)
+      return seedEngineCapture({ caseDir, caseId, captureId: ENGINE_ID, store })
+    }
+    const pathOf = (type: string): string => join(getStorageRoot(), caseId, `${ENGINE_ID}.${type}`)
+
+    it('verifies a Capture whose files match the hashes its entry signs', async () => {
+      const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+      await seeded()
+      await expect(lifecycle.verify(ENGINE_ID)).resolves.toMatchObject({ status: 'verified' })
+    })
+
+    it('streams both files instead of reading either whole', async () => {
+      const real = createCaptureStore({ getRoot: getStorageRoot })
+      const store: CaptureStore = {
+        ...real,
+        readArtifact: (c, id, type) => {
+          if (type === 'warc.gz' || type === 'pdf') throw new Error(`read ${type} whole`)
+          return real.readArtifact(c, id, type)
+        }
+      }
+      const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub, store })
+      await seeded()
+      await expect(lifecycle.verify(ENGINE_ID)).resolves.toMatchObject({ status: 'verified' })
+    })
+
+    it.each(cases)(
+      'reports a changed $label as tampered, even when the row agrees with it',
+      async ({ type, label, column, hash }) => {
+        const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+        await seeded()
+        const altered = Buffer.from(`altered ${label}`)
+        writeFileSync(pathOf(type), altered)
+        const alteredHash = createHash('sha256').update(altered).digest('hex')
+        getDb()
+          .prepare(`UPDATE captures SET ${column} = ? WHERE id = ?`)
+          .run(alteredHash, ENGINE_ID)
+
+        const result = await lifecycle.verify(ENGINE_ID)
+
+        expect(result.status).toBe('tampered')
+        expect(result.reason).toBe(`${label} hash mismatch: expected ${hash}, got ${alteredHash}`)
+      }
+    )
+
+    it.each(cases)('reports an absent $label as missing', async ({ type, label, hash }) => {
+      const lifecycle = createCaptureLifecycle({ selectorLifecycle: selectorStub })
+      await seeded()
+      rmSync(pathOf(type))
+
+      const result = await lifecycle.verify(ENGINE_ID)
+
+      expect(result.status).toBe('missing')
+      expect(result.reason).toBe(`${label} missing: expected ${hash.slice(0, 12)}...`)
+      expect(result.chainValid).toBe(true)
+      expect(getCapture(ENGINE_ID)?.lastVerifiedStatus).toBe('missing')
+    })
+  })
+
   it('FAILS verify when the capture is truncated out of the manifest chain (#X-2)', async () => {
     const { readFileSync, writeFileSync } = await import('fs')
     const { MANIFEST_FILENAME } = await import('@shared/constants')
@@ -2582,5 +3147,80 @@ describe('createCaptureLifecycle.verify', () => {
     expect(stored?.screenshotHash).toBeUndefined()
     expect(stored?.textHash).toBeUndefined()
     expect((await lifecycle.verify(capture.id)).status).toBe('verified')
+  })
+})
+
+// ADR-0059, rule 1, on a Case no import created: a row's own id is confirmed when a `capture` or
+// `exhibit` entry of any of the Case's chains acquired it, and by nothing else. The member and
+// lineage chains are read only when the local Manifest does not answer.
+describe('confirmedIdResolver', () => {
+  const row = { id: 'row', caseId: 'case' }
+  const custody = { entries: [], imports: [] }
+
+  it.each([
+    ['the local Manifest acquired it', ['row'], [], 'row'],
+    ['a member or lineage chain acquired it', [], ['row'], 'row'],
+    ['no chain acquired it', ['other'], ['another'], undefined]
+  ])('answers when %s', (_label, local, others, expected) => {
+    const confirmed = confirmedIdResolver('/nowhere', () => custody, {
+      local: new Set(local),
+      others: () => new Set(others)
+    })
+    expect(confirmed(row)).toBe(expected)
+  })
+
+  it('reads the other chains only when the local Manifest does not answer', () => {
+    const others = vi.fn(() => new Set<string>())
+    const confirmed = confirmedIdResolver('/nowhere', () => custody, {
+      local: new Set(['row']),
+      others
+    })
+    expect(confirmed(row)).toBe('row')
+    expect(others).not.toHaveBeenCalled()
+  })
+
+  it('confirms an acquired own id on a Case whose local Manifest does not verify', () => {
+    const confirmed = confirmedIdResolver('/nowhere', () => undefined, {
+      local: new Set(),
+      others: () => new Set(['row'])
+    })
+    expect(confirmed(row)).toBe('row')
+    expect(confirmed({ id: 'renamed', caseId: 'case' })).toBeUndefined()
+  })
+
+  // Rule 1 accepts the one Chain Id the anchored id map renames to a row. Two leave the row
+  // unconfirmed, whichever chains acquired them and whether or not one acquired the row's own id.
+  it('confirms one id the anchored map renames to the row, and none when it renames two', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bb-resolver-'))
+    try {
+      const map = { sourceCaseId: 'source', caseId: 'case', remapped: { a: 'row', b: 'row' } }
+      writeFileSync(join(dir, IMPORT_ID_MAP_FILENAME), canonicalStringify(map))
+      const idMapSha256 = createHash('sha256').update(canonicalStringify(map)).digest('hex')
+      // Only the fields `readAnchoredIdMap` reads of the import that anchored the map.
+      const imports = [{ caseId: 'case', idMapSha256 }] as unknown as ManifestImportEntry[]
+      const resolver = (local: string[], others: string[]) =>
+        confirmedIdResolver(dir, () => ({ entries: [], imports }), {
+          local: new Set(local),
+          others: () => new Set(others)
+        })
+
+      expect(resolver(['a'], [])(row)).toBe('a')
+      expect(resolver([], ['b'])(row)).toBe('b')
+      expect(resolver(['a'], ['b', 'row'])(row)).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('counts only capture and exhibit entries as acquiring an id', () => {
+    expect([
+      ...acquiredIds([
+        { type: 'capture', captureId: 'a' },
+        { type: 'exhibit', exhibitId: 'b' },
+        { type: 'deletion', captureId: 'c' },
+        { type: 'derivation', parentExhibitId: 'd' },
+        { type: 'renumber', assignments: [{ exhibitId: 'e' }] }
+      ])
+    ]).toEqual(['a', 'b'])
   })
 })

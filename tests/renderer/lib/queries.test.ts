@@ -3,10 +3,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createElement, type ReactNode } from 'react'
 import { act, renderHook } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { queryKeys } from '@renderer/lib/api/keys'
+import { casesQueryOptions, caseQueryOptions, useCasesMutations } from '@renderer/lib/api/cases'
 import {
-  queryKeys,
-  casesQueryOptions,
-  caseQueryOptions,
   capturesQueryOptions,
   captureCountsQueryOptions,
   captureContentQueryOptions,
@@ -15,36 +14,44 @@ import {
   captureMatchingSelectorsQueryOptions,
   captureFavoritesQueryOptions,
   searchQueryOptions,
+  useCapturesMutations
+} from '@renderer/lib/api/captures'
+import {
   tagsQueryOptions,
   tagsForCaptureQueryOptions,
   tagCountForCaseQueryOptions,
   tagUsageCountsForCaseQueryOptions,
+  useTagsMutations
+} from '@renderer/lib/api/tags'
+import {
   selectorsQueryOptions,
   selectorMatchCountsQueryOptions,
   selectorCoverageQueryOptions,
+  useSelectorsMutations
+} from '@renderer/lib/api/selectors'
+import {
   notesQueryOptions,
   noteCountQueryOptions,
   notesSearchQueryOptions,
   noteReferenceEdgesQueryOptions,
+  useNotesMutations
+} from '@renderer/lib/api/notes'
+import {
   extractedDataCategoriesQueryOptions,
   extractedDataSubcategoriesQueryOptions,
   extractedDataItemsQueryOptions,
   extractedDataCountQueryOptions,
   extractedDataSearchQueryOptions,
-  annotationsQueryOptions,
+  useExtractedDataMutations
+} from '@renderer/lib/api/extractedData'
+import { annotationsQueryOptions, useAnnotationsMutations } from '@renderer/lib/api/annotations'
+import {
   settingsQueryOptions,
   identityQueryOptions,
-  useCasesMutations,
-  useCapturesMutations,
-  useTagsMutations,
-  useRecaptureMutations,
-  useSelectorsMutations,
-  useNotesMutations,
-  useExtractedDataMutations,
-  useAnnotationsMutations,
   useSettingsMutations
-} from '@renderer/lib/queries'
-import { fakeBridge } from '../fakeBridge'
+} from '@renderer/lib/api/settings'
+import { useRecaptureMutations } from '@renderer/lib/api/recapture'
+import { fakeBridge, quietVpnWarning } from '../fakeBridge'
 
 // Build a fully-stubbed window.birdbrain whose every method records calls and
 // resolves to a sentinel value, so queryFns/mutationFns can be exercised.
@@ -57,6 +64,7 @@ function installBirdbrainMock() {
       create: fn(),
       update: fn(),
       delete: fn(),
+      deleteDemo: fn(),
       getAutoCapturePolicy: fn(),
       setAutoCapturePolicy: fn()
     },
@@ -79,6 +87,7 @@ function installBirdbrainMock() {
       setFavoriteMany: vi.fn().mockResolvedValue({ affected: 2 })
     },
     recapture: { enqueue: fn(), queueStatus: fn(), enqueueCaptures: fn() },
+    egress: quietVpnWarning(),
     search: fn(),
     tags: {
       list: fn(),
@@ -303,8 +312,33 @@ describe('useCasesMutations', () => {
       await result.current.remove.mutateAsync('c1')
     })
     expect(invalidatedKeys(invalidate)).toContainEqual(['cases'])
+    // A Case's held background jobs go with it, so the status control's held count is read again.
+    expect(invalidatedKeys(invalidate)).toContainEqual(['recaptureQueue'])
+  })
+
+  // The tour's delete takes the demonstration Case's held background jobs with it too.
+  it('reads the queue again when the demonstration Case is deleted', async () => {
+    const { invalidate, wrapper } = setup()
+    api.cases.deleteDemo.mockResolvedValue(true)
+    const { result } = renderHook(() => useCasesMutations(), { wrapper })
+
+    await act(async () => {
+      await result.current.removeDemo.mutateAsync('demo')
+    })
+    expect(invalidatedKeys(invalidate)).toContainEqual(['cases'])
+    expect(invalidatedKeys(invalidate)).toContainEqual(['tags'])
+    expect(invalidatedKeys(invalidate)).toContainEqual(['recaptureQueue'])
   })
 })
+
+// A deletion changes what the notes on the Capture name and link to, and for a Shared Case who
+// deleted it (#2540).
+function expectNotesReadAgain(keys: unknown[]) {
+  expect(keys).toContainEqual(['notes', 'c1'])
+  expect(keys).toContainEqual(['notes', 'count', 'c1'])
+  expect(keys).toContainEqual(['notes', 'search', 'c1'])
+  expect(keys).toContainEqual(['notes', 'captureDeletions', 'c1'])
+}
 
 describe('useCapturesMutations', () => {
   it('invalidates captures + counts on remove and favorites on toggle', async () => {
@@ -316,6 +350,7 @@ describe('useCapturesMutations', () => {
     })
     expect(invalidatedKeys(invalidate)).toContainEqual(['captures', 'c1'])
     expect(invalidatedKeys(invalidate)).toContainEqual(['captureCounts'])
+    expectNotesReadAgain(invalidatedKeys(invalidate))
 
     invalidate.mockClear()
     await act(async () => {
@@ -342,6 +377,7 @@ describe('useCapturesMutations batch hooks (#394)', () => {
     expect(keys).toContainEqual(['captures', 'c1'])
     expect(keys).toContainEqual(['captureCounts'])
     expect(keys).toContainEqual(['captures', 'favorites', 'c1'])
+    expectNotesReadAgain(keys)
   })
 
   it('removeMany still invalidates when every id was not_found: the cache showed rows already gone', async () => {
@@ -433,7 +469,7 @@ describe('useRecaptureMutations.enqueueCaptures (#394)', () => {
     const { result } = renderHook(() => useRecaptureMutations('c1'), { wrapper })
 
     await act(async () => {
-      await result.current.enqueueCaptures.mutateAsync(['cap1', 'cap2'])
+      await result.current.enqueueCaptures.mutateAsync({ captureIds: ['cap1', 'cap2'] })
     })
     expect(api.recapture.enqueueCaptures).toHaveBeenCalledWith({
       caseId: 'c1',
@@ -483,7 +519,7 @@ describe('useTagsMutations', () => {
 })
 
 describe('useSelectorsMutations', () => {
-  it('invalidates selector list, match counts and coverage on every op', async () => {
+  it('invalidates selector list, match counts, coverage and matching captures on every op', async () => {
     const { invalidate, wrapper } = setup()
     const { result } = renderHook(() => useSelectorsMutations('c1'), { wrapper })
 
@@ -501,6 +537,8 @@ describe('useSelectorsMutations', () => {
       expect(keys).toContainEqual(['selectors', 'c1'])
       expect(keys).toContainEqual(['selectors', 'matchCounts', 'c1'])
       expect(keys).toContainEqual(['selectors', 'coverage', 'c1'])
+      // Not a prefix of ['selectors', 'c1'], so it needs its own line (#1203).
+      expect(keys).toContainEqual(['selectors', 'matchingCaptures', 'c1'])
     }
   })
 })
@@ -571,18 +609,254 @@ describe('useAnnotationsMutations', () => {
       expect(invalidatedKeys(invalidate)).toContainEqual(['annotations', 'cap1'])
     }
   })
+
+  // An editor opened before a save answers starts from the cache (#2530).
+  describe('save', () => {
+    const box = {
+      kind: 'rect' as const,
+      id: 'box',
+      x: 1,
+      y: 2,
+      w: 3,
+      h: 4,
+      stroke: '#000',
+      strokeWidth: 2
+    }
+    const params = { captureId: 'cap1', shapes: [box], imageWidth: 640, imageHeight: 480 }
+
+    async function sendHeld(held: unknown) {
+      const { client, invalidate, wrapper } = setup()
+      client.setQueryData(queryKeys.annotations('cap1'), held)
+      let fail: (e: Error) => void = () => {}
+      api.annotations.save.mockImplementationOnce(() => new Promise((_, reject) => (fail = reject)))
+      const { result } = renderHook(() => useAnnotationsMutations('cap1'), { wrapper })
+      act(() => result.current.save.mutate(params))
+      await vi.waitFor(() => expect(api.annotations.save).toHaveBeenCalled())
+      return { client, invalidate, fail: (e: Error) => fail(e) }
+    }
+
+    it('holds the layer being sent before the save answers', async () => {
+      const stored = {
+        captureId: 'cap1',
+        schemaVersion: 1,
+        shapes: [],
+        imageWidth: 10,
+        imageHeight: 10,
+        updatedAt: 'save-1',
+        updatedBy: null
+      }
+      const { client } = await sendHeld({ annotations: stored, pins: [] })
+      expect(client.getQueryData(queryKeys.annotations('cap1'))).toEqual({
+        annotations: {
+          ...stored,
+          shapes: [box],
+          imageWidth: 640,
+          imageHeight: 480,
+          // Not the stored layer's: an editor takes a layer only when its version changes.
+          updatedAt: expect.stringMatching(/^pending:/)
+        },
+        pins: []
+      })
+    })
+
+    // The editor's own saves (#2535): the same bookkeeping, with no toast when they fail.
+    it('holds the layer a quiet save sends, and drops it when that save fails', async () => {
+      const { client, wrapper } = setup()
+      client.setQueryData(queryKeys.annotations('cap1'), { annotations: null, pins: [] })
+      let fail: (e: Error) => void = () => {}
+      api.annotations.save.mockImplementationOnce(() => new Promise((_, reject) => (fail = reject)))
+      const { result } = renderHook(() => useAnnotationsMutations('cap1'), { wrapper })
+      act(() => result.current.saveQuietly.mutate(params))
+      await vi.waitFor(() =>
+        expect(client.getQueryData(queryKeys.annotations('cap1'))).toMatchObject({
+          annotations: { shapes: [box], updatedAt: expect.stringMatching(/^pending:/) }
+        })
+      )
+      await act(async () => fail(new Error('disk full')))
+      await vi.waitFor(() =>
+        expect(client.getQueryData(queryKeys.annotations('cap1'))).toEqual({
+          annotations: null,
+          pins: []
+        })
+      )
+    })
+
+    it('holds a first layer too, and reads the layer again when the save fails', async () => {
+      const { client, invalidate, fail } = await sendHeld({ annotations: null, pins: [] })
+      expect(client.getQueryData(queryKeys.annotations('cap1'))).toMatchObject({
+        annotations: { captureId: 'cap1', shapes: [box], imageWidth: 640, imageHeight: 480 }
+      })
+      invalidate.mockClear()
+      await act(async () => fail(new Error('disk full')))
+      await vi.waitFor(() =>
+        expect(invalidatedKeys(invalidate)).toContainEqual(['annotations', 'cap1'])
+      )
+      expect(client.getQueryData(queryKeys.annotations('cap1'))).toEqual({
+        annotations: null,
+        pins: []
+      })
+    })
+
+    it('leaves a layer that replaced the failed one in the cache alone', async () => {
+      const { client, invalidate, fail } = await sendHeld({ annotations: null, pins: [] })
+      const newer = { annotations: { updatedAt: 'save-2', shapes: [] }, pins: [] }
+      client.setQueryData(queryKeys.annotations('cap1'), newer)
+      invalidate.mockClear()
+      await act(async () => fail(new Error('disk full')))
+      await vi.waitFor(() =>
+        expect(invalidatedKeys(invalidate)).toContainEqual(['annotations', 'cap1'])
+      )
+      expect(client.getQueryData(queryKeys.annotations('cap1'))).toEqual(newer)
+    })
+
+    describe('with several unanswered', () => {
+      const layer = (updatedAt: string) => ({
+        captureId: 'cap1',
+        schemaVersion: 1,
+        shapes: [],
+        imageWidth: 10,
+        imageHeight: 10,
+        updatedAt,
+        updatedBy: null
+      })
+
+      // Each save goes out from a hook of its own that is gone before the answer, as an editor's
+      // is when the Operator moves to another Capture.
+      async function sendEach(held: unknown, count: number) {
+        const { client, invalidate, wrapper } = setup()
+        const key = queryKeys.annotations('cap1')
+        if (held !== undefined) client.setQueryData(key, held)
+        api.annotations.save.mockClear()
+        const replies: Array<{ ok: (stored: unknown) => void; fail: (e: Error) => void }> = []
+        const send = async () => {
+          const number = replies.length + 1
+          api.annotations.save.mockImplementationOnce(
+            () => new Promise((ok, fail) => replies.push({ ok, fail }))
+          )
+          const { result, unmount } = renderHook(() => useAnnotationsMutations('cap1'), { wrapper })
+          act(() => result.current.save.mutate({ ...params, imageWidth: number }))
+          await vi.waitFor(() => expect(replies).toHaveLength(number))
+          unmount()
+        }
+        for (let i = 0; i < count; i++) await send()
+        invalidate.mockClear()
+        return {
+          client,
+          send,
+          // '2 ok' stores the second save's layer as `save-2`; '2 fails' refuses it.
+          answer: (what: string) =>
+            act(async () => {
+              const [number, outcome] = what.split(' ')
+              const reply = replies[Number(number) - 1]
+              if (outcome === 'ok') reply.ok(layer(`save-${number}`))
+              else if (outcome === 'removes') reply.ok(null)
+              else reply.fail(new Error('disk full'))
+              await new Promise((resolve) => setTimeout(resolve, 0))
+            }),
+          version: () =>
+            client.getQueryData<{ annotations: { updatedAt: string } | null }>(key)?.annotations
+              ?.updatedAt ?? null,
+          pendingWidth: () =>
+            client.getQueryData<{ annotations: { imageWidth: number } | null }>(key)?.annotations
+              ?.imageWidth,
+          reads: () => invalidatedKeys(invalidate).length
+        }
+      }
+
+      const PENDING = expect.stringMatching(/^pending:/)
+      // `then` is the cached layer's version after each answer.
+      it.each([
+        { answers: ['1 ok', '2 ok'], then: [PENDING, 'save-2'] },
+        { answers: ['1 ok', '2 fails'], then: [PENDING, 'save-1'] },
+        { answers: ['1 fails', '2 ok'], then: [PENDING, 'save-2'] },
+        { answers: ['1 fails', '2 fails'], then: [PENDING, 'stored'] },
+        { answers: ['2 ok', '1 ok'], then: ['save-2', 'save-2'] },
+        { answers: ['2 ok', '1 fails'], then: ['save-2', 'save-2'] },
+        { answers: ['2 fails', '1 ok'], then: ['stored', 'save-1'] },
+        { answers: ['2 fails', '1 fails'], then: ['stored', 'stored'] },
+        { answers: ['1 ok', '2 fails', '3 fails'], then: [PENDING, PENDING, 'save-1'] },
+        { answers: ['2 ok', '1 ok', '3 fails'], then: [PENDING, PENDING, 'save-2'] },
+        { answers: ['3 fails', '2 ok', '1 ok'], then: ['stored', 'save-2', 'save-2'] }
+      ])('ends on the newest stored layer, answered $answers', async ({ answers, then }) => {
+        const held = { annotations: layer('stored'), pins: [] }
+        const { answer, version, pendingWidth, reads } = await sendEach(held, answers.length)
+        for (const [i, what] of answers.entries()) {
+          await answer(what)
+          expect(version()).toEqual(then[i])
+          if (then[i] === PENDING) expect(pendingWidth()).toBe(answers.length)
+          // Read again once, after the last answer: an earlier read could replace a pending layer.
+          expect(reads()).toBe(i === answers.length - 1 ? 1 : 0)
+        }
+      })
+
+      it('goes back to no layer when nothing was stored before them', async () => {
+        const { client, answer } = await sendEach({ annotations: null, pins: [] }, 3)
+        for (const what of ['1 fails', '2 fails', '3 fails']) await answer(what)
+        expect(client.getQueryData(queryKeys.annotations('cap1'))).toEqual({
+          annotations: null,
+          pins: []
+        })
+      })
+
+      // A save that leaves no annotation answers with no layer.
+      it('holds no layer once the newest save removed it', async () => {
+        const { answer, version } = await sendEach({ annotations: layer('stored'), pins: [] }, 2)
+        await answer('1 ok')
+        await answer('2 removes')
+        expect(version()).toBeNull()
+      })
+
+      it('goes back to a layer first read after the first save was sent', async () => {
+        const { client, send, answer, version } = await sendEach(undefined, 1)
+        client.setQueryData(queryKeys.annotations('cap1'), {
+          annotations: layer('stored'),
+          pins: []
+        })
+        await send()
+        expect(version()).toEqual(PENDING)
+        await answer('1 fails')
+        await answer('2 fails')
+        expect(version()).toBe('stored')
+      })
+
+      it('goes back to the older save, not to a read from before it', async () => {
+        const read = { annotations: layer('stored'), pins: [] }
+        const { client, answer, version } = await sendEach(read, 2)
+        // As the read after a pin change leaves it.
+        client.setQueryData(queryKeys.annotations('cap1'), read)
+        await answer('1 ok')
+        await answer('2 fails')
+        expect(version()).toBe('save-1')
+      })
+
+      it('starts over from what is stored once all are answered', async () => {
+        const { send, answer, version } = await sendEach(
+          { annotations: layer('stored'), pins: [] },
+          2
+        )
+        await answer('1 ok')
+        await answer('2 ok')
+        await send()
+        expect(version()).toEqual(PENDING)
+        await answer('3 fails')
+        expect(version()).toBe('save-2')
+      })
+    })
+  })
 })
 
 describe('useSettingsMutations', () => {
+  // A save of the operator name also rereads the inventories (X47); tests/renderer/api/settings
+  // pins that. Every other setting writes the cache and nothing else.
   it('writes the settings cache without invalidating anything', async () => {
     const { invalidate, setQueryData, wrapper } = setup()
-    api.settings.update.mockResolvedValue({ operatorName: 'A' })
+    api.settings.update.mockResolvedValue({ theme: 'dark' })
     const { result } = renderHook(() => useSettingsMutations(), { wrapper })
 
     await act(async () => {
-      await result.current.update.mutateAsync({ operatorName: 'A' })
+      await result.current.update.mutateAsync({ theme: 'dark' })
     })
-    expect(setQueryData).toHaveBeenCalledWith(['settings'], { operatorName: 'A' })
+    expect(setQueryData).toHaveBeenCalledWith(['settings'], { theme: 'dark' })
     expect(invalidate).not.toHaveBeenCalled()
   })
 })

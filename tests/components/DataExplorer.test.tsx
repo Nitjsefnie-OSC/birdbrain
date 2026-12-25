@@ -1,10 +1,21 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
+import { describe, it, expect, vi, afterEach, beforeEach, type Mock } from 'vitest'
 import { render, screen, fireEvent, waitFor, cleanup, within, act } from '@testing-library/react'
-import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  focusManager,
+  onlineManager,
+  QueryClient,
+  QueryClientProvider
+} from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import type { CaseManifestSnapshot } from '@shared/manifestSnapshot'
-import type { Capture } from '@shared/types'
+import type { EnqueueResult } from '@shared/ipc'
+import type {
+  Capture,
+  InventoryStagedRow,
+  MhtmlPartsListing,
+  StagingToolReportResult
+} from '@shared/types'
 
 vi.mock('@tanstack/react-router', () => ({
   useParams: () => ({ caseId: 'case1' }),
@@ -15,10 +26,13 @@ vi.mock('@renderer/lib/notify', () => ({
 }))
 
 import { DataExplorer } from '@renderer/components/dashboard/cases/DataExplorer'
+import { notify } from '@renderer/lib/notify'
+import { PARTS_CAPTION, UNANCHORED_PARTS_CAPTION } from '@renderer/components/data/mhtmlPartsModel'
 import { queryKeys } from '@renderer/lib/api/keys'
 import { queryClient as appQueryClient } from '@renderer/lib/queryClient'
-import { fakeBridge } from '../renderer/fakeBridge'
-import { CAPTURES, HASH_A, INVENTORY } from '../renderer/dataFixtures'
+import { useAppStore } from '@renderer/stores/appStore'
+import { fakeBridge, quietVpnWarning } from '../renderer/fakeBridge'
+import { CAPTURES, HASH_A, INVENTORY, STAGED_PDF } from '../renderer/dataFixtures'
 
 function renderExplorer(
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -173,8 +187,6 @@ describe('DataExplorer (#1149)', () => {
     expect(strip.getByText('Example page')).toBeTruthy()
     expect(text(strip.getByTestId('artifact-tabs-subtitle'))).toBe('Exhibit 1 / raw')
     expect(screen.getByTestId('artifact-row-cap-a').getAttribute('aria-selected')).toBe('false')
-    // The strip is the larger pane, as in the mock.
-    expect(screen.getByTestId('artifact-tabs').className).toContain('flex-[1.2]')
 
     fireEvent.click(screen.getByTestId('artifact-row-thumb-a'))
     await waitFor(() =>
@@ -194,13 +206,48 @@ describe('DataExplorer (#1149)', () => {
     await waitFor(() => expect(screen.queryByTestId('artifact-tabs')).toBeNull())
   })
 
-  it('selecting a row opens the strip with the Properties tab', async () => {
+  // X47 (#1332): a row main marks as waiting on an operator name shows no number anywhere on
+  // the Data screen, and the Properties tab says why.
+  it('shows a row waiting on an operator name as unnumbered, with the reason', async () => {
+    vi.mocked(window.birdbrain.exhibits.inventory).mockResolvedValue({
+      caseId: 'case1',
+      rows: INVENTORY.map((row) =>
+        row.id === 'cap-a' ? { ...row, unnumberedReason: 'operator_name_required' } : row
+      )
+    })
     renderExplorer()
+    const table = within(await screen.findByTestId('artifact-table'))
+    const row = table.getByTestId('artifact-row-cap-a')
+    expect(text(row)).toContain('Unnumbered')
+    expect(text(row)).not.toContain('Exhibit 1')
+
+    fireEvent.click(row)
+    const strip = within(await screen.findByTestId('artifact-tabs'))
+    expect(text(strip.getByTestId('artifact-tabs-subtitle'))).toBe('Unnumbered / raw')
+    const props = within(strip.getByTestId('properties-tab'))
+    expect(text(props.getByText('Exhibit Number').nextSibling)).toContain(
+      'Unnumbered until an operator name is set in Settings'
+    )
+
+    const rail = await tree()
+    fireEvent.click(rail.getByLabelText('Expand Captures'))
+    fireEvent.click(
+      rail.getByTestId('data-tree-node-exhibit:cap-a').querySelector('button:last-of-type')!
+    )
+    expect(screen.getByTestId('data-node-subtitle').textContent).toBe('Unnumbered')
+  })
+
+  it('selecting a row opens the strip with the Properties tab', async () => {
+    const client = renderExplorer()
     fireEvent.click(await screen.findByTestId('artifact-row-cap-a'))
     const strip = within(await screen.findByTestId('artifact-tabs'))
+    await waitFor(() =>
+      expect(client.getQueryState(queryKeys.captureContent('cap-a', 'txt'))?.status).toBe('success')
+    )
     // No extracted text and no headers are stubbed, and the stubbed snapshot's
-    // only line is unreadable, so no entry names the row: Properties alone
-    // (#1150, a tab with no data is absent).
+    // only line is unreadable, so no entry names the row, and the Capture has no
+    // stored MHTML path, so it has no MHTML Parts: Properties alone (#1150, a
+    // tab with no data is absent).
     expect(strip.getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['Properties'])
     const props = within(strip.getByTestId('properties-tab'))
     expect(text(props.getByText('Exhibit Number').nextSibling)).toContain('Exhibit 1')
@@ -231,6 +278,66 @@ describe('DataExplorer (#1149)', () => {
     expect(await screen.findByPlaceholderText('Search indicators...')).toBeTruthy()
     expect(screen.getByRole('button', { name: /Reprocess/ })).toBeTruthy()
     expect(screen.queryByTestId('artifact-table')).toBeNull()
+  })
+
+  // #2346: the group's view asks for a category from the rail, so picking the
+  // collapsed group has to show its categories.
+  it('opens the collapsed Indicators group when its label is picked', async () => {
+    window.birdbrain.extractedData.subcategories = vi.fn(async () => [
+      { subcategory: 'personal', count: 1 }
+    ])
+    renderExplorer()
+    const rail = await tree()
+    const emailsKey = 'data-tree-node-indicator-category:emails'
+    const group = () => within(rail.getByTestId('data-tree-node-indicators')).getByRole('treeitem')
+    await rail.findByTestId(emailsKey)
+    fireEvent.click(rail.getByLabelText('Collapse Indicators'))
+    expect(rail.queryByTestId(emailsKey)).toBeNull()
+
+    fireEvent.click(group())
+    expect(await screen.findByText('Select a category in the Indicators tree')).toBeTruthy()
+    expect(group().getAttribute('aria-selected')).toBe('true')
+    expect(group().getAttribute('aria-expanded')).toBe('true')
+    fireEvent.click(within(rail.getByTestId(emailsKey)).getByRole('treeitem'))
+    expect(await screen.findByText('personal')).toBeTruthy()
+
+    // The chevron still closes the selected group, and the selection stays on it.
+    fireEvent.click(group())
+    fireEvent.click(rail.getByLabelText('Collapse Indicators'))
+    expect(rail.queryByTestId(emailsKey)).toBeNull()
+    expect(group().getAttribute('aria-selected')).toBe('true')
+    expect(group().getAttribute('aria-expanded')).toBe('false')
+
+    // A re-pick of the group during a search ends the search and opens it again.
+    const input = screen.getByPlaceholderText('Search indicators...') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'someone' } })
+    expect(await screen.findByText(/No indicators match/)).toBeTruthy()
+    fireEvent.click(group())
+    expect(await screen.findByText('Select a category in the Indicators tree')).toBeTruthy()
+    expect(input.value).toBe('')
+    expect(group().getAttribute('aria-selected')).toBe('true')
+    expect(rail.getByTestId(emailsKey)).toBeTruthy()
+  })
+
+  // #2346 opens only Indicators on a pick; every other group with children keeps the
+  // state its chevron left. Staging has no children, so it has no open state to keep.
+  it('leaves every other collapsed group closed when its label is picked', async () => {
+    renderExplorer()
+    const rail = await tree()
+    const groups = [
+      { key: 'data-sources', label: 'Data Sources', child: 'kind:capture' },
+      { key: 'views', label: 'Views', child: 'file-types' },
+      { key: 'results', label: 'Results', child: 'keyword-hits' }
+    ]
+    for (const { key, label, child } of groups) {
+      const group = () => within(rail.getByTestId(`data-tree-node-${key}`)).getByRole('treeitem')
+      await rail.findByTestId(`data-tree-node-${child}`)
+      fireEvent.click(rail.getByLabelText(`Collapse ${label}`))
+      fireEvent.click(group())
+      expect(group().getAttribute('aria-selected')).toBe('true')
+      expect(group().getAttribute('aria-expanded')).toBe('false')
+      expect(rail.queryByTestId(`data-tree-node-${child}`)).toBeNull()
+    }
   })
 
   // The unreviewed view (docs/plans/2026-10-09-case-retrieval-first-slice.md, D8): its
@@ -578,5 +685,876 @@ describe('DataExplorer failed reads (#1656)', () => {
     expect(screen.queryAllByTestId('chain-verdict')).toEqual([])
     expect(screen.queryByTestId('manifest-ledger-view')).toBeNull()
     expect(screen.queryByTestId('data-tree-count-manifest-ledger')).toBeNull()
+  })
+})
+
+// The MHTML Parts tab (#991): present for a Capture with a stored MHTML, read only while it
+// shows, and only once the text read has settled, so a tab that would lead for a moment never
+// starts a read the strip then drops.
+describe('DataExplorer MHTML Parts tab (#991)', () => {
+  const STORED: Capture[] = CAPTURES.map((capture) => ({
+    ...capture,
+    mhtmlPath: `case1/${capture.id}.mhtml`
+  }))
+  const LISTING: MhtmlPartsListing = {
+    status: 'listed',
+    readAt: '2026-11-10T09:00:00.000Z',
+    fileSize: 1086,
+    topContentType: 'multipart/related',
+    boundary: '----b',
+    snapshotLocation: 'https://example.com/page',
+    fieldsTruncated: false,
+    closed: true,
+    totalParts: 1,
+    unterminatedParts: 0,
+    truncated: false,
+    parts: [
+      {
+        position: 1,
+        htmlPart: 0,
+        mainDocument: true,
+        contentType: 'text/html',
+        transferEncoding: 'binary',
+        contentLocation: 'https://example.com/page',
+        contentId: null,
+        offset: 343,
+        size: 107,
+        sha256: HASH_A,
+        headersTerminated: true,
+        endsAtEndOfFile: false,
+        fieldsTruncated: false
+      }
+    ]
+  }
+
+  function stub(text: () => Promise<string | null> = async () => null) {
+    window.birdbrain.captures.list = vi.fn(async () => STORED)
+    window.birdbrain.captures.getContent = vi.fn(text)
+    const listMhtmlParts = vi.fn<(captureId: string) => Promise<MhtmlPartsListing>>(
+      async () => LISTING
+    )
+    window.birdbrain.captures.listMhtmlParts = listMhtmlParts
+    return listMhtmlParts
+  }
+
+  async function stripTabs(expected: string[]) {
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('artifact-tabs'))
+          .getAllByRole('tab')
+          .map((tab) => tab.textContent)
+      ).toEqual(expected)
+    )
+  }
+
+  it('leads with the tab for a Capture with no text, and reads it as it shows', async () => {
+    const listMhtmlParts = stub()
+    renderExplorer()
+    await screen.findByTestId('artifact-tabs')
+    await stripTabs(['MHTML Parts', 'Properties'])
+    expect(await screen.findByTestId('mhtml-parts-table')).toBeTruthy()
+    expect(listMhtmlParts).toHaveBeenCalledWith('cap-a')
+    expect(text(screen.getByTestId('artifact-tabs'))).toContain('read when shown')
+  })
+
+  it('gives no tab to a Capture stored as HTML', async () => {
+    const listMhtmlParts = stub()
+    const client = renderExplorer()
+    fireEvent.click(await screen.findByTestId('artifact-row-cap-legacy'))
+    await waitFor(() =>
+      expect(text(screen.getByTestId('artifact-tabs-subtitle'))).toBe('Exhibit 2 / raw')
+    )
+    // The tab waits for the text read, so its absence counts only once that read has settled.
+    await waitFor(() =>
+      expect(client.getQueryState(queryKeys.captureContent('cap-legacy', 'txt'))?.status).toBe(
+        'success'
+      )
+    )
+    await stripTabs(['Properties'])
+    expect(listMhtmlParts).not.toHaveBeenCalledWith('cap-legacy')
+  })
+
+  it('says nothing is anchored for an MHTML Capture the row shows as unanchored', async () => {
+    stub()
+    window.birdbrain.captures.list = vi.fn(async () =>
+      STORED.map((capture) => ({ ...capture, format: 'mhtml' as const }))
+    )
+    renderExplorer()
+    fireEvent.click(await screen.findByTestId('artifact-row-cap-legacy'))
+    await waitFor(() =>
+      expect(text(screen.getByTestId('artifact-tabs-subtitle'))).toBe('Exhibit 2 / raw')
+    )
+    await stripTabs(['MHTML Parts', 'Properties'])
+    expect(text(await screen.findByTestId('mhtml-parts-caption'))).toBe(UNANCHORED_PARTS_CAPTION)
+  })
+
+  it('says only the whole file is anchored for an MHTML Capture the row shows as anchored', async () => {
+    stub()
+    renderExplorer()
+    fireEvent.click(await screen.findByTestId('artifact-row-cap-a'))
+    await waitFor(() =>
+      expect(text(screen.getByTestId('artifact-tabs-subtitle'))).toBe('Exhibit 1 / raw')
+    )
+    await stripTabs(['MHTML Parts', 'Properties'])
+    expect(text(await screen.findByTestId('mhtml-parts-caption'))).toBe(PARTS_CAPTION)
+  })
+
+  it('with extracted text, leads with the text and reads the parts only when picked', async () => {
+    const listMhtmlParts = stub(async () => 'line one\nline two')
+    // The app's client keeps a read fresh for 30 s, so only the tab's own query options make
+    // each showing read the file again.
+    renderExplorer(new QueryClient({ defaultOptions: appQueryClient.getDefaultOptions() }))
+    await screen.findByTestId('artifact-tabs')
+    await stripTabs(['Extracted Text', 'MHTML Parts', 'Properties'])
+    expect(listMhtmlParts).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('tab', { name: 'MHTML Parts' }))
+    expect(await screen.findByTestId('mhtml-parts-table')).toBeTruthy()
+    expect(listMhtmlParts).toHaveBeenCalledTimes(1)
+    expect(listMhtmlParts).toHaveBeenCalledWith('cap-a')
+
+    // Nothing is kept between showings, so showing the tab again reads the file again, and the
+    // earlier listing is not shown while that read runs.
+    fireEvent.click(screen.getByRole('tab', { name: 'Properties' }))
+    await screen.findByTestId('properties-tab')
+    // A query with gcTime 0 is dropped on the next timer tick after its tab unmounts.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)))
+    let resolveReread!: (listing: MhtmlPartsListing) => void
+    listMhtmlParts.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveReread = resolve
+      })
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'MHTML Parts' }))
+    expect(await screen.findByText('Reading the stored MHTML…')).toBeTruthy()
+    expect(screen.queryByTestId('mhtml-parts-table')).toBeNull()
+    expect(listMhtmlParts).toHaveBeenCalledTimes(2)
+    await act(async () => resolveReread(LISTING))
+    expect(await screen.findByTestId('mhtml-parts-table')).toBeTruthy()
+  })
+
+  it('places the tab between Extracted Text and Headers & TLS', async () => {
+    stub(async () => 'line one')
+    window.birdbrain.captures.list = vi.fn(async () =>
+      STORED.map((capture) => ({ ...capture, headers: '{"content-type":"text/html"}' }))
+    )
+    renderExplorer()
+    await screen.findByTestId('artifact-tabs')
+    await stripTabs(['Extracted Text', 'MHTML Parts', 'Headers & TLS', 'Properties'])
+  })
+
+  it('adds no tab and starts no read while the text is loading', async () => {
+    let resolveText!: (value: string | null) => void
+    const pending = new Promise<string | null>((resolve) => {
+      resolveText = resolve
+    })
+    const listMhtmlParts = stub(() => pending)
+    renderExplorer()
+    await screen.findByTestId('artifact-tabs')
+    await stripTabs(['Properties'])
+    expect(listMhtmlParts).not.toHaveBeenCalled()
+
+    await act(async () => resolveText(null))
+    await stripTabs(['MHTML Parts', 'Properties'])
+    await waitFor(() => expect(listMhtmlParts).toHaveBeenCalledWith('cap-a'))
+  })
+
+  it('counts a failed text read as settled', async () => {
+    const listMhtmlParts = stub(async () => {
+      throw new Error('sidecar unreadable')
+    })
+    renderExplorer()
+    await screen.findByTestId('artifact-tabs')
+    await stripTabs(['MHTML Parts', 'Properties'])
+    await waitFor(() => expect(listMhtmlParts).toHaveBeenCalledWith('cap-a'))
+  })
+
+  it('shows a failed read with a Retry that reads again', async () => {
+    const listMhtmlParts = stub()
+    listMhtmlParts.mockRejectedValueOnce(new Error('EACCES: permission denied'))
+    renderExplorer()
+    expect(
+      await screen.findByText('Failed to load the MHTML parts: EACCES: permission denied')
+    ).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByTestId('mhtml-parts-table')).toBeTruthy()
+    expect(listMhtmlParts).toHaveBeenCalledTimes(2)
+  })
+
+  it('copies a part’s hash to the clipboard as listed', async () => {
+    const writeText = vi.fn<(value: string) => Promise<void>>(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    stub()
+    renderExplorer()
+    fireEvent.click(await screen.findByTestId('mhtml-part-copy-sha256'))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(HASH_A))
+  })
+
+  // The part hash takes the digest copy's shape check (#2117).
+  it.each([
+    [
+      'malformed',
+      'not-a-digest',
+      "Copied the stored SHA-256 (computed now, not anchored), but it isn't a 64-character hex digest"
+    ],
+    ['empty', '', 'Nothing was copied: the stored SHA-256 (computed now, not anchored) is empty']
+  ])('warns on a part’s %s hash rather than announcing a copy', async (_case, sha256, warning) => {
+    const writeText = vi.fn<(value: string) => Promise<void>>(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    vi.mocked(notify.warn).mockClear()
+    vi.mocked(notify.success).mockClear()
+    stub().mockResolvedValue({ ...LISTING, parts: [{ ...LISTING.parts[0], sha256 }] })
+    renderExplorer()
+    fireEvent.click(await screen.findByTestId('mhtml-part-copy-sha256'))
+
+    await waitFor(() => expect(notify.warn).toHaveBeenCalledExactlyOnceWith(warning))
+    expect(notify.success).not.toHaveBeenCalled()
+    if (sha256 === '') expect(writeText).not.toHaveBeenCalled()
+    else expect(writeText).toHaveBeenCalledExactlyOnceWith(sha256)
+  })
+})
+
+// The fixture's anchored list: two Exhibits (`cap-a`, `cap-legacy`), one
+// Derived File of `cap-a` (`thumb-a`), and a pooled file under Staging.
+describe('DataExplorer Verify buttons: the Exhibits each one verifies', () => {
+  let verify: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    verify = vi.fn(async (_caseId: string, exhibitId: string) => ({
+      exhibitId,
+      caseId: 'case1',
+      kind: 'capture',
+      status: 'verified'
+    }))
+    window.birdbrain.exhibits.verify = verify as typeof window.birdbrain.exhibits.verify
+  })
+
+  const verifiedIds = () => verify.mock.calls.map(([, exhibitId]) => exhibitId)
+
+  async function select(key: string) {
+    fireEvent.click(
+      (await tree()).getByTestId(`data-tree-node-${key}`).querySelector('button:last-of-type')!
+    )
+  }
+
+  // Clicks, then waits for the run to end, so the ids read are the whole run.
+  async function press(testId: string) {
+    const button = (await screen.findByTestId(testId)) as HTMLButtonElement
+    fireEvent.click(button)
+    await waitFor(() => expect(verify).toHaveBeenCalled())
+    await waitFor(() => expect(button.disabled).toBe(false))
+    return verifiedIds()
+  }
+
+  it.each(['data-sources', 'views', 'file-types', 'results'])(
+    'node-verify on the top-level node %s passes every anchored Exhibit and nothing else',
+    async (key) => {
+      renderExplorer()
+      await screen.findByTestId('artifact-row-cap-a')
+      await select(key)
+      // The table lists the Derived File too; it is not passed.
+      expect(screen.getByTestId('artifact-row-thumb-a')).toBeTruthy()
+
+      expect(await press('node-verify')).toEqual(['cap-a', 'cap-legacy'])
+    }
+  )
+
+  it('node-verify on a top-level node passes the Exhibits Verify all passes', async () => {
+    renderExplorer()
+    await screen.findByTestId('artifact-row-cap-a')
+    const fromNode = await press('node-verify')
+    verify.mockClear()
+
+    await select('integrity-exceptions')
+    expect(screen.queryByTestId('node-verify')).toBeNull()
+    expect(await press('verify-all')).toEqual(fromNode)
+  })
+
+  it('node-verify on a narrower node passes only the Exhibits under that node', async () => {
+    renderExplorer()
+    const rail = await tree()
+    await screen.findByTestId('artifact-row-cap-a')
+    fireEvent.click(rail.getByLabelText('Expand Captures'))
+    await select('exhibit:cap-a')
+    expect(screen.queryByTestId('artifact-row-cap-legacy')).toBeNull()
+    expect(screen.getByTestId('artifact-row-thumb-a')).toBeTruthy()
+
+    expect(await press('node-verify')).toEqual(['cap-a'])
+  })
+
+  it('node-verify passes only the Exhibits a search has left in the table', async () => {
+    renderExplorer()
+    await screen.findByTestId('artifact-row-cap-a')
+    fireEvent.change(screen.getByTestId('data-search'), { target: { value: 'Exhibit 2' } })
+    await waitFor(() => expect(screen.queryByTestId('artifact-row-cap-a')).toBeNull())
+    expect(screen.getByTestId('artifact-row-cap-legacy')).toBeTruthy()
+
+    expect(await press('node-verify')).toEqual(['cap-legacy'])
+  })
+
+  it('has no node-verify while a search leaves no Exhibit in the table', async () => {
+    renderExplorer()
+    await screen.findByTestId('artifact-row-cap-a')
+    expect(screen.getByTestId('node-verify')).toBeTruthy()
+    fireEvent.change(screen.getByTestId('data-search'), { target: { value: 'no-such-row' } })
+    await waitFor(() => expect(screen.queryByTestId('artifact-row-cap-a')).toBeNull())
+
+    expect(screen.queryByTestId('node-verify')).toBeNull()
+  })
+
+  it('row-verify passes the selected Exhibit alone', async () => {
+    renderExplorer()
+    fireEvent.click(await screen.findByTestId('artifact-row-cap-legacy'))
+
+    expect(await press('row-verify')).toEqual(['cap-legacy'])
+  })
+
+  it('row-verify on a Derived File passes its parent Exhibit, not the file', async () => {
+    renderExplorer()
+    fireEvent.click(await screen.findByTestId('artifact-row-thumb-a'))
+
+    expect(await press('row-verify')).toEqual(['cap-a'])
+  })
+
+  it('a Derived File node has no node-verify, and its row-verify passes the parent', async () => {
+    renderExplorer()
+    const rail = await tree()
+    await screen.findByTestId('artifact-row-cap-a')
+    fireEvent.click(rail.getByLabelText('Expand Captures'))
+    fireEvent.click(rail.getByLabelText('Expand Example page'))
+    await select('derived:thumb-a')
+    expect(screen.getByTestId('artifact-row-thumb-a')).toBeTruthy()
+    expect(screen.queryByTestId('artifact-row-cap-a')).toBeNull()
+    expect(screen.queryByTestId('node-verify')).toBeNull()
+
+    expect(await press('row-verify')).toEqual(['cap-a'])
+  })
+
+  // A verify that does not settle until released, to hold a run in flight.
+  function holdVerify() {
+    let release = () => {}
+    verify.mockImplementation(
+      (_caseId: string, exhibitId: string) =>
+        new Promise((resolve) => {
+          release = () =>
+            resolve({ exhibitId, caseId: 'case1', kind: 'capture', status: 'verified' })
+        })
+    )
+    return () => release()
+  }
+
+  it('labels node-verify "Verify listed", at rest and while a run is in flight', async () => {
+    renderExplorer()
+    const button = (await screen.findByTestId('node-verify')) as HTMLButtonElement
+    expect(button.textContent).toBe('Verify listed')
+    expect(button.getAttribute('title')).toBe('Verify every Exhibit the table lists')
+    expect(button.getAttribute('aria-label')).toBeNull()
+    expect(button.disabled).toBe(false)
+
+    const release = holdVerify()
+    fireEvent.click(screen.getByTestId('row-verify'))
+    await waitFor(() => expect(button.disabled).toBe(true))
+    expect(button.textContent).toBe('Verify listed')
+    release()
+    await waitFor(() => expect(button.disabled).toBe(false))
+    expect(button.textContent).toBe('Verify listed')
+  })
+
+  it('labels row-verify "Verify Exhibit", at rest and while a run is in flight', async () => {
+    renderExplorer()
+    fireEvent.click(await screen.findByTestId('artifact-row-cap-legacy'))
+    const button = (await screen.findByTestId('row-verify')) as HTMLButtonElement
+    expect(button.textContent).toBe('Verify Exhibit')
+    expect(button.getAttribute('title')).toBeNull()
+    expect(button.getAttribute('aria-label')).toBeNull()
+    expect(button.disabled).toBe(false)
+
+    const release = holdVerify()
+    fireEvent.click(button)
+    await waitFor(() => expect(button.disabled).toBe(true))
+    expect(button.textContent).toBe('Verify Exhibit')
+    release()
+    await waitFor(() => expect(button.disabled).toBe(false))
+    expect(button.textContent).toBe('Verify Exhibit')
+    expect(verifiedIds()).toEqual(['cap-legacy'])
+  })
+
+  it('labels row-verify "Verify Exhibit" on a Derived File, whose parent it verifies', async () => {
+    renderExplorer()
+    fireEvent.click(await screen.findByTestId('artifact-row-thumb-a'))
+    expect((await screen.findByTestId('row-verify')).textContent).toBe('Verify Exhibit')
+  })
+
+  it('leaves no button on the Data screen named "Verify" alone', async () => {
+    renderExplorer()
+    fireEvent.click(await screen.findByTestId('artifact-row-cap-a'))
+    await screen.findByTestId('row-verify')
+    expect(screen.getAllByRole('button', { name: /^Verify/ }).map(text)).toEqual([
+      'Verify listed',
+      'Verify Exhibit'
+    ])
+
+    await select('integrity-exceptions')
+    expect(screen.getAllByRole('button', { name: /^Verify/ }).map(text)).toEqual([
+      'Verify all',
+      'Verify Exhibit'
+    ])
+  })
+
+  it('a pooled file has neither button', async () => {
+    renderExplorer()
+    await screen.findByTestId('artifact-row-cap-a')
+    await select('staging')
+    fireEvent.click(await screen.findByTestId('artifact-row-staged-1'))
+    await screen.findByRole('tab', { name: 'Properties' })
+
+    expect(screen.queryByTestId('node-verify')).toBeNull()
+    expect(screen.queryByTestId('row-verify')).toBeNull()
+  })
+})
+
+// The Tool report tab for a pooled file (#2443). The fixture's pooled PDF stays unread; a
+// pooled attachment is read whenever its row shows in the strip.
+describe('DataExplorer Tool report tab (#2443)', () => {
+  const STAGED_REPORT: InventoryStagedRow = {
+    ...STAGED_PDF,
+    id: 'staged-report',
+    kind: 'attachment',
+    name: 'sherlock.csv',
+    path: 'case1/staging/staged-report.csv'
+  }
+  // The one address the Case does not hold.
+  const CODE = 'https://code.example/h'
+  const READING: StagingToolReportResult = {
+    status: 'report',
+    report: {
+      ok: true,
+      adapter: { id: 'sherlock-csv', version: 1, tool: 'Sherlock', identifierKind: 'handle' },
+      records: [
+        { site: 'ExampleForum', address: 'https://example.com/page/', identifier: 'h', line: 2 },
+        { site: 'ExampleCode', address: CODE, identifier: 'h', line: 3 }
+      ]
+    }
+  }
+  let readToolReport: Mock<() => Promise<StagingToolReportResult>>
+
+  beforeEach(() => {
+    readToolReport = vi.fn(async () => READING)
+    Object.assign(window.birdbrain.staging, { readToolReport })
+    vi.mocked(window.birdbrain.exhibits.inventory).mockResolvedValue({
+      caseId: 'case1',
+      rows: [...INVENTORY, STAGED_REPORT]
+    })
+  })
+
+  afterEach(() => useAppStore.getState().setSelectedCaptureId(null))
+
+  async function openPooled(id: string) {
+    fireEvent.click(
+      (await tree()).getByTestId('data-tree-node-staging').querySelector('button:last-of-type')!
+    )
+    fireEvent.click(await screen.findByTestId(`artifact-row-${id}`))
+  }
+
+  const tabNames = () => screen.getAllByRole('tab').map((tab) => tab.textContent)
+
+  it('reads a pooled attachment once, and adds the tab after Properties with the count', async () => {
+    renderExplorer()
+    await openPooled('staged-report')
+    await waitFor(() => expect(tabNames()).toEqual(['Properties', 'Tool report']))
+    expect(readToolReport.mock.calls).toEqual([['case1', 'staged-report']])
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Tool report' }))
+    const strip = within(screen.getByTestId('artifact-tabs'))
+    // The count alone, as frames 1, 3 and 5 of the drawing show it.
+    expect(await within(strip.getByRole('tablist')).findByText('2')).toBeTruthy()
+    expect(strip.getByTestId('tool-report-adapter').textContent).toBe(
+      'Preview · read by the Sherlock adapter sherlock-csv.v1'
+    )
+    // ExampleForum's address is cap-a's under a trailing slash: the Case holds it.
+    fireEvent.click(strip.getByTestId('tool-report-held-0'))
+    expect(useAppStore.getState().selectedCaptureId).toBe('cap-a')
+    expect(readToolReport).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not read a pooled PDF', async () => {
+    renderExplorer()
+    await openPooled('staged-1')
+    await screen.findByTestId('properties-tab')
+    expect(tabNames()).toEqual(['Properties'])
+    expect(readToolReport).not.toHaveBeenCalled()
+  })
+
+  it('says in Properties that a file no adapter recognized was not read, with no tab', async () => {
+    readToolReport.mockResolvedValue({
+      status: 'report',
+      report: { ok: false, refusal: { kind: 'unknown-format', message: 'main says' } }
+    })
+    renderExplorer()
+    await openPooled('staged-report')
+    const props = within(await screen.findByTestId('properties-tab'))
+    expect(text((await props.findByText('Tool report')).nextSibling)).toBe(
+      'Not read as a tool report. No adapter reads this format. ' +
+        'Birdbrain reads Maigret JSON and Sherlock CSV.'
+    )
+    expect(tabNames()).toEqual(['Properties'])
+  })
+
+  it('shows a pool refusal in the tab with its reason, and no Properties line', async () => {
+    readToolReport.mockResolvedValue({ status: 'refused', reason: 'changed' })
+    renderExplorer()
+    await openPooled('staged-report')
+    expect(within(await screen.findByTestId('properties-tab')).queryByText('Tool report')).toBe(
+      null
+    )
+    fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+    expect(text(await screen.findByTestId('tool-report-refused'))).toBe(
+      'Not read as a tool report. The stored file does not match its recorded hash. ' +
+        'No records are shown.'
+    )
+  })
+
+  // Main answers the size limit before it compares hashes, so a file of 4 KB on arrival that
+  // is over the limit now is not the file that arrived.
+  const SIZE_LIMIT: StagingToolReportResult = {
+    status: 'report',
+    report: { ok: false, refusal: { kind: 'size-limit', message: 'main says' } }
+  }
+
+  it('shows a pooled file that grew past the size limit as changed, in the tab', async () => {
+    readToolReport.mockResolvedValue(SIZE_LIMIT)
+    renderExplorer()
+    await openPooled('staged-report')
+    fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+    expect(text(await screen.findByTestId('tool-report-refused'))).toBe(
+      'Not read as a tool report. The stored file does not match its recorded hash. ' +
+        'No records are shown.'
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'Properties' }))
+    expect(within(screen.getByTestId('properties-tab')).queryByText('Tool report')).toBeNull()
+  })
+
+  it('says in Properties that a file which arrived over the size limit was not read', async () => {
+    readToolReport.mockResolvedValue(SIZE_LIMIT)
+    vi.mocked(window.birdbrain.exhibits.inventory).mockResolvedValue({
+      caseId: 'case1',
+      rows: [...INVENTORY, { ...STAGED_REPORT, sizeBytes: 40_000_000 }]
+    })
+    renderExplorer()
+    await openPooled('staged-report')
+    const props = within(await screen.findByTestId('properties-tab'))
+    expect(text((await props.findByText('Tool report')).nextSibling)).toBe(
+      'Not read as a tool report. The file is over 32 MB, the limit for a tool report.'
+    )
+    expect(tabNames()).toEqual(['Properties'])
+  })
+
+  it('shows the reading state, then a failed read with a Retry that reads again', async () => {
+    let fail!: (reason: Error) => void
+    readToolReport.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          fail = reject
+        })
+    )
+    renderExplorer()
+    await openPooled('staged-report')
+    fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+    expect(await screen.findByTestId('tool-report-reading')).toBeTruthy()
+
+    fail(new Error('database is locked'))
+    expect(
+      await screen.findByText('Failed to load the tool report: database is locked')
+    ).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByTestId('tool-report-list')).toBeTruthy()
+    expect(readToolReport).toHaveBeenCalledTimes(2)
+  })
+
+  // The design reads the file each time the preview opens, and the read is what compares the
+  // bytes with the hash recorded on arrival, so an earlier reading never stands in for it.
+  function readOnce() {
+    let answer!: (result: StagingToolReportResult) => void
+    readToolReport.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve
+        })
+    )
+    return (result: StagingToolReportResult) => act(() => answer(result))
+  }
+  const CHANGED =
+    'Not read as a tool report. The stored file does not match its recorded hash. ' +
+    'No records are shown.'
+
+  it('reads the file again when the row is opened again, showing nothing of the earlier reading', async () => {
+    renderExplorer()
+    await openPooled('staged-report')
+    fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+    expect(await screen.findByTestId('tool-report-list')).toBeTruthy()
+
+    const answer = readOnce()
+    fireEvent.click(screen.getByTestId('artifact-row-staged-1'))
+    await waitFor(() => expect(tabNames()).toEqual(['Properties']))
+    fireEvent.click(screen.getByTestId('artifact-row-staged-report'))
+    await waitFor(() => expect(readToolReport).toHaveBeenCalledTimes(2))
+    fireEvent.click(screen.getByRole('tab', { name: 'Tool report' }))
+    expect(screen.getByTestId('tool-report-reading')).toBeTruthy()
+    expect(screen.queryByTestId('tool-report-list')).toBeNull()
+    expect(screen.queryByTestId('tool-report-capture')).toBeNull()
+
+    // The file changed on disk after the first reading.
+    await answer({ status: 'refused', reason: 'changed' })
+    expect(text(await screen.findByTestId('tool-report-refused'))).toBe(CHANGED)
+    expect(screen.queryByTestId('tool-report-list')).toBeNull()
+    expect(screen.queryByTestId('tool-report-capture')).toBeNull()
+  })
+
+  it('reads the file again when the Data screen opens again on the row', async () => {
+    const client = renderExplorer()
+    await openPooled('staged-report')
+    expect(await screen.findByRole('tab', { name: 'Tool report' })).toBeTruthy()
+    cleanup()
+
+    readToolReport.mockResolvedValueOnce({ status: 'refused', reason: 'missing' })
+    renderExplorer(client)
+    await openPooled('staged-report')
+    fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+    expect(text(await screen.findByTestId('tool-report-refused'))).toContain(
+      'The stored file is gone'
+    )
+    expect(readToolReport).toHaveBeenCalledTimes(2)
+  })
+
+  it('reads nothing on a window focus or a reconnect while the row stays selected', async () => {
+    renderExplorer()
+    await openPooled('staged-report')
+    fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+    expect(await screen.findByTestId('tool-report-list')).toBeTruthy()
+    try {
+      act(() => {
+        focusManager.setFocused(false)
+        focusManager.setFocused(true)
+        onlineManager.setOnline(false)
+        onlineManager.setOnline(true)
+      })
+      await act(async () => {})
+      expect(screen.getByTestId('tool-report-list')).toBeTruthy()
+      expect(readToolReport).toHaveBeenCalledTimes(1)
+    } finally {
+      focusManager.setFocused(undefined)
+      onlineManager.setOnline(true)
+    }
+  })
+
+  it('reads the row again when a Commit finds its stored file changed, and shows the refusal', async () => {
+    const commit = vi.fn(async () => ({
+      outcomes: [{ stagingId: 'staged-report', status: 'refused', reason: 'changed' }]
+    }))
+    Object.assign(window.birdbrain.staging, { commit })
+    renderExplorer()
+    await openPooled('staged-report')
+    fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+    expect(await screen.findByTestId('tool-report-list')).toBeTruthy()
+
+    const answer = readOnce()
+    fireEvent.click(screen.getByTestId('staging-commit-staged-report'))
+    await waitFor(() => expect(readToolReport).toHaveBeenCalledTimes(2))
+    expect(screen.getByTestId('tool-report-reading')).toBeTruthy()
+    expect(screen.queryByTestId('tool-report-list')).toBeNull()
+    await answer({ status: 'refused', reason: 'changed' })
+    expect(text(await screen.findByTestId('tool-report-refused'))).toBe(CHANGED)
+    expect(screen.queryByTestId('tool-report-capture')).toBeNull()
+  })
+
+  // Reading again must not make a Tool report tab appear on a file already found to be none.
+  it('shows no Tool report tab while a file an earlier reading found to be no report is read again', async () => {
+    const unknown: StagingToolReportResult = {
+      status: 'report',
+      report: { ok: false, refusal: { kind: 'unknown-format', message: 'main says' } }
+    }
+    readToolReport.mockResolvedValue(unknown)
+    renderExplorer()
+    await openPooled('staged-report')
+    expect(
+      await within(await screen.findByTestId('properties-tab')).findByText('Tool report')
+    ).toBeTruthy()
+
+    const answer = readOnce()
+    fireEvent.click(screen.getByTestId('artifact-row-staged-1'))
+    await waitFor(() =>
+      expect(within(screen.getByTestId('properties-tab')).queryByText('Tool report')).toBeNull()
+    )
+    fireEvent.click(screen.getByTestId('artifact-row-staged-report'))
+    await waitFor(() => expect(readToolReport).toHaveBeenCalledTimes(2))
+    expect(tabNames()).toEqual(['Properties'])
+    await answer(unknown)
+    expect(
+      await within(screen.getByTestId('properties-tab')).findByText('Tool report')
+    ).toBeTruthy()
+    expect(tabNames()).toEqual(['Properties'])
+  })
+
+  it('shows nothing of an earlier reading under Properties while the file is read again', async () => {
+    readToolReport.mockResolvedValue({
+      status: 'report',
+      report: { ok: false, refusal: { kind: 'unknown-format', message: 'main says' } }
+    })
+    renderExplorer()
+    await openPooled('staged-report')
+    const line = () => within(screen.getByTestId('properties-tab')).queryByText('Tool report')
+    await waitFor(() => expect(line()).toBeTruthy())
+
+    const answer = readOnce()
+    fireEvent.click(screen.getByTestId('artifact-row-staged-1'))
+    await waitFor(() => expect(line()).toBeNull())
+    fireEvent.click(screen.getByTestId('artifact-row-staged-report'))
+    await waitFor(() => expect(readToolReport).toHaveBeenCalledTimes(2))
+    expect(line()).toBeNull()
+
+    // The file changed on disk, and the refusal shows in the tab, not under Properties.
+    await answer({ status: 'refused', reason: 'changed' })
+    fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+    expect(text(await screen.findByTestId('tool-report-refused'))).toBe(CHANGED)
+    fireEvent.click(screen.getByRole('tab', { name: 'Properties' }))
+    expect(line()).toBeNull()
+  })
+
+  it('keeps main’s reasons when Properties is opened before the queue answers, until another row', async () => {
+    let answer!: (result: EnqueueResult) => void
+    const enqueue = vi.fn(
+      () =>
+        new Promise<EnqueueResult>((resolve) => {
+          answer = resolve
+        })
+    )
+    Object.assign(window.birdbrain.recapture, { enqueue })
+    Object.assign(window.birdbrain.egress, quietVpnWarning())
+    renderExplorer()
+    await openPooled('staged-report')
+    fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+    fireEvent.click(await screen.findByTestId('tool-report-select-all'))
+    fireEvent.click(screen.getByTestId('tool-report-capture'))
+    await waitFor(() => expect(enqueue).toHaveBeenCalledTimes(1))
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Properties' }))
+    expect(screen.queryByTestId('tool-report')).toBeNull()
+    const reason = 'Set an operator name in Settings first'
+    await act(async () =>
+      answer({ batchId: 'b1', accepted: 0, jobIds: [], rejected: [{ url: CODE, reason }] })
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'Tool report' }))
+    expect(text(await screen.findByTestId('tool-report-sent'))).toContain('0 queued, 1 rejected')
+    expect(
+      within(screen.getByTestId('tool-report-rejections'))
+        .getAllByRole('listitem')
+        .map((item) => item.textContent)
+    ).toEqual([`${CODE}: ${reason}`])
+
+    fireEvent.click(screen.getByTestId('artifact-row-staged-1'))
+    await waitFor(() => expect(tabNames()).toEqual(['Properties']))
+    fireEvent.click(screen.getByTestId('artifact-row-staged-report'))
+    fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+    expect(await screen.findByTestId('tool-report-list')).toBeTruthy()
+    expect(screen.queryByTestId('tool-report-sent')).toBeNull()
+  })
+
+  // Two pooled reports, each with CODE as its one address the Case does not hold.
+  describe('a Capture from a second pooled row while the first row’s waits', () => {
+    const OTHER_REPORT: InventoryStagedRow = {
+      ...STAGED_REPORT,
+      id: 'staged-report-2',
+      name: 'sherlock-2.csv',
+      path: 'case1/staging/staged-report-2.csv'
+    }
+    const WHY_FIRST = 'Points at a loopback address'
+    const WHY_OTHER = 'Set an operator name in Settings first'
+
+    beforeEach(() => {
+      vi.mocked(window.birdbrain.exhibits.inventory).mockResolvedValue({
+        caseId: 'case1',
+        rows: [...INVENTORY, STAGED_REPORT, OTHER_REPORT]
+      })
+    })
+
+    function pendingEnqueues() {
+      const answers: ((result: EnqueueResult) => void)[] = []
+      const enqueue = vi.fn<(params: { urls: string[] }) => Promise<EnqueueResult>>(
+        () =>
+          new Promise((resolve) => {
+            answers.push(resolve)
+          })
+      )
+      const egress = quietVpnWarning()
+      Object.assign(window.birdbrain.recapture, { enqueue })
+      Object.assign(window.birdbrain.egress, egress)
+      const answer = (call: number, reason: string) =>
+        act(async () =>
+          answers[call]({
+            batchId: 'b',
+            accepted: 0,
+            jobIds: [],
+            rejected: [{ url: CODE, reason }]
+          })
+        )
+      return { enqueue, egress, answer }
+    }
+
+    async function selectAllOn(id: string) {
+      fireEvent.click(screen.getByTestId(`artifact-row-${id}`))
+      fireEvent.click(await screen.findByRole('tab', { name: 'Tool report' }))
+      fireEvent.click(await screen.findByTestId('tool-report-select-all'))
+      return screen.getByTestId('tool-report-capture') as HTMLButtonElement
+    }
+
+    const reasons = () =>
+      within(screen.getByTestId('tool-report-rejections'))
+        .getAllByRole('listitem')
+        .map((item) => item.textContent)
+
+    // The first row's Capture waits on main while the Operator sends one from the other row.
+    async function sendFromBoth() {
+      const queue = pendingEnqueues()
+      renderExplorer()
+      await openPooled('staged-report')
+      fireEvent.click(await selectAllOn('staged-report'))
+      await waitFor(() => expect(queue.enqueue).toHaveBeenCalledTimes(1))
+      const other = await selectAllOn('staged-report-2')
+      expect(other.disabled).toBe(false)
+      fireEvent.click(other)
+      await waitFor(() => expect(queue.enqueue).toHaveBeenCalledTimes(2))
+      expect(queue.enqueue.mock.calls.map(([{ urls }]) => urls)).toEqual([[CODE], [CODE]])
+      for (const call of [0, 1]) {
+        expect(queue.egress.checkVpnWarning.mock.invocationCallOrder[call]).toBeLessThan(
+          queue.enqueue.mock.invocationCallOrder[call]
+        )
+      }
+      return queue
+    }
+
+    it('keeps the first row’s answer on it when it answers before the other row', async () => {
+      const { answer } = await sendFromBoth()
+      const first = await selectAllOn('staged-report')
+      expect(first.disabled).toBe(true)
+
+      await answer(0, WHY_FIRST)
+      expect(reasons()).toEqual([`${CODE}: ${WHY_FIRST}`])
+      expect(first.disabled).toBe(false)
+      await answer(1, WHY_OTHER)
+      expect(reasons()).toEqual([`${CODE}: ${WHY_FIRST}`])
+    })
+
+    it('keeps the first row’s answer on it when the other row answers first', async () => {
+      const { answer } = await sendFromBoth()
+      await answer(1, WHY_OTHER)
+      expect(reasons()).toEqual([`${CODE}: ${WHY_OTHER}`])
+
+      const first = await selectAllOn('staged-report')
+      expect(screen.queryByTestId('tool-report-sent')).toBeNull()
+      expect(first.disabled).toBe(true)
+      await answer(0, WHY_FIRST)
+      expect(reasons()).toEqual([`${CODE}: ${WHY_FIRST}`])
+    })
   })
 })

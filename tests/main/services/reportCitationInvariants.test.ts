@@ -25,7 +25,6 @@ import sharp from 'sharp'
 import { initDatabase, closeDatabase, getDb } from '@main/services/db/core'
 import { createCase } from '@main/services/db/caseRepo'
 import { initStorage, ensureCaseDir } from '@main/services/storage'
-import { defaultCaptureStore } from '@main/services/captureStore'
 import { appendManifestEntry, initManifest } from '@main/services/manifest'
 import {
   ingestMhtmlCapture,
@@ -194,7 +193,7 @@ describe('report citation invariants', () => {
       httpStatus: 200,
       extensionVersion: '',
       operatorId: 'op',
-      operatorName: '',
+      operatorName: 'Test Operator',
       toolVersion: '0.1.0'
     })
   }
@@ -291,19 +290,8 @@ describe('report citation invariants', () => {
         })
       }
     },
-    {
-      name: 'page archive deleted after ingest',
-      include: FULL,
-      setup: async () => {
-        const { capture } = await ingest(
-          '<html>e</html>',
-          'https://example.com/e',
-          'E',
-          await png()
-        )
-        rmSync(defaultCaptureStore.artifactPaths(caseId, capture.id, 'mhtml').abs)
-      }
-    },
+    // No scenario deletes a signed page archive: that export writes no package
+    // to cite from (#2225, pinned in export.test.ts).
     {
       name: 'duplicate content hash sharing one token',
       include: FULL,
@@ -432,15 +420,12 @@ describe('report citation invariants', () => {
 
     expect(runbookSteps.map(([n]) => n)).toEqual(runbookSteps.map((_, i) => i + 1))
     expect(reportSteps.map((title, i) => [title, runbookSteps[i]?.[1]])).toEqual([
-      ['Check file integrity against the index.', 'File integrity (index self-consistency)'],
+      ['Check file integrity against the index.', 'File hashes against the unsigned index'],
       ['Check the entry signatures.', 'Entry signature (`schemaVersion` 2 and above)'],
       ['Recompute each entry hash.', 'Recompute `entryHash` (canonicalization recipe)'],
       ['Check the chain linkage.', 'Chain linkage'],
-      [
-        'Bind the content to its manifest entries.',
-        'Content bind (load-bearing for the evidence itself)'
-      ],
-      ['Validate the timestamp tokens.', 'Timestamp (canonical TSA verification)']
+      ['Bind the content to its manifest entries.', 'Content bind (the exhibit files themselves)'],
+      ['Validate the timestamp tokens.', "Timestamp (the authority's signature)"]
     ])
     expect(reportSteps).toHaveLength(runbookSteps.length)
   })

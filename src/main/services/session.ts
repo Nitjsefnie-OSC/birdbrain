@@ -24,13 +24,22 @@ export interface SessionSnapshot {
   sessionActive: boolean
   captureCount: number
   extensionLastSeen: number
+  // When the running Capture Session started, from `now()`, or null while none runs. The
+  // launched browser's panel shows how long it has run.
+  startedAt: number | null
 }
 
 export interface SessionServiceDeps {
   // Fired whenever active case / recording / capture count changes.
   emitSessionChange?: (state: SessionStateEvent) => void
-  // Fired on the rising and falling edge of extension reachability only.
-  emitExtensionConnection?: (connected: boolean) => void
+  // Fired on the rising and falling edge of extension reachability, and when a connected
+  // extension reports a version other than the one it reported before. The version is null when
+  // the extension reported none, and on the falling edge.
+  emitExtensionConnection?: (connected: boolean, version: string | null) => void
+  // Fired once when a running Capture Session stops, after the change is notified: from
+  // stop(), or from deactivateCase() for a Case deleted while one ran. A launched browser
+  // closes from here, so every path that stops a session closes it.
+  onSessionEnded?: () => void
   // Injection seams for tests; both default to the constants above.
   extensionTimeoutMs?: number
   heartbeatPollMs?: number
@@ -39,12 +48,19 @@ export interface SessionServiceDeps {
 
 export interface SessionService {
   snapshot: () => SessionSnapshot
-  activateCase: (caseId: string) => void
+  // Returns whether the Case asked for is now the Active Case: false when a pin refused it.
+  activateCase: (caseId: string) => boolean
   deactivateCase: () => void
   start: () => void
   stop: () => void
+  // A launched browser pins the Active Case it launched into: while pinned, activating another
+  // Case leaves the Active Case as it is and notifies nothing. The pin lifts when the Capture
+  // Session stops or the Case is deactivated.
+  pinActiveCase: () => void
+  unpinActiveCase: () => void
   countCapture: () => void
-  touchExtension: () => void
+  // `version` is what the extension reported on its status check; it defaults to none.
+  touchExtension: (version?: string | null) => void
   // Falling-edge check. Called by the heartbeat monitor, and directly by tests.
   expireExtensionIfStale: () => void
   isExtensionConnected: () => boolean
@@ -57,6 +73,7 @@ export function createSessionService(deps: SessionServiceDeps = {}): SessionServ
   const {
     emitSessionChange,
     emitExtensionConnection,
+    onSessionEnded,
     extensionTimeoutMs = DEFAULT_EXTENSION_TIMEOUT_MS,
     heartbeatPollMs = DEFAULT_HEARTBEAT_POLL_MS,
     now = Date.now
@@ -66,17 +83,30 @@ export function createSessionService(deps: SessionServiceDeps = {}): SessionServ
   let sessionActive = false
   let captureCount = 0
   let extensionLastSeen = 0
+  let extensionVersion: string | null = null
+  let casePinned = false
+  let startedAt: number | null = null
   let heartbeatInterval: ReturnType<typeof setInterval> | null = null
 
   const snapshot = (): SessionSnapshot => ({
     activeCaseId,
     sessionActive,
     captureCount,
-    extensionLastSeen
+    extensionLastSeen,
+    startedAt
   })
 
   const notifyChange = (): void => {
     emitSessionChange?.({ sessionActive, activeCaseId, captureCount })
+  }
+
+  const endSession = (): void => {
+    const wasActive = sessionActive
+    sessionActive = false
+    startedAt = null
+    if (wasActive) casePinned = false
+    notifyChange()
+    if (wasActive) onSessionEnded?.()
   }
 
   // 0 is the never-seen sentinel, not a timestamp. Without the guard a clock
@@ -91,7 +121,7 @@ export function createSessionService(deps: SessionServiceDeps = {}): SessionServ
   // register as a rising edge.
   const expireExtensionIfStale = (): void => {
     if (!isExtensionConnected() && extensionLastSeen > 0) {
-      emitExtensionConnection?.(false)
+      emitExtensionConnection?.(false, null)
       extensionLastSeen = 0
     }
   }
@@ -99,9 +129,14 @@ export function createSessionService(deps: SessionServiceDeps = {}): SessionServ
   return {
     snapshot,
 
+    // Opening a Case in the app calls this and ignores the answer, so a pin refuses silently
+    // there: reading another Case mid-session still works, and the Capture Session stays where it
+    // was. The capture server reports a refusal to the popup, which names the Case it sends to.
     activateCase: (caseId) => {
+      if (casePinned && caseId !== activeCaseId) return false
       activeCaseId = caseId
       notifyChange()
+      return true
     },
 
     // Clears the active case and stops recording, for a case that has just
@@ -111,19 +146,25 @@ export function createSessionService(deps: SessionServiceDeps = {}): SessionServ
     // offering to record into it, and `start()` would then be refused.
     deactivateCase: () => {
       activeCaseId = null
-      sessionActive = false
-      notifyChange()
+      casePinned = false
+      endSession()
     },
 
     start: () => {
       sessionActive = true
       captureCount = 0
+      startedAt = now()
       notifyChange()
     },
 
-    stop: () => {
-      sessionActive = false
-      notifyChange()
+    stop: endSession,
+
+    pinActiveCase: () => {
+      casePinned = true
+    },
+
+    unpinActiveCase: () => {
+      casePinned = false
     },
 
     // Deliberately silent: the pre-refactor code incremented the count without
@@ -133,10 +174,15 @@ export function createSessionService(deps: SessionServiceDeps = {}): SessionServ
       captureCount++
     },
 
-    touchExtension: () => {
+    // An extension reloaded at chrome://extensions can poll again before the window closes, so
+    // its first poll need be no rising edge. Its new version is pushed all the same, or the
+    // warning about the old copy would stay.
+    touchExtension: (version = null) => {
       const wasConnected = isExtensionConnected()
+      const versionChanged = version !== extensionVersion
       extensionLastSeen = now()
-      if (!wasConnected) emitExtensionConnection?.(true)
+      extensionVersion = version
+      if (!wasConnected || versionChanged) emitExtensionConnection?.(true, version)
     },
 
     expireExtensionIfStale,
@@ -160,6 +206,8 @@ export function createSessionService(deps: SessionServiceDeps = {}): SessionServ
       sessionActive = false
       captureCount = 0
       extensionLastSeen = 0
+      casePinned = false
+      startedAt = null
     }
   }
 }

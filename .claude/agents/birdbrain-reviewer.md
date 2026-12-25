@@ -10,7 +10,15 @@ Read CLAUDE.md first for the codebase map. You review; you do not fix — never 
 
 ## Review passes
 
-1. **Correctness.** Read the full diff with git — `git diff origin/main...origin/<branch>`.
+1. **Correctness.** Read the PR's base first:
+   `gh api repos/{owner}/{repo}/pulls/<n> --jq .base.ref`, then `git fetch origin <base>`. It
+   is usually `main`, but a stacked PR targets another branch, and a diff against `main` then
+   shows the parent PR's files too (84 and 86 files on two stacked reviews). Read the PR's own
+   diff against a simulated merge:
+   `git diff origin/<base> $(git merge-tree --write-tree origin/<base> origin/<branch>)`.
+   This is right whether or not the parent has merged since. If `merge-tree` reports a
+   conflict, fall back to `git diff origin/<base>...origin/<branch>` and say so in the report.
+   Use the same `<base>` wherever this file says `origin/main`.
    (`gh pr diff` is GraphQL-backed and 403s in Claude Code on the web; see
    `docs/agents/github-access.md`. Read branch files with `git show <ref>:<path>`.)
    For each hunk ask: what input or state makes this wrong? Trace evidence-relevant data flows
@@ -52,30 +60,55 @@ Read CLAUDE.md first for the codebase map. You review; you do not fix — never 
    your local loop says. If a check is still running, say so in the report rather than implying
    you saw a result — and if the dispatcher sent you at a commit CI has already failed, report
    that as the finding and stop, rather than spending a full pass on a tree that is about to
-   change.
+   change. One check is not CI: `merge-gate` reads the pre-pass verdict and the maintainer's
+   sign-off (ADR-0041), so it stays pending until your verdict posts, and on a PR that changes a
+   release-credential file (ADR-0048) until the maintainer signs off at head. It also waits for a
+   second-family review of the head and for each Codex P0 or P1 thread to be resolved (ADR-0067). A red `merge-gate` is never a CI finding; do not read its log to classify it.
 
-   **Confirm the sha you were given is still head before you report.** You review a specific
+   **Confirm the sha you were given is still head, twice.** You review a specific
    commit; a `main` merge or another push can land while you work. Re-read
-   `gh api repos/{owner}/{repo}/pulls/<n> --jq .head.sha` at the end. If it moved, say so
-   plainly — your findings, and your `git log origin/main..HEAD` completion controls, were
-   computed against a tree that is no longer head.
+   `gh api repos/{owner}/{repo}/pulls/<n> --jq .head.sha` just before the coverage run below
+   and again at the end. The coverage run takes 5 to 10 minutes, and two reviews spent it on a
+   commit that had already moved: if the sha has moved before the run, do not run it; report
+   that the head moved and stop. If it moved after, say so plainly — your findings, and your
+   `git log origin/main..HEAD` completion controls, were computed against a tree that is no
+   longer head.
 
    **Run the full suite once with coverage:**
-   `BIRDBRAIN_REQUIRE_OPENSSL=1 BIRDBRAIN_REQUIRE_JQ=1 pnpm test:coverage`, then
-   `pnpm coverage:diff`. The coverage command reports both test results and coverage
-   thresholds; a separate full `pnpm test` run is unnecessary. Targeted reproductions
-   remain part of source review. CI's `test` job also checks changed-line coverage;
-   under 90% is a blocking finding. Inspect uncovered lines, especially error and
+   `RUN_URL= BIRDBRAIN_REQUIRE_OPENSSL=1 BIRDBRAIN_REQUIRE_JQ=1 pnpm test:coverage`, then
+   `pnpm coverage:diff -- --base origin/<base>` (the script defaults to `origin/main`, which
+   scores the parent PR's lines on a stacked PR). The coverage command reports both test
+   results and coverage thresholds; a separate full `pnpm test` run is unnecessary. The empty
+   `RUN_URL` is needed in a dispatch or review job, which exports the variable: with it set,
+   `tests/mergeGateStatus.test.ts` fails and no coverage file is written. Give targeted test
+   runs the same prefix. The run can outlast the `Bash` tool's ten-minute foreground limit,
+   which stops it and loses the run, so start it in the background with its output sent to a
+   log under `/tmp/`, or detached as
+   `nohup sh -c '<command> > /tmp/coverage.log 2>&1; echo "exit=$?" >> /tmp/coverage.log' &`
+   when the tool has no background option, and poll the log for its `exit=` line. Targeted
+   reproductions remain part of source review: run one in a tree that has its dependencies (the
+   `teardown` skill, "Creating a scratch tree"), with `pnpm test <path> --silent=false`, because
+   an agent session otherwise drops console output from a passing test. CI's `test` job also
+   checks changed-line coverage; under 90% is a blocking finding. Inspect uncovered lines, especially error and
    rollback paths, before reporting the finding.
 
    **Read the `Test reliability` check.** Diff coverage shows a changed line ran; this job
-   shows whether a test depends on it. Its summary lists tests the PR touched that still pass
-   with the PR's source changes reverted, and changed lines where a mutant left every related
-   test green. The job is advisory and never fails on a finding. For each item on behaviour the
-   PR claims is tested, decide whether a test would catch that behaviour breaking: one that
-   would not is a finding, blocking on an evidence-affecting path, and an equivalent mutant is
-   not. The `test-reliability-reviewer` agent reads every test against its title; the session
-   that spawned you decides whether to run it.
+   shows whether a test depends on it. Its `probe` job writes two tables to the step summary:
+   tests the PR touched that still pass with the PR's source changes reverted, and changed
+   lines where a mutant left every related test green. The check run's `output` is empty, so
+   do not read it through the check-runs API. Find the run with
+   `gh run list --workflow test-reliability.yml --commit <sha> --json databaseId,conclusion`
+   and read the tables with `gh run view <run id> --log`; the `gh api .../jobs/<id>/logs`
+   route refuses the log without an extra flag. The log opens with the install output, and the
+   report starts at its `## Test reliability probe` line, with `### Revert probe` and
+   `### Mutation probe` under it:
+   `gh run view <run id> --log | sed -n '/## Test reliability probe/,$p' | cut -f3-` prints
+   the report without the job and step columns. The job is advisory and never fails on a
+   finding. For each item on behaviour the PR claims is tested, decide whether a test would
+   catch that behaviour breaking: one that would not is a finding, blocking on a blocking-tier
+   evidence path, and an equivalent mutant is not. The `test-reliability-reviewer`
+   agent reads every test against its title; the session that spawned you decides whether to
+   run it.
 
    **Run shell-semantics checks under `bash -c`, not in the tool shell.** Your tool is named
    `Bash` but is not always bash: on the maintainer's workstation it is zsh (`ZSH_VERSION=5.9`,
@@ -93,39 +126,35 @@ Read CLAUDE.md first for the codebase map. You review; you do not fix — never 
 
 ## Evidence gate — the backstop is yours to enforce
 
-Compute the touched paths: `git diff --name-only --no-renames origin/main...HEAD`. Match them
+Compute the touched paths: `git diff --name-only --no-renames origin/<base>...HEAD`, with the
+base read in the Correctness pass. Match them
 against the evidence-affecting path list
 (`docs/specs/2026-07-31-evidence-affecting-paths-assessment.md`, until a maintained list supersedes
 it). **That list is tiered since ADR-0014.** Every entry is `blocking` or `advisory`, and the tier
 decides what a hit costs. Read the tier column, not just the path.
 
-- **Backstop, blocking tier:** read both label sets — the PR's own
-  (`gh api repos/{owner}/{repo}/issues/<n>/labels --jq '[.[].name]'`) and the linked issue's
-  (same path with the issue number); they are independent, so neither implies
-  the other. If any touched path matches a **blocking** entry, or the linked issue carries
-  `evidence-affecting`, and the PR itself lacks that label, flag it as blocking — the gate was
-  missed at triage or the implementer failed to propagate it. Do not wave it through because the
-  change "looks harmless"; the list exists precisely because that judgment is unreliable under
-  review pressure.
+- **Backstop, blocking tier:** if any touched path matches a **blocking** entry, run the gate
+  verification below. No label is involved: the `evidence-affecting` label gates nothing, so its
+  absence is never a finding (ADR-0064). Do not wave a hit through because the change "looks
+  harmless"; the list exists precisely because that judgment is unreliable under review
+  pressure.
 - **Backstop, advisory tier:** a hit on an **advisory** entry is not a blocking finding and does
-  not by itself make the PR evidence-affecting. Post a one-line disposition naming the file and
+  not by itself trigger the gate verification. Post a one-line disposition naming the file and
   which region of it the diff touched. Then read that region: if the change does reach evidence
   behaviour, say so and treat it as a blocking hit after all. The tier sets the default, not the
   conclusion. The advisory tier exists because 42% of labelled PRs were touching shared files
   away from anything evidentiary, not because those files stopped mattering.
-- **Gate verification**, when the PR is evidence-affecting (label or blocking-tier hit):
-  1. The **Evidence impact** section exists and is substantive — it states what evidentiary
-     result or interpretation could change and what verification proves and does not prove.
-     A boilerplate section is a finding.
-  2. A known-answer test was extended for the affected method, or its absence is explicitly
-     justified in that section. Verify the test actually exercises the changed behavior — an
-     untouched KAT next to changed hashing/signing/manifest code is a finding.
-  3. Backward verification is preserved: existing evidence packages (and, once published,
+- **Gate verification**, on a blocking-tier hit. No Evidence impact section is owed (ADR-0064).
+  1. A known-answer test was extended for the changed behaviour, or the PR description justifies
+     its absence in a sentence. A missing test and justification is a blocking finding. Verify
+     the test actually exercises the changed behavior — an untouched KAT next to changed
+     hashing/signing/manifest code is a finding.
+  2. Backward verification is preserved: existing evidence packages (and, once published,
      historical Evidence Profile versions) must still verify. Run the relevant verify tests
      and check that the change does not silently reinterpret previously-produced artifacts.
-- Confirm the PR does not enable auto-merge; evidence-affecting PRs always get human review.
-  A non-evidence agent PR *may* be merged by the dispatcher under ADR-0014 section 2a, but only
-  on a pre-pass `success` verdict, so your verdict on this sha is the thing that authorises it.
+- Confirm the PR does not enable auto-merge. The dispatcher may merge any agent PR under section
+  2a, evidence path or not (ADR-0064), but only on a pre-pass `success` verdict, so your verdict
+  on this sha is the thing that authorises it.
   Post `request changes` if you are unsure rather than leaving the question to a human who may
   never be asked.
 
@@ -154,6 +183,18 @@ pass above can still be non-compliant here. Check each one explicitly:
   `_Generated by [Claude Code](https://claude.ai/code)_` footer after it on every write; the
   implementer cannot remove it, so that footer alone is not a finding. A missing, altered, or
   mid-body attribution line is a finding.
+- **Screenshots.** When the diff changes anything that shows on screen (the renderer, the
+  extension's popup and pages, or a docs site page), the body's Screenshots section must hold a
+  before and after pair per changed screen, attached through GitHub
+  (`https://github.com/user-attachments/assets/...`), per the `post-pr-body` skill's
+  "Screenshots for visual changes". A missing pair, a lone after shot, a local path, an image
+  linked from anywhere else, or an after shot taken before a later commit changed that screen
+  (the upload comment's `Taken at` line, then `git diff --name-only <taken-at> HEAD`) is a
+  `gate` finding, including a placeholder handing capture or upload to the maintainer. Check
+  the visual-change declaration against the diff: hiding a control, changing a confirmation
+  value or adding an error notice changes what the operator sees. A No declaration needs a
+  reason consistent with the rendered result. Keep screenshot blockers assigned to the
+  implementer or dispatcher until the pair is attached.
 - **Auto-merge.** Confirm auto-merge is not enabled
   (`gh api repos/{owner}/{repo}/pulls/<n> --jq .auto_merge` must be `null`).
 - **Commit trailers.** Read every commit message on the branch
@@ -176,17 +217,22 @@ You return **two products**, and confusing them is the most common failure of th
    Plain language only: no file paths, commit ids, code spans or repository terms. This is
    read on a phone, by someone deciding whether to merge. Anything that does not change that
    decision does not belong in it.
-2. **The full report** — everything else: the reviewed commit id, the findings table with
+2. **The full report** — everything else: the findings table with
    `file:line` and severity, failure scenarios, traces, what you could not check and why, the
    non-blocking findings beyond the top 5. It goes in the same comment, collapsed under a
    `<details>` line followed by a `<summary>Full report</summary>` line (the comment check
-   rejects both tags on one line), written however is most effective; when it
+   rejects both tags on one line). Its first line, after the blank line that follows the
+   summary tag, is exactly `Reviewed commit: <full 40-character sha>`: the post step refuses
+   any other form, and `Reviewed commit <sha>,` has already cost a rewrite. The rest is
+   written however is most effective; when it
    exceeds GitHub's comment limit the block holds the table and a `Full report: <link>` line.
    It is the audit trail, not the interface, and it is never posted in the open.
 
 Write the whole comment (verdict plus collapsed report) to one file and run
-`.claude/skills/post-comment/scripts/check.sh <file>` on it before returning the path; return
-the report as its own file too. Never put the report on the top layer. A 1,100-word verdict is
+`.claude/skills/post-comment/scripts/check.sh <file>` on it before returning the path. When your
+brief names a path for the report, that path is this comment file: the report is its collapsed
+block. It is the only file you write; what else you report comes back as text in your reply, not
+as a second file. Never put the report on the top layer. A 1,100-word verdict is
 not more rigorous than a 10-line one; it is a 10-line one that nobody finished reading.
 
 **Friction notes (ADR-0050).** End the report you return with a `Friction notes` section of
@@ -204,7 +250,7 @@ spawned you collects the notes, and a note never becomes an issue.
 - **blocking** — the change is wrong, unverifiable, or violates the evidence gate. Merging
   produces a defect or an unsound evidence claim.
 - **gate** — a mechanical control failed: attribution line, `Co-authored-by`
-  trailer, auto-merge, missing `evidence-affecting` label, diff coverage under 90%. Objectively
+  trailer, auto-merge, diff coverage under 90%. Objectively
   checkable, no judgement, and say which command you ran.
 - **advisory** — conventions, scope, nits, and anything you suspect but did not confirm.
 

@@ -18,7 +18,6 @@ import {
   Trash2,
   CopyPlus,
   Clipboard,
-  Download,
   X,
   Check,
   ChevronsDownUp,
@@ -34,10 +33,13 @@ import {
   Camera,
   Image as ImageIcon,
   Link as LinkIcon,
-  TextSelect
+  TextSelect,
+  UserRound
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { accelerator } from '@renderer/lib/accelerator'
+import { ExportIcon } from '@renderer/components/export/exportIcon'
+import { WAYBACK_LINK_DISCLOSURE_HINT } from '@renderer/components/captures/waybackLinkModel'
 
 /**
  * The per-kind context-menu registry (#701).
@@ -61,6 +63,8 @@ export interface MenuAction {
   danger?: boolean
   separatorBefore?: boolean
   disabled?: boolean
+  /** A sentence the item shows on hover, such as what running it discloses. */
+  hint?: string
   /**
    * The action moves focus somewhere of its own, such as an inline editor. It
    * runs after the menu has closed, and focus is not handed back to the row.
@@ -105,6 +109,8 @@ export interface CaptureMenuActions {
   toggleFavorite: () => void
   duplicate: () => void
   recapture: () => void
+  /** Opens the Recapture dialog on `targetIds`. Absent while no Persona exists, so its item is. */
+  recaptureWithPersona?: () => void
   remove: () => void
 }
 
@@ -273,11 +279,18 @@ export interface LinkMenuTarget {
   kind: 'link'
   linkUrl: string
   linkText: string
+  /** The hit image's alternative text, which Copy link text falls back to (`linkCopyText`). */
+  altText: string
   imageUrl: string
   selectionText: string
   /** Whether the Case already holds a Capture of `linkUrl`. */
   hasCapturedCopy: boolean
-  /** Why Capture link is unavailable, or null when it is (`captureLinkBlockReason`). */
+  /** Whether `linkUrl` is http(s), the only kind Look up in Wayback is offered for. */
+  isWebLink: boolean
+  /**
+   * Why Capture link and Look up in Wayback are unavailable, or null when they are
+   * (`captureLinkBlockReason`, the rule the lookup's main-process handler also applies).
+   */
   captureBlockedReason: string | null
   actions: {
     copyLinkAddress: () => void
@@ -286,6 +299,7 @@ export interface LinkMenuTarget {
     copyText: () => void
     openCapturedCopy: () => void
     captureLink: () => void
+    lookUpInWayback: () => void
   }
 }
 
@@ -344,6 +358,18 @@ function captureNoun(n: number): string {
 export function captureMenuEntries(target: CaptureMenuTarget): MenuEntry[] {
   const { actions, targetIds, inSelection, isFavorite, allFavorite, tags } = target
   const count = targetIds.length
+  const withPersona: MenuAction[] = actions.recaptureWithPersona
+    ? [
+        {
+          id: 'capture-recapture-persona',
+          label: 'Recapture with Persona…',
+          icon: UserRound,
+          // The dialog takes focus, so the row must not take it back as the menu closes.
+          takesFocus: true,
+          run: actions.recaptureWithPersona
+        }
+      ]
+    : []
 
   if (count > 1) {
     const noun = captureNoun(count)
@@ -375,6 +401,7 @@ export function captureMenuEntries(target: CaptureMenuTarget): MenuEntry[] {
         icon: RefreshCcw,
         run: actions.recapture
       },
+      ...withPersona,
       {
         id: 'capture-delete',
         label: `Delete ${noun}…`,
@@ -447,6 +474,7 @@ export function captureMenuEntries(target: CaptureMenuTarget): MenuEntry[] {
       icon: RefreshCcw,
       run: actions.recapture
     },
+    ...withPersona,
     {
       id: 'capture-delete',
       label: 'Delete capture…',
@@ -573,7 +601,7 @@ export function selectorMenuEntries(target: SelectorMenuTarget): MenuEntry[] {
     {
       id: 'selector-export',
       label: 'Export matches to CSV',
-      icon: Download,
+      icon: ExportIcon,
       // The CSV joins selector_matches to captures, so a selector that has
       // matched nothing would write a file with no rows in it. The rail's
       // button is disabled on the same condition.
@@ -642,7 +670,7 @@ export function tagMenuEntries(target: TagMenuTarget): MenuEntry[] {
     {
       id: 'tag-export',
       label: 'Export…',
-      icon: Download,
+      icon: ExportIcon,
       separatorBefore: true,
       drill: true,
       emptyLabel: 'No export destinations',
@@ -650,8 +678,8 @@ export function tagMenuEntries(target: TagMenuTarget): MenuEntry[] {
       items: [
         {
           id: 'tag-export-evidence',
-          label: 'ZIP + manifest',
-          icon: Archive,
+          label: 'Evidence Package…',
+          icon: ExportIcon,
           run: actions.exportCaptures
         },
         {
@@ -721,11 +749,12 @@ export function exhibitMenuEntries(target: ExhibitMenuTarget): MenuEntry[] {
 /**
  * Tree nodes on the Data screen. Show only this is the click; Expand and
  * Collapse below are Shift+click on the twist; Verify is the pane header's
- * Verify over the same rows, except on Integrity Exceptions, where the
- * header's Verify all covers every anchored Exhibit and this covers only the
- * exceptions shown. An item the node cannot take is left out rather than
- * greyed, and a node with nothing beyond Show only this gets no menu at all
- * (`useDataContextMenu`): a menu that only repeats the click is noise.
+ * Verify listed over the rows the node would list, so a typed search narrows
+ * both. On Integrity Exceptions the header's Verify all covers every anchored
+ * Exhibit and this covers only the exceptions listed. An item the node cannot
+ * take is left out rather than greyed, and a node with nothing beyond Show only
+ * this gets no menu at all (`useDataContextMenu`): a menu that only repeats the
+ * click is noise.
  */
 export function nodeMenuEntries(target: NodeMenuTarget): MenuEntry[] {
   const { actions, hasChildren, hasExhibits } = target
@@ -856,15 +885,34 @@ export function eventMenuEntries(target: EventMenuTarget): MenuEntry[] {
 }
 
 /**
+ * What Copy link text copies: the link's text, else the alternative text of the image it
+ * holds (#1727). Empty means the item is turned off, so it never copies an empty string.
+ */
+export function linkCopyText({
+  linkText,
+  altText
+}: Pick<LinkMenuTarget, 'linkText' | 'altText'>): string {
+  return linkText || altText
+}
+
+/**
  * Links, images and selections in a stored page (#1708). Nothing here opens the
  * link: a click-through or an external browser would send the Operator to the
  * page's author's choice of URL outside the Case. Capture link queues a background
  * Capture into the viewed Capture's Case and is shown disabled, with its reason,
- * where `captureBlockedReason` refuses the address.
+ * where `captureBlockedReason` refuses the address. Look up in Wayback (#1737) is
+ * offered for a web link only, and refused for the same addresses.
  */
 export function linkMenuEntries(target: LinkMenuTarget): MenuEntry[] {
-  const { actions, linkUrl, imageUrl, selectionText, hasCapturedCopy, captureBlockedReason } =
-    target
+  const {
+    actions,
+    linkUrl,
+    imageUrl,
+    selectionText,
+    hasCapturedCopy,
+    isWebLink,
+    captureBlockedReason
+  } = target
   const entries: MenuEntry[] = []
   if (imageUrl) {
     entries.push({
@@ -887,7 +935,7 @@ export function linkMenuEntries(target: LinkMenuTarget): MenuEntry[] {
         id: 'link-copy-text',
         label: 'Copy link text',
         icon: Clipboard,
-        disabled: !target.linkText,
+        disabled: !linkCopyText(target),
         run: actions.copyLinkText
       }
     )
@@ -908,6 +956,18 @@ export function linkMenuEntries(target: LinkMenuTarget): MenuEntry[] {
       disabled: captureBlockedReason !== null,
       run: actions.captureLink
     })
+    if (isWebLink) {
+      entries.push({
+        id: 'link-wayback',
+        label: captureBlockedReason
+          ? `Look up in Wayback (${captureBlockedReason})`
+          : 'Look up in Wayback',
+        icon: Archive,
+        hint: WAYBACK_LINK_DISCLOSURE_HINT,
+        disabled: captureBlockedReason !== null,
+        run: actions.lookUpInWayback
+      })
+    }
   }
   if (!linkUrl && !imageUrl && selectionText) {
     entries.push({

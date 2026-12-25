@@ -1,20 +1,48 @@
 import { useEffect } from 'react'
 import { useAppStore } from '@renderer/stores/appStore'
 import { queryClient } from '@renderer/lib/queryClient'
-import { queryKeys } from '@renderer/lib/queries'
+import { queryKeys } from '@renderer/lib/api/keys'
+import { refetchAnnotationsAfterSync } from '@renderer/lib/api/annotations'
 import { invalidateAfterTagApply } from '@renderer/lib/api/tags'
 import { invalidateNoteQueries } from '@renderer/lib/api/notes'
+import { sessionQueryOptions } from '@renderer/lib/api/session'
+import {
+  followLaunchedBrowserPopOut,
+  followLaunchedBrowserStatus
+} from '@renderer/lib/api/launchedBrowser'
 import { router } from '@renderer/router'
 import type { Capture } from '@shared/types'
 
 export function useServerStatus() {
   useEffect(() => {
-    const unsubExtension = window.birdbrain.onExtensionConnection(({ connected }) => {
-      useAppStore.getState().setConnectedToExtension(connected)
+    const unsubExtension = window.birdbrain.onExtensionConnection((event) => {
+      useAppStore.getState().setExtensionConnection(event)
     })
 
+    // The store starts Idle on every load, and main pushes only on a change, so a reload during a
+    // Capture Session read Idle until a Case route activated (#815). The read always asks main,
+    // and yields to a push, which is newer. It does not navigate: the start screen is the restore
+    // hook's choice. A failed read leaves the store Idle; the query cache logs the failure.
+    let pushed = false
+    let unmounted = false
+    queryClient
+      .fetchQuery({ ...sessionQueryOptions(), staleTime: 0 })
+      .then(({ sessionActive, activeCaseId }) => {
+        if (pushed || unmounted) return
+        const { setSessionActive, setActiveCaseId } = useAppStore.getState()
+        setSessionActive(sessionActive)
+        setActiveCaseId(activeCaseId)
+      })
+      .catch(() => {})
+
     const unsubSession = window.birdbrain.onSessionStateChanged((state) => {
-      useAppStore.getState().setSessionActive(state.sessionActive)
+      pushed = true
+      const { sessionActive: wasActive, setSessionActive, setActiveCaseId } = useAppStore.getState()
+      setSessionActive(state.sessionActive)
+      setActiveCaseId(state.activeCaseId ?? null)
+      // A stop still names its Case. Following it would pull an Operator who stopped the
+      // Capture Session from the dashboard or Settings into that Case.
+      if (wasActive && !state.sessionActive) return
       if (state.activeCaseId) {
         // Only navigate if we're not already viewing this case (e.g. extension
         // started capturing to a case the user isn't currently looking at)
@@ -28,6 +56,9 @@ export function useServerStatus() {
         }
       }
     })
+
+    const unsubLaunchedBrowser = followLaunchedBrowserStatus(queryClient)
+    const unsubPopOut = followLaunchedBrowserPopOut(queryClient)
 
     const unsubCapture = window.birdbrain.onCaptureActivity((event) => {
       useAppStore.getState().addCaptureEvent(event)
@@ -47,6 +78,11 @@ export function useServerStatus() {
       // are the main process's account, not this event's.
       queryClient.invalidateQueries({ queryKey: queryKeys.exhibitInventory(capture.caseId) })
       queryClient.invalidateQueries({ queryKey: queryKeys.manifestSnapshot(capture.caseId) })
+      // An active selector filter re-resolves, so a new capture that matches
+      // it is not left out of the list under the filter's label (#1203).
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.selectorMatchingCapturesAll(capture.caseId)
+      })
     })
 
     // The extension attach routes write Tags and Notes through the repos, so
@@ -89,6 +125,10 @@ export function useServerStatus() {
       // (#1514); a join, an approval or a finished round moved both.
       queryClient.invalidateQueries({ queryKey: queryKeys.sharingMembers(caseId) })
       queryClient.invalidateQueries({ queryKey: queryKeys.sharingSyncState(caseId) })
+      // An open Capture shows the members' annotations the round brought, as its report prints them.
+      refetchAnnotationsAfterSync(queryClient)
+      // The notes list is not refetched: a Capture's quick note is its newest note, so a member's
+      // would take the place of one being typed, unsaved (#2540).
     })
 
     // Deep links (birdbrain://) from the extension popup route the window here.
@@ -107,8 +147,11 @@ export function useServerStatus() {
     })
 
     return () => {
+      unmounted = true
       unsubExtension()
       unsubSession()
+      unsubLaunchedBrowser()
+      unsubPopOut()
       unsubCapture()
       unsubNewCapture()
       unsubExtensionAttach()

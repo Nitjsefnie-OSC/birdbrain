@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fakeBridge } from '../fakeBridge'
+import { LOG_CODES } from '@shared/types'
 
 const toastFns = {
   error: vi.fn(),
@@ -51,13 +52,13 @@ describe('notify', () => {
   it('passes a success subtitle and action through to the toast', async () => {
     const { notify } = await import('@renderer/lib/notify')
     const onClick = vi.fn()
-    notify.success('Archive saved', {
+    notify.success('Case Archive saved', {
       description: '/tmp/case.bbcase',
       action: { label: 'Show in folder', onClick }
     })
 
     expect(toastFns.success).toHaveBeenCalledWith(
-      'Archive saved',
+      'Case Archive saved',
       expect.objectContaining({
         description: '/tmp/case.bbcase',
         action: { label: 'Show in folder', onClick }
@@ -67,9 +68,9 @@ describe('notify', () => {
 
   it('keys a success toast on its subtitle as well as its title', async () => {
     const { notify } = await import('@renderer/lib/notify')
-    notify.success('Export written', { description: 'Working copy · /tmp/a.zip' })
-    notify.success('Export written', { description: 'Working copy · /tmp/b.zip' })
-    notify.success('Export written', { description: 'Working copy · /tmp/b.zip' })
+    notify.success('Export written', { description: 'Working Copy · /tmp/a.zip' })
+    notify.success('Export written', { description: 'Working Copy · /tmp/b.zip' })
+    notify.success('Export written', { description: 'Working Copy · /tmp/b.zip' })
 
     const [a, b, bAgain] = toastFns.success.mock.calls.map((c) => c[1]?.id)
     expect(a).not.toBe(b)
@@ -99,5 +100,32 @@ describe('notify', () => {
     window.addEventListener('birdbrain:report', dispatched)
     second[1].action.onClick()
     expect(dispatched.mock.calls[0][0].detail).toEqual({ correlationId: 'cid-1' })
+  })
+})
+
+describe('labelForCode', () => {
+  // The Log tab shows the label and not the code, so two codes sharing one read as one.
+  it('gives every log code its own label', async () => {
+    const { labelForCode } = await import('@renderer/lib/notify')
+    const labels = LOG_CODES.map((code) => labelForCode(code))
+    const repeated = labels.filter((label, i) => labels.indexOf(label) !== i)
+    expect(repeated).toEqual([])
+  })
+
+  // settings.ts logs this code again after the operator chooses an Egress (pinned in
+  // tests/main/services/settings.test.ts), so the label cannot say none is chosen yet.
+  it('states the unreadable-settings Egress clause as a condition, not a current state', async () => {
+    const { labelForCode } = await import('@renderer/lib/notify')
+    const label = labelForCode('settings.unreadable_timestamping_fail_closed')
+    expect(label).not.toMatch(/until an Egress is chosen/)
+    expect(label).toMatch(/unless an Egress is chosen/)
+  })
+
+  // The label is built from the shared constant, so its text is not in the source.
+  it('says what waits for an Operator name in the words the refusals use', async () => {
+    const { labelForCode } = await import('@renderer/lib/notify')
+    expect(labelForCode('exhibits.backfill_deferred')).toBe(
+      'Exhibit migration waits for an Operator name. Set one in Settings → Operator.'
+    )
   })
 })

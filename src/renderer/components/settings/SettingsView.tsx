@@ -1,11 +1,12 @@
 import { useState, useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { settingsQueryOptions, useSettingsMutations } from '@renderer/lib/queries'
+import { settingsQueryOptions, useSettingsMutations } from '@renderer/lib/api/settings'
 import type { BirdbrainSettings } from '@shared/types'
 import { CapturePreferences } from '@renderer/components/settings/CapturePreferences'
 import { StorageConfig } from '@renderer/components/settings/StorageConfig'
 import { AppearanceConfig } from '@renderer/components/settings/AppearanceConfig'
 import { OperatorConfig } from '@renderer/components/settings/OperatorConfig'
+import { NetworkConfig } from '@renderer/components/settings/NetworkConfig'
 import { PersonasSection } from '@renderer/components/settings/PersonasSection'
 import { UpdatesConfig } from '@renderer/components/settings/UpdatesConfig'
 import { About } from '@renderer/components/settings/About'
@@ -16,6 +17,7 @@ import {
   Palette,
   Info,
   UserCircle,
+  Network,
   Users,
   Database,
   RefreshCw,
@@ -29,6 +31,7 @@ type SettingsTab =
   | 'storage'
   | 'appearance'
   | 'operator'
+  | 'network'
   | 'personas'
   | 'database'
   | 'updates'
@@ -40,6 +43,7 @@ const settingsTabs: { id: SettingsTab; label: string; icon: typeof Camera }[] = 
   { id: 'storage', label: 'Storage', icon: HardDrive },
   { id: 'appearance', label: 'Appearance', icon: Palette },
   { id: 'operator', label: 'Operator', icon: UserCircle },
+  { id: 'network', label: 'Network', icon: Network },
   { id: 'personas', label: 'Personas', icon: Users },
   { id: 'database', label: 'Database', icon: Database },
   { id: 'updates', label: 'Updates', icon: RefreshCw },
@@ -47,14 +51,63 @@ const settingsTabs: { id: SettingsTab; label: string; icon: typeof Camera }[] = 
   { id: 'about', label: 'About', icon: Info }
 ]
 
-export function SettingsView() {
+// Where a link into Settings lands, and the tab each section sits on.
+export type SettingsSection = 'egress' | 'operator'
+
+const SECTION_TABS: Record<SettingsSection, SettingsTab> = {
+  egress: 'network',
+  operator: 'operator'
+}
+
+// What each section focuses once its tab is open; focusing also scrolls it into view.
+const SECTION_TARGETS: Record<SettingsSection, string> = {
+  egress: '[role="radiogroup"][aria-label="Egress"] input:checked',
+  operator: '#operator-name'
+}
+
+interface SettingsViewProps {
+  section?: SettingsSection
+  // Called once the section is open, so the route can drop it from the URL and a later
+  // request for the same section is a change the view sees.
+  onSectionShown?: () => void
+}
+
+export function SettingsView({ section, onSectionShown }: SettingsViewProps = {}) {
   const { data: settings } = useQuery(settingsQueryOptions)
   const { update } = useSettingsMutations()
-  const [activeTab, setActiveTab] = useState<SettingsTab>('capture')
+  const [activeTab, setActiveTab] = useState<SettingsTab>(
+    section ? SECTION_TABS[section] : 'capture'
+  )
+  // A section asked for while the view is already open, as from the VPN warning over
+  // Settings, moves the tab during render rather than in an effect a frame later.
+  const [askedSection, setAskedSection] = useState(section)
+  if (section !== askedSection) {
+    setAskedSection(section)
+    if (section) setActiveTab(SECTION_TABS[section])
+  }
 
   useEffect(() => {
     update.mutate({ lastActiveSection: 'settings' })
   }, [])
+
+  // Opened on a section: its field sits in a tab that can render a frame after
+  // the tab, so it is looked for again each frame, for up to 30 frames.
+  useEffect(() => {
+    if (!section || !settings) return
+    let frame = 0
+    let tries = 0
+    const focusSection = () => {
+      const field = document.querySelector<HTMLElement>(SECTION_TARGETS[section])
+      if (!field && tries++ < 30) {
+        frame = requestAnimationFrame(focusSection)
+        return
+      }
+      field?.focus()
+      onSectionShown?.()
+    }
+    frame = requestAnimationFrame(focusSection)
+    return () => cancelAnimationFrame(frame)
+  }, [section, settings])
 
   const handleUpdate = async (partial: Partial<BirdbrainSettings>) => {
     await update.mutateAsync(partial)
@@ -96,6 +149,9 @@ export function SettingsView() {
         </TabsContent>
         <TabsContent value="operator" className="mt-0">
           <OperatorConfig />
+        </TabsContent>
+        <TabsContent value="network" className="mt-0">
+          <NetworkConfig />
         </TabsContent>
         <TabsContent value="personas" className="mt-0">
           <PersonasSection />

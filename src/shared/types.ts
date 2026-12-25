@@ -4,6 +4,10 @@
 import type { NoteAnchor } from '@shared/noteAnchor'
 import type { MentionTargetType } from '@shared/noteDoc'
 import type { ClaimCheck } from '@shared/investigation'
+import type { RosterHue } from '@shared/memberHues'
+import type { AnnotationGroup } from '@shared/annotationGroups'
+import type { BoundTls, CaptureInventory, ScrollToLoadRecord } from '@shared/schemas'
+import type { ToolReport } from '../packages/tool-report/index'
 
 export interface Case {
   id: string
@@ -68,13 +72,211 @@ export interface CaseAutoCapturePolicy {
 
 export type CaptureFormat = 'html' | 'mhtml'
 
+// The Capture Methods of a browser Birdbrain launches (ADR-0034), schema 7
+// (docs/specs/2026-10-10-capture-engine-launched-browser-design.md, decisions
+// D5 and D12). 'launched' = taken by the Operator's click in that browser;
+// 'launched-passive' = taken there without a click, by the Capture Session's
+// passive rule (ADR-0037). The verifier learns both before anything writes
+// them, and `persona-window` stays withdrawn (ADR-0034).
+export const LAUNCHED_CAPTURE_METHODS = ['launched', 'launched-passive'] as const
+
 // How the capture was produced (#recapture). 'extension' = operator-witnessed
 // via the Chrome extension; 'background' = silent hidden-window recapture;
 // 'duplicate' = a byte copy of another capture in the same case (#827), which
 // observed nothing itself and must never be read as a second sighting of the
-// page.
-export const CAPTURE_METHODS = ['extension', 'background', 'duplicate'] as const
+// page; the launched values above; 'companion' = taken through the Companion
+// in the Operator's own browser, schema 8
+// (docs/specs/2026-10-17-capture-engine-companion-design.md, D17). The
+// verifier learns it before anything writes it.
+export const CAPTURE_METHODS = [
+  'extension',
+  'background',
+  'duplicate',
+  ...LAUNCHED_CAPTURE_METHODS,
+  'companion'
+] as const
 export type CaptureMethod = (typeof CAPTURE_METHODS)[number]
+
+// The product family the capture engine launched (decision D12), signed beside
+// the product and version `Browser.getVersion` reports, because two products
+// can send the same user agent (the spec's E7). `chrome-for-testing` is the
+// pinned build the known-answer suite launches in CI (decision D23), kept
+// apart from branded `chrome`.
+export const BROWSER_FAMILIES = [
+  'chrome',
+  'chrome-for-testing',
+  'edge',
+  'brave',
+  'chromium'
+] as const
+export type BrowserFamily = (typeof BROWSER_FAMILIES)[number]
+
+// How the engine connected to the browser it launched (ADR-0034, amended 2026-12-01): the
+// debugging pipe, or a fixed remote-debugging port in port mode, where Birdbrain is no longer
+// the only program that can drive the browser. Signed so a port-mode Capture states it.
+export const BROWSER_CONNECTIONS = ['pipe', 'port'] as const
+export type BrowserConnection = (typeof BROWSER_CONNECTIONS)[number]
+
+// Why the panel cannot capture a tab (#1832): it is in a private window, a browser context the
+// engine never records (spec, "Tabs, windows, and browser contexts"); its address is not `http`
+// or `https`; or its renderer crashed and it has not loaded again.
+export const LAUNCHED_TAB_REFUSALS = ['private', 'not-http', 'crashed'] as const
+export type LaunchedTabRefusal = (typeof LAUNCHED_TAB_REFUSALS)[number]
+
+// A tab in the launched browser, as the browser reports it: a page target and no frame, worker
+// or prerendered page. `firstRequest` is whether the engine recorded the tab's committed page
+// from its document request, so a Capture of it carries a Transaction Record; absent before the
+// engine has a recording for the tab.
+export interface LaunchedBrowserTab {
+  targetId: string
+  title: string
+  url: string
+  firstRequest?: boolean
+  refusal?: LaunchedTabRefusal
+  // The Active Case Selectors the tab's page matched when the engine last checked it (#2423);
+  // absent until a check of the page has answered. Live only: no Persisted Match stands behind it.
+  matchesNow?: LaunchedTabSelector[]
+}
+
+// A Selector as a tab row names it: by its label, or by its pattern when it has none.
+export interface LaunchedTabSelector {
+  id: string
+  pattern: string
+  label?: string
+}
+
+// The last clicked Capture in the launched browser, as the panel shows it (`1l`).
+export type LaunchedCaptureProgress =
+  | { state: 'capturing'; targetId: string; title: string }
+  | { state: 'captured'; targetId: string; captureId: string; citation: string }
+  | { state: 'abandoned'; targetId: string }
+  | { state: 'refused' | 'failed'; targetId: string; message: string }
+
+// The capture shortcut (#1832, P17). Birdbrain cannot tell whether a desktop delivers it, so the
+// panel never shows it as working: `unknown` once registered, `failed` when Electron refused it.
+export interface LaunchedCaptureShortcut {
+  accelerator: string
+  state: 'unknown' | 'failed'
+}
+
+// The launched browser as the Capture Session panel shows it (#1831). `closed` is a browser that
+// exited while its Capture Session runs on.
+export interface LaunchedBrowserSummary {
+  family: BrowserFamily
+  label: string
+  // The Active Case the launch pinned.
+  caseId: string
+  // How Birdbrain drives this browser, which is the Capture Session's connection: the pipe, or
+  // port mode (ADR-0034, amended 2026-12-01).
+  connection: BrowserConnection
+  // The Persona the launch took (#1833), read once at launch; absent on a throwaway profile.
+  persona?: Pick<Persona, 'id' | 'label'>
+  // The passive rule the launch named (#600); absent when it named none. Passive capture stops
+  // when the browser closes, so a closed browser's rule is only the one a joining launch names.
+  passive?: PassiveCaptureRule
+  // The latest route change passive capture reported as not captured; `LaunchedRouteChange` says
+  // since when.
+  routeChange?: LaunchedRouteChange
+  // The version `Browser.getVersion` reported; null until the browser is open.
+  version: string | null
+  // Extensions that appeared while the Egress is not Direct (D14), by ID: the engine has no name.
+  extensionWarnings: string[]
+  // When the Capture Session the browser runs in started, from main's clock; null until the
+  // browser is open.
+  sessionStartedAt: number | null
+  // The browser's tabs in the order it opened them; empty once it has closed.
+  tabs: LaunchedBrowserTab[]
+  // Clicked Captures (#1832). `captureUnavailable` says why this platform offers none: macOS waits
+  // for its pipe measurement and known-answer validation (maintainer ruling, 2026-11-05).
+  capture?: LaunchedCaptureProgress
+  captureUnavailable?: string
+  shortcut?: LaunchedCaptureShortcut
+}
+
+// A same-document navigation passive capture took no Capture of (#600): the address the latest
+// one moved its tab to, and how many came before it since the Capture Session started or last
+// moved to its current Case, so a move to another Case and back starts the count again.
+export interface LaunchedRouteChange {
+  url: string
+  earlier: number
+}
+
+// What the start dialog asks of a launch: the connection, chosen at the Capture Session's first
+// launch and held for the session, and the Persona whose browser profile the browser runs on
+// (absent for a throwaway one). `passive` is the rule the browser takes passive Captures by
+// (#600); absent, passive capture is off.
+export interface LaunchedBrowserLaunchOptions {
+  connection: BrowserConnection
+  personaId?: string
+  passive?: PassiveCaptureRule
+}
+
+// What the Operator is told about how the last launched browser closed, when Birdbrain ended its
+// Capture Session or the browser would not exit.
+export interface LaunchedBrowserNotice {
+  code: string
+  message: string
+}
+
+// Where a launch has got to, for the start dialog's checklist: the proxy check (not Direct),
+// starting the browser until its first tab is found, and the checks on that tab (not Direct).
+export type LaunchedBrowserStep = 'proxy' | 'browser' | 'first-tab'
+
+// `launchUnavailable` says why this platform offers no launch: macOS waits for a run there and
+// the known-answer validation (maintainer ruling, 2026-11-05). `sessionConnection` is the running
+// Capture Session's connection once a launch in it has opened a browser, which a later launch
+// in that session must use. `sessionPassive` is that launch's passive rule, which a later launch
+// must name too; absent with a connection, it named none.
+export type LaunchedBrowserStatus =
+  | {
+      state: 'none'
+      notice?: LaunchedBrowserNotice
+      launchUnavailable?: string
+      sessionConnection?: BrowserConnection
+      sessionPassive?: PassiveCaptureRule
+    }
+  | { state: 'starting'; browser: LaunchedBrowserSummary; step: LaunchedBrowserStep }
+  | { state: 'open' | 'closing' | 'closed'; browser: LaunchedBrowserSummary }
+
+// A browser a launch can start, as Settings and the start dialog list it: one discovery found,
+// or the executable the Operator chose (`chosen`). Discovery starts no browser to ask its
+// version, so `lastVersion` is what `Browser.getVersion` reported at its last launch, or null.
+export interface LaunchedBrowserOption {
+  family: BrowserFamily
+  label: string
+  executablePath: string
+  chosen: boolean
+  lastVersion: string | null
+}
+
+// The browsers a Persona's cookie import seeds (#1833): one per family, since a family's
+// executables share its profile. The Operator's chosen executable stands for its family, and
+// otherwise the first one listed: discovery lists Brave before Brave Origin.
+export function seedingBrowsers<B extends Pick<LaunchedBrowserOption, 'family' | 'chosen'>>(
+  options: readonly B[]
+): B[] {
+  const byFamily = new Map<BrowserFamily, B>()
+  for (const option of options) {
+    const held = byFamily.get(option.family)
+    if (!held || (option.chosen && !held.chosen)) byFamily.set(option.family, option)
+  }
+  return [...byFamily.values()]
+}
+
+// A launched browser still running from before Birdbrain last quit (state 13), which Birdbrain
+// cannot reconnect to. `profile` is the browser profile it holds: a throwaway one, or the folder
+// of a Persona that has no row.
+export interface LaunchedBrowserLeftover {
+  label: string
+  profile: 'session' | 'persona'
+}
+
+// Which rule took a `launched-passive` Capture (decision D12, ADR-0037): every
+// page that loaded, or a page an Active Case Selector matched. Which Selectors
+// matched stays in `selector_matches`, off the signed entry, because a pattern
+// can reveal what the investigation is looking for.
+export const PASSIVE_CAPTURE_RULES = ['every-page', 'selector-match'] as const
+export type PassiveCaptureRule = (typeof PASSIVE_CAPTURE_RULES)[number]
 
 // How consent/cookie-notice overlays were neutralized during a background
 // recapture. 'filter-list' = maintained consent filter lists (EasyList Cookie +
@@ -94,6 +296,75 @@ export type EgressKind = (typeof EGRESS_KINDS)[number]
 // not run while the Egress is not Direct (ADR-0032, rule 3).
 export const TLS_REFETCH_SKIPS = ['egress-not-direct'] as const
 export type TlsRefetchSkip = (typeof TLS_REFETCH_SKIPS)[number]
+
+// The capture engine's closed value lists for the capture entry's schema-6
+// fields (docs/plans/2026-10-10-capture-engine-first-slice.md, D4, D5 and D7).
+// Each holds only the values the first slice can write. A later value takes a
+// schema step, so a released verifier meets it under a newer stamp and reports
+// "verifier too old".
+
+// Why the inventory records the Transaction Record or the PDF as absent, at
+// schema 6: `not-taken`, this build does not take the file; `failed`, the
+// engine tried and failed.
+export const INVENTORY_ABSENCE_REASONS = ['not-taken', 'failed'] as const
+
+// The schema-7 reasons, each on the one part a launched browser can write it
+// for. The Transaction Record: `page-not-recorded`, the recording did not
+// cover the page; `back-forward-cache`, the browser restored the page from its
+// back-forward cache, so no request loaded it. The PDF: `not-taken-passive`, a
+// passive Capture takes no PDF.
+export const TRANSACTION_RECORD_ABSENCE_REASONS = [
+  ...INVENTORY_ABSENCE_REASONS,
+  'page-not-recorded',
+  'back-forward-cache'
+] as const
+export const PDF_ABSENCE_REASONS = [...INVENTORY_ABSENCE_REASONS, 'not-taken-passive'] as const
+
+// Why the inventory records the screenshot as absent, schema 8 (the Companion
+// design, D8 and D17): `failed`, the engine tried and failed; `turned-off`, the
+// `captureScreenshots` setting was off. D8 leaves out `not-taken`, which says
+// the build does not take the file.
+export const SCREENSHOT_ABSENCE_REASONS = ['failed', 'turned-off'] as const
+export type InventoryAbsenceReason =
+  (typeof TRANSACTION_RECORD_ABSENCE_REASONS)[number] | (typeof PDF_ABSENCE_REASONS)[number]
+
+// Where Scroll-to-load ended. There is no `failed` value; D5 gives the reason.
+export const SCROLL_TO_LOAD_OUTCOMES = [
+  'nothing-to-scroll',
+  'height-cap',
+  'stopped-growing',
+  'time-budget'
+] as const
+export type ScrollToLoadOutcome = (typeof SCROLL_TO_LOAD_OUTCOMES)[number]
+
+// Why a capture entry carries no Bound TLS Details.
+export const BOUND_TLS_ABSENCES = [
+  'not-recorded',
+  'not-https',
+  'from-cache',
+  'not-reported'
+] as const
+export type BoundTlsAbsence = (typeof BOUND_TLS_ABSENCES)[number]
+
+// CDP's `certificateTransparencyCompliance` values, admitted exactly.
+export const CERTIFICATE_TRANSPARENCY_COMPLIANCES = [
+  'unknown',
+  'not-compliant',
+  'compliant'
+] as const
+export type CertificateTransparencyCompliance =
+  (typeof CERTIFICATE_TRANSPARENCY_COMPLIANCES)[number]
+
+// The four credential headers whose values ADR-0036 keeps out of every
+// Transaction Record, lower-case and sorted, as the inventory's
+// `replacedHeaders` names them.
+export const CREDENTIAL_HEADER_NAMES = [
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  'set-cookie'
+] as const
+export type CredentialHeaderName = (typeof CREDENTIAL_HEADER_NAMES)[number]
 
 // Orthogonal trusted-time axis (#120), independent of integrity status. A
 // capture is 'rfc3161' once an RFC 3161 token anchors its content hash,
@@ -171,6 +442,65 @@ export interface CaptureLinks {
   /** The main document itself was refused by a ceiling, so its links are absent. */
   mainDocumentSkipped: boolean
 }
+
+/** One part of a Capture's stored MHTML, as the MHTML Parts tab lists it (#991). */
+export interface MhtmlPartRow {
+  /** 1-based, in file order, counting every part. */
+  position: number
+  /** The index among text/html parts, as the HTML readers number them; null for other parts. */
+  htmlPart: number | null
+  mainDocument: boolean
+  contentType: string | null
+  transferEncoding: string | null
+  contentLocation: string | null
+  contentId: string | null
+  /** The byte offset in the file where the hashed span starts. */
+  offset: number
+  /** The span's length in bytes as stored, before transfer decoding. */
+  size: number
+  /** SHA-256 over the span, computed when the file was read. Not anchored in the manifest. */
+  sha256: string
+  /** False when no blank line ends the part's headers; its header fields are then null. */
+  headersTerminated: boolean
+  /** No delimiter follows the part, so it runs to the end of the file. */
+  endsAtEndOfFile: boolean
+  /** A header value in this row was cut at the field cap. */
+  fieldsTruncated: boolean
+}
+
+export type MhtmlPartsRefusal =
+  | { reason: 'file-missing'; path: string }
+  | { reason: 'too-large'; size: number; limit: number }
+  | { reason: 'no-mime-header' }
+  | { reason: 'no-boundary'; contentType: string | null; fieldsTruncated: boolean }
+  | { reason: 'no-parts'; boundary: string; fieldsTruncated: boolean }
+
+export type MhtmlPartsListing =
+  | { status: 'refused'; refusal: MhtmlPartsRefusal; readAt: string }
+  | {
+      status: 'listed'
+      readAt: string
+      /** Bytes in the file as read, not as recorded at capture. */
+      fileSize: number
+      topContentType: string | null
+      boundary: string
+      snapshotLocation: string | null
+      /** An archive header value above was cut at the field cap. */
+      fieldsTruncated: boolean
+      /** The walk ended at a closing delimiter rather than at the end of the file. */
+      closed: boolean
+      /**
+       * Every part up to the first closing delimiter, or to the end of the file when there is
+       * none, including those past the row ceiling. Parts after a closing delimiter are not
+       * walked, so they are not counted here or flagged anywhere.
+       */
+      totalParts: number
+      /** Parts, among all of them, whose headers have no terminating blank line. */
+      unterminatedParts: number
+      /** More parts than the row ceiling: those past it are counted but not listed or hashed. */
+      truncated: boolean
+      parts: MhtmlPartRow[]
+    }
 
 // A Case search field hit (docs/plans/2026-10-09-case-retrieval-first-slice.md, D6): one
 // record for each field and value in an Exhibit, the first in the stored file, with the
@@ -297,6 +627,18 @@ export interface Capture {
   // that wrote it — this column is remapped on archive import, so it is the
   // link that survives a case moving between installations.
   duplicateOfCaptureId?: string
+  // Set on a Capture made with Capture link (ADR-0040, migration v44), all three or none.
+  // On a Capture this installation wrote, `linkedFromCaptureId` is the source's row id,
+  // remapped on archive import as `duplicateOfCaptureId` is; the signed entry names the source
+  // by its entry's id instead (LinkSource in captureLifecycle.ts), and a received row copies
+  // that entry id (receivedEvidence.ts).
+  linkedFromCaptureId?: string
+  linkedFromContentHash?: string
+  linkHref?: string
+  // The Persona an ingest signed (migration v45), with the label as passed at acquisition. A
+  // Capture received into a Shared Case does not mirror it (receivedEvidence.ts).
+  personaId?: string
+  personaLabel?: string
   // Consent-overlay suppression active while the page rendered; mirrors the
   // value anchored in the manifest capture entry. undefined = none.
   consentSuppression?: ConsentSuppression
@@ -309,6 +651,13 @@ export interface Capture {
   // Mirror of the corroboration-only TLS cert chain anchored in the v2+ manifest
   // capture entry (#123). undefined for legacy / cert-less captures.
   tlsCertChain?: TlsCertChainResult
+  // Mirrors of the capture engine's schema-6 capture entry fields (migration v43).
+  transactionRecordHash?: string
+  pdfHash?: string
+  inventory?: CaptureInventory
+  scrollToLoad?: ScrollToLoadRecord
+  boundTls?: BoundTls
+  boundTlsAbsent?: BoundTlsAbsence
   sizeBytes?: number
   manifestIndex?: number
   prevHash?: string
@@ -328,6 +677,32 @@ export interface Capture {
   // manifest and used as the retry-worker queue (#120).
   trustedTimeStatus?: TrustedTime
 }
+
+// What a Capture's signed entry records about how the Capture was taken (#1816): the capture
+// engine's facts and the Egress. Each member is present only when the entry carries it.
+export interface CaptureMethodFacts {
+  inventory?: CaptureInventory
+  scrollToLoad?: ScrollToLoadRecord
+  boundTls?: BoundTls
+  boundTlsAbsent?: BoundTlsAbsence
+  egressKind?: EgressKind
+  egressLabel?: string
+  userAgent?: string
+  tlsSkipped?: TlsRefetchSkip
+}
+
+// The facts as main read them from the chain that answers for the Capture. `withheld`: that
+// chain did not verify, or does not anchor the Capture's bytes at its index, so no value is
+// given. `no-entry`: the Capture has no entry to read, as a legacy Capture has none.
+export type CaptureMethodRead =
+  | { status: 'recorded'; facts: CaptureMethodFacts }
+  | { status: 'withheld' }
+  | { status: 'no-entry' }
+
+// The three link provenance fields as a link Capture's entry and row carry them.
+export type LinkProvenance = Required<
+  Pick<Capture, 'linkedFromCaptureId' | 'linkedFromContentHash' | 'linkHref'>
+>
 
 // --- Wayback Machine corroboration (#wayback) ---
 // Post-capture, corroboration-only lookup of archive.org's independent record
@@ -402,15 +777,42 @@ export interface CookieRejection {
   reason: CookieRejectionReason
 }
 
+// `accepted` and `rejected` are the partition's: every row it did not load, the file's own
+// rejections included. `profiles` is what the import did to the launched browser's profiles
+// (#1833), and the `personas` row keeps none of it.
 export interface PersonaImportResult {
   accepted: number
   rejected: CookieRejection[]
   importedAt: string
+  profiles: PersonaProfilesResult
 }
 
-// Whether the OS key `safeStorage.isEncryptionAvailable()` reports on
-// protects the partition's cookie store (#414). False means the import UI
-// warns and requires acknowledgement before loading anything.
+// One browser family's Persona profile in an import (#1833), named by the browser the seeding
+// launch started. `rejected` holds only the lines that browser refused (`rejected-by-session`).
+export type PersonaProfileStore =
+  | {
+      family: BrowserFamily
+      label: string
+      state: 'seeded'
+      accepted: number
+      rejected: CookieRejection[]
+    }
+  | { family: BrowserFamily; label: string; state: 'failed'; message: string }
+
+// No seeding launch started because no supported browser was found, because a launched browser
+// held the one-browser slot, because the in-app session accepted no cookie, or for the reason
+// `message` gives: the platform offers no launched browser, another Persona's import held the
+// slot, or the Egress checks refused.
+export type PersonaProfilesResult =
+  | { state: 'seeded'; stores: PersonaProfileStore[] }
+  | { state: 'not-seeded'; reason: 'no-browser' | 'browser-running' }
+  | { state: 'not-seeded'; reason: 'no-cookies' }
+  | { state: 'not-seeded'; reason: 'not-started'; message: string }
+
+// Whether `safeStorage.isEncryptionAvailable()` reports an OS key (#414). It
+// does not protect the partition's cookie store, which the build writes
+// unencrypted either way (ADR-0030). False means the import UI requires
+// acknowledgement before loading anything.
 export interface PersonaStorageState {
   encryptionAvailable: boolean
 }
@@ -470,6 +872,9 @@ export interface BirdbrainSettings {
     'overview' | 'captures' | 'selectors' | 'notes' | 'tags' | 'signals' | 'data' | 'settings'
   hasCompletedOnboarding: boolean
   detailsPanelCollapsed: boolean
+  // Whether the Chain of custody section of the Capture details panel is open. A display
+  // preference: it changes nothing a Capture, a hash or an export holds.
+  custodySectionOpen: boolean
   tooltipsSeen: Record<string, boolean>
   // Coach-mark tour state (#404). Chapter keys are 'intro' | 'ext' | 'case'.
   onboardingChapters: Record<string, boolean>
@@ -478,11 +883,15 @@ export interface BirdbrainSettings {
   isFreshInstall: boolean
   // Latched once the bundled demonstration Case Archive has been offered to
   // this install (#405). Not a guarantee on its own: the settings write can
-  // fail, and what holds then is the `is_demo` probe in the database — a probe
-  // of the current state, not a second latch, so on such an install deleting
-  // the demo case brings a fresh one back next launch, and again after each
-  // later deletion (#1301). The full statement is on `seedDemoCaseIfNeeded`.
+  // fail, and what holds then are the two database probes in
+  // `seedDemoCaseIfNeeded` (#1301, #1333), which read the current state and
+  // are not a second latch. What they leave open is stated there, once.
   demoCaseSeeded: boolean
+  // The launched browser (#1831). The executable the Operator chose, '' for none, and the
+  // version `Browser.getVersion` reported at each executable's last launch, since discovery
+  // starts no browser to ask. Only the main process writes either: it spawns the executable.
+  launchedBrowserExecutable: string
+  launchedBrowserVersions: Record<string, string>
   // Update delivery. `releaseChannel` selects the GitHub release track;
   // `autoCheckForUpdates` gates the background check schedule (manual checks are
   // always available). First-run `releaseChannel` is derived from the installed
@@ -495,6 +904,10 @@ export interface BirdbrainSettings {
   // The relay Shared Case sync uses (#1809): a self-hosted relay's URL, or ''
   // for the default public relays. Set through `sharing:setRelayUrl`.
   sharingRelayUrl: string
+  // The networks the Operator stopped the VPN warning on (ADR-0032), each a SHA-256
+  // of the network name and the router's hardware address, so the file names no
+  // network. See `networkHash` in vpnWarning.ts.
+  vpnWarningMutedNetworks: string[]
 }
 
 // The Egress setting. A Proxy or Tor names a SOCKS5 or HTTP proxy that needs no
@@ -634,6 +1047,9 @@ export interface UnreconciledDeletionFinding {
   // #580's optional reason field: distinguishes a self-test cleanup from an
   // operator deletion. Absent on entries that carried none.
   reason?: string
+  // The scan covers archived cases (#670). The recovery runs from the case, and
+  // the case list leaves archived cases out, so the panel says so.
+  caseArchived: boolean
 }
 
 // A case the scan could not make the "chain valid" claim over, so it reports
@@ -695,6 +1111,7 @@ export const LOG_SOURCES = [
   'persona',
   'searchFields',
   'sharing',
+  'launchedBrowser',
   'renderer'
 ] as const
 export type LogSource = (typeof LOG_SOURCES)[number]
@@ -720,13 +1137,26 @@ export const LOG_CODES = [
   'mutation.failed',
   'react.render_error',
   // --- appended: real call sites with no pinned-code fit ---
+  // Every failed request through handle() (ipcWrap.ts): refused is an
+  // { ok: false } answer, threw is a defect that rejects in the renderer.
+  'ipc.request_refused',
+  'ipc.request_threw',
   'captureServer.selector_create_failed',
   'captureServer.tag_apply_failed',
   'captureServer.note_create_failed',
-  // The capture-pipeline self-test failed to tear its sandbox down (#614).
-  // Nothing left behind is evidence — the sandbox holds only the sentinel — so
-  // the route reports its own result and this is the record that residue exists.
+  // The capture-pipeline self-test failed to tear its sandbox down (#614), or
+  // the startup sweep failed to remove a temp root (#1183). The route reports
+  // its own result, and this is the record that residue exists.
   'captureServer.self_test_cleanup_failed',
+  // Teardown kept the sandbox because something other than the self-test wrote
+  // to it (#1196); deleting the case would have cascaded over that write.
+  'captureServer.self_test_sandbox_kept',
+  // Teardown kept the sandbox because the storage root could not be listed, so
+  // whether it holds a folder for the case is not known.
+  'captureServer.self_test_storage_unavailable',
+  // The startup sweep removed a temp root an earlier self-test left (#1183).
+  // It removes no case.
+  'captureServer.self_test_temp_root_removed',
   // The capture server's listener failed (#513) — at boot usually EADDRINUSE
   // on 19845, held by another program or by a Birdbrain running against its
   // own data directory, since the single-instance lock stops a plain second
@@ -752,8 +1182,52 @@ export const LOG_CODES = [
   // retries on the next delete in that Case and at the next launch.
   'captureLifecycle.delete_recovery_failed',
   'backgroundRenderer.trim_failed',
+  // The reset after Scroll-to-load failed. With a lifted scroll lock the render
+  // fails too; without one the capture goes on.
+  'backgroundRenderer.scroll_reset_failed',
+  // The Transaction Record of a background render failed or ran out of time
+  // (open question E of docs/plans/2026-10-10-capture-engine-first-slice.md).
+  // Logged by the Recapture queue once the Capture is stored; its inventory
+  // records the record absent as `failed`. It names the job's capture id and,
+  // when the end phases ran, the time they had left (#2121).
+  'backgroundRenderer.transaction_record_failed',
+  // The PDF of a background render failed, ran out of time, was over a size
+  // bound, or was refused because the page navigated after the save, which its
+  // error names (step 10 of the same plan). Logged once the Capture is stored;
+  // its inventory records the PDF absent as `failed`.
+  'backgroundRenderer.pdf_failed',
+  'backgroundRenderer.cleanup_failed',
   'backgroundRenderer.consent_blocker_disable_failed',
   'backgroundRenderer.consent_blocker_enable_failed',
+  // How long each step of a background render took, one line per render that
+  // returned a page, and the step a render that threw or timed out had reached
+  // (#2127). Both carry the job's capture id, which the job lines below share.
+  'backgroundRenderer.render_completed',
+  'backgroundRenderer.render_failed',
+  // How each Background Job ended (#2127): stored, with its ingest time unless
+  // the row was settled after the job had gone, skipped by a rule, failed with
+  // the step it reached, or as `interrupted` when the app closed or the queue
+  // stopped during it, or a restore removed its Capture, or cancelled by the
+  // Operator. The app window hears of each as an event; these lines and the
+  // job's `background_jobs` row outlast the session.
+  'backgroundRenderer.job_stored',
+  'backgroundRenderer.job_skipped',
+  'backgroundRenderer.job_failed',
+  'backgroundRenderer.job_cancelled',
+  // A running job's phase could not be written to its row, as while a restore has the database
+  // closed. The render goes on; logged once per job.
+  'backgroundRenderer.job_phase_failed',
+  // A worker slot of the background job queue stopped on a throw, between a job's claim and the
+  // write of its end or while it settled and reported rows before looking for work: a row it
+  // could not read or write, as while a restore has the database closed, or an event or log call
+  // that threw. The next enqueue, resume or retry, or another job's end, starts it again, as the
+  // restore handlers do after a failed restore.
+  'backgroundRenderer.job_queue_failed',
+  // A queued job waits to start beside a running one because free memory is under the floor
+  // (`bytes` free, `count` running). Logged once each time the floor begins to hold one.
+  'backgroundRenderer.job_memory_held',
+  // A job's view could not be sent to the window. The job goes on, and its row keeps its state.
+  'backgroundRenderer.job_view_failed',
   'consentBlocker.filter_engine_failed',
   'selectorLifecycle.retroactive_match_failed',
   'serverToken.token_invalid',
@@ -775,6 +1249,9 @@ export const LOG_CODES = [
   // outside the policy (#401). Both guests the app mounts are inside it, so this
   // entry means a bug or an attempt, and either is worth having in the log.
   'app.webview_attach_refused',
+  // How many requests a <webview> partition's allow-list refused since the partition's last
+  // such line (#898): the partition and the count, at most once a minute per partition.
+  'app.webview_requests_blocked',
   // Pre-migration snapshots (#413). The creation entry is the only durable
   // record that an upgrade was recoverable; the prune entry is the only place
   // a snapshot directory that has stopped bounding itself shows up.
@@ -797,6 +1274,23 @@ export const LOG_CODES = [
   // restored file stayed in the staging folder rather than joining the list.
   'db.restore_snapshot_move_failed',
   'db.reopen_failed',
+  // Startup recovery (#1739): the database file was present and unreadable,
+  // a copy or a restore in the recovery window failed, and a restore went
+  // through. The first is the only record that a launch stopped there.
+  'db.startup_unreadable',
+  'db.startup_recovery_failed',
+  'db.startup_restored',
+  // The file passed the check when the operator chose a copy, so the launch
+  // went on with nothing replaced.
+  'db.startup_readable',
+  // A restore ended a recovery on an earlier launch, so this launch opened the
+  // recovery window whatever the file was; and the operator then chose to start
+  // on the file as it is.
+  'db.startup_restore_ended_earlier',
+  'db.startup_started_as_is',
+  // `isIntactDatabase` (#2403) could not build the replica it reads, or the files changed
+  // while it did, and opened the database in place. The entry carries the error.
+  'db.intact_check_in_place',
   // Fallback for notify.error() with no explicit code. Its presence in a log
   // is a signal to give that call site a real code.
   'app.unclassified_error',
@@ -817,6 +1311,9 @@ export const LOG_CODES = [
   // The Wayback replay partition refused the Egress proxy (ADR-0032). The pane then
   // refuses every request until the setting names a route the partition takes.
   'app.egress_apply_failed',
+  // The routing-table read behind the VPN indicator failed (ADR-0032). Logged once
+  // per run; until a read succeeds the indicator says a VPN was not seen.
+  'app.vpn_check_failed',
   // The at-rest key-protection gate (#414): recorded either way so the log
   // carries the same signal the Settings/Diagnostics indicator shows live.
   'signingKey.unprotected_key_acknowledged',
@@ -840,6 +1337,9 @@ export const LOG_CODES = [
   // settings.json at startup failed. Init swallows it and retries next launch;
   // this is the record that the key may still be on disk.
   'settings.retired_fields_cleanup_failed',
+  // The global ignored-URL list holds patterns stored before edits were
+  // validated (#724). They are kept, and Settings marks each one.
+  'settings.ignore_patterns_invalid',
   // First-launch seeding of the bundled demonstration Case Archive (#405).
   // Every outcome is recorded: an operator whose first launch produced no demo
   // case has no other way to tell a missing fixture from a refused import.
@@ -854,6 +1354,34 @@ export const LOG_CODES = [
   // over the remaining Cases, so this line is the only record that a Case did
   // not get its numbers or its anchored thumbnails.
   'exhibits.backfill_failed',
+  // The same backfill holding a Case back because no operator name is set (X47): it signs
+  // nothing for that Case and runs again once a name is saved.
+  'exhibits.backfill_deferred',
+  // The same backfill leaving an Exhibit out of the Case's `renumber` entry, or signing no
+  // thumbnail `derivation` entry for it, because no signed record of the Case confirms the id
+  // the entry would name it by (ADR-0059).
+  'exhibits.renumber_unconfirmed_id',
+  'exhibits.thumbnail_unconfirmed_id',
+  // Emptying the note of this installation's deleted pins in a Case nobody shared failed at
+  // startup for one Case (#2538). The note stays until the next launch tries again; the first
+  // share and a Case Archive still leave it out.
+  'db.deleted_pin_text_failed',
+  // Writing the Note of this installation's pins from before #2540 failed at startup for one
+  // Case. Those pins show their own text until the next launch tries again.
+  'db.pin_notes_failed',
+  // The startup step wrote Notes for this installation's pins (#2540).
+  'db.pin_notes_written',
+  // The same step found pins whose own copy differs from their Note, as an older release opened
+  // on this database leaves them. The Note's text is the one shown.
+  'db.pin_notes_differ',
+  // Another member's annotation layer this version cannot read (#2546). Layers says so, and this
+  // installation's annotations still open.
+  'db.member_annotations_unreadable',
+  // An imported row whose path the startup repair (#1610) could not point at
+  // a file: none or several carry its id, or the directory could not be read.
+  // The row keeps the bare Case id as its path and is retried next launch.
+  'exhibits.path_unrepaired',
+  'staging.path_unrepaired',
   // A Staging Pool commit (#1148) whose manifest append or row insert threw:
   // the entry was rolled back and the file returned to the pool, so this line
   // is the only record that the operator's commit did not land.
@@ -885,10 +1413,15 @@ export const LOG_CODES = [
   // holds the error.
   'searchFields.unreviewed_failed',
   // Shared Case sharing (#1810): an incoming stream whose handler threw on
-  // this installation (the peer saw the stream close), and a joiner's first
+  // this installation (the peer saw the stream close; info for an ordinary
+  // disconnect, warn otherwise), and a joiner's first
   // session that failed after the Case was adopted (Sync now retries it).
   'sharing.stream_failed',
   'sharing.first_session_failed',
+  // A member's Birdbrain did not know the request for annotations on image Exhibits (#2552) and
+  // ended the session there: an older release. Everything before it landed, and the session
+  // counts as a success. Logged because a real protocol error at that point looks the same.
+  'sharing.older_member',
   // The Iroh transport (#1809): the native binding did not load, so sharing
   // is unavailable on this computer; the listener stopped accepting
   // connections; and one incoming connection failed before its first stream.
@@ -901,7 +1434,34 @@ export const LOG_CODES = [
   // the next.
   'sharing.sync_off',
   'sharing.sync_start_failed',
-  'sharing.case_sync_failed'
+  'sharing.case_sync_failed',
+  // The Owner's chain could not be read for the date a member left, so Layers leaves it out.
+  'sharing.member_left_unreadable',
+  // The launched browser (#1831): a launch that failed, with its error code; a Capture Session
+  // Birdbrain ended because a response bypassed the Egress proxy, because a tab stayed open
+  // after its setup failed and so sent no responses to check, or because the Egress changed; a
+  // browser that did not exit after the kill; a throwaway profile left on disk; a tab whose
+  // setup failed; and a launch version Settings could not save. From the startup sweep: the
+  // leftover profiles it removed, one it could not read or remove, and a browser from an earlier
+  // run still running.
+  'launchedBrowser.launch_failed',
+  'launchedBrowser.egress_bypass',
+  'launchedBrowser.target_unwatched',
+  'launchedBrowser.egress_changed',
+  'launchedBrowser.stop_failed',
+  'launchedBrowser.profile_remove_failed',
+  'launchedBrowser.target_setup_failed',
+  'launchedBrowser.version_save_failed',
+  'launchedBrowser.profiles_swept',
+  'launchedBrowser.profile_sweep_failed',
+  'launchedBrowser.leftover_running',
+  // A clicked (#1832) or passive (#600) Capture that failed, or one whose Transaction Record or
+  // PDF failed while the Capture stored.
+  'launchedBrowser.capture_failed',
+  'launchedBrowser.capture_part_failed',
+  'launchedBrowser.shortcut_failed',
+  // A live Selector check (#2423) of a page that is still open, which failed.
+  'launchedBrowser.selector_check_failed'
 ] as const
 export type LogCode = (typeof LOG_CODES)[number]
 
@@ -943,7 +1503,26 @@ export const LOG_CONTEXT_KEYS = [
   'domain',
   'boundary',
   'channel',
-  'attempt'
+  'attempt',
+  // A Background Job's lines (#2127): the step it reached, why it left no
+  // Capture, the time its render had left, less the end margin, when the
+  // Transaction Record's end phases started, and the duration of each step.
+  'step',
+  'failureKind',
+  'timeLeftMs',
+  'setupMs',
+  'loadMs',
+  'networkIdleMs',
+  'scrollMs',
+  'postScrollIdleMs',
+  'settleMs',
+  'imagesMs',
+  'artifactsMs',
+  'transactionRecordMs',
+  'pdfMs',
+  'ingestMs',
+  // The <webview> partition whose allow-list refused the requests a line counts (#898).
+  'partition'
 ] as const
 export type LogContextKey = (typeof LOG_CONTEXT_KEYS)[number]
 
@@ -970,7 +1549,24 @@ export const ERROR_NAMES = [
   // Without this the durable app.startup_failed entry for a bind failure reads
   // 'UnknownError', which is the one field distinguishing it from any other
   // fatal boot error in a log an operator has sent in (#513).
-  'CaptureServerBindError'
+  'CaptureServerBindError',
+  // Shared Cases (#1810). TransportError carries why the network ended a
+  // stream in its code (irohTransport.ts); the others name a refusal.
+  'TransportError',
+  'SharingError',
+  'ProtocolError',
+  'PeerByeError',
+  'PeerUnreachableError',
+  // A Background Job that ran out of time or was cancelled, and the Transaction
+  // Record bound that expired (#2121) or the print's (#2268): the log drops
+  // messages, so the name is what says which.
+  'RecaptureTimeout',
+  'RecaptureCancelled',
+  'TransactionRecordCollectTimeout',
+  'TransactionRecordWriteTimeout',
+  'PrintTimeout',
+  // Thrown before a render's first step, so the name is all its failed line says of the cause.
+  'EgressUnavailableError'
 ] as const
 
 export interface LoggedError {
@@ -1001,6 +1597,9 @@ export interface SessionRecord {
   platform: string
   installFormat: string
   cleanExit: boolean
+  // Set when Birdbrain recorded its own fatal error on the way out. Only these sessions raise the
+  // crash prompt: an unclean exit without it is an outside kill (End task, kill -9, shutdown).
+  crashed?: boolean
   // Set once the crash prompt has been shown, so it is offered exactly once.
   acknowledged?: boolean
 }
@@ -1046,6 +1645,47 @@ export interface ExportOptions {
   // means whole-case. Every id must exist in the case — the export refuses to
   // silently narrow a selection.
   captureIds?: string[]
+  // The groups of annotations the Operator switched off (#2550), which no image, legend or copied
+  // screenshot then shows. Absent means none: every annotation is drawn. Read only where
+  // `include.annotations` is 'burned'.
+  withoutAnnotations?: AnnotationGroup[]
+  // The Captures whose annotations cannot all be drawn and which the Operator agreed to export
+  // without them. Any other such Capture stops the export before a file is written.
+  undrawnAccepted?: UndrawnAgreement[]
+}
+
+// The Operator's agreement to export one Capture without the annotations that cannot be drawn.
+export interface UndrawnAgreement {
+  captureId: string
+  // They were told that a Redaction was among them. An agreement given without that does not cover
+  // an export that meets one, which asks again.
+  redaction: boolean
+}
+
+// Why a Capture's annotations cannot be drawn as asked.
+export interface UndrawnAnnotation {
+  reason: string
+  // A Redaction that should print is among them, so exporting leaves the image out.
+  redaction: boolean
+}
+
+// One Capture whose annotations an export cannot draw as asked.
+export interface UndrawnCapture extends UndrawnAnnotation {
+  captureId: string
+  citation: string
+  title: string
+}
+
+// The annotations on the Captures an export would cover. The groups count what its report would
+// print with every switch on, except the Redactions, which count every one stored: the export asks
+// about one it cannot print.
+export interface AnnotationSummary {
+  // The Captures that have any stored, printed or not.
+  captureCount: number
+  groups: Record<AnnotationGroup, number>
+  redactedCaptureCount: number
+  // The authors left out because their signatures do not verify.
+  unverifiedAuthors: string[]
 }
 
 export interface ExportPreflight {
@@ -1054,6 +1694,27 @@ export interface ExportPreflight {
   unstampedCaptureCount: number
   pendingCaptureCount: number
   noneCaptureCount: number
+}
+
+// One site among the deleted Captures the Manifest still holds entries for (#608): the host of
+// the address in the Capture's entry, never the full address, so the dialog cannot show one.
+// `site` is null for a Capture whose entry carries no address a host can be read from.
+export interface DeletedCaptureSite {
+  site: string | null
+  count: number
+}
+
+// The Captures with a recorded deletion in the Case's Manifest. Separate from the
+// `unreconciledChainCaptureCount` in evidence.json, which leaves these Captures out.
+// `unreadable` is its own state so that a Manifest the read could not open never reads as zero.
+export type DeletedCaptureSummary =
+  { status: 'read'; count: number; sites: DeletedCaptureSite[] } | { status: 'unreadable' }
+
+// What the export dialog reads before anything is written. The package path resolves only the
+// ExportPreflight part, from its own snapshot.
+export interface ExportDialogPreflight extends ExportPreflight {
+  deletedCaptures: DeletedCaptureSummary
+  annotations: AnnotationSummary
 }
 
 export interface HashVerification {
@@ -1087,6 +1748,23 @@ export type SelectorOrigin = (typeof SELECTOR_ORIGINS)[number]
 // anything reaching a Selector has to be checked rather than asserted.
 export function isSelectorOrigin(value: unknown): value is SelectorOrigin {
   return SELECTOR_ORIGINS.includes(value as SelectorOrigin)
+}
+
+// Which pass wrote a Persisted Match (#1069): the one that runs when a Capture
+// is added to the Case, a Selector's creation, an edit to its pattern, or an
+// operator's rescan. Named apart from `origin` because a Case Archive carries
+// selectors and their matches side by side, and the two mean different things.
+// Recorded when the row is written. A matching pass never changes it on a row
+// that exists; the Database Admin hatch can, by hand. Absent means no recorded
+// value: the row predates provenance recording, or it was imported from an
+// archive whose value the import does not keep. Legacy rows are not backfilled,
+// because guessing a value would be a false provenance claim.
+export const MATCH_ORIGINS = ['capture-time', 'create', 'update', 'rescan'] as const
+export type MatchOrigin = (typeof MATCH_ORIGINS)[number]
+
+// Plain TEXT, hand-editable from the Database Admin hatch, as with Selector origin.
+export function isMatchOrigin(value: unknown): value is MatchOrigin {
+  return MATCH_ORIGINS.includes(value as MatchOrigin)
 }
 
 export interface Selector {
@@ -1143,13 +1821,48 @@ export interface Note {
   screenshotPath?: string
   createdAt: string
   updatedAt: string
+  /** The pin this note belongs to (#2540): it has the pin's id, author and Case. */
+  pin?: NotePin
+}
+
+/**
+ * A pin's Note as Notes lists it (#2540). A pin of another member whose installation has not
+ * written its Note yet is listed from the pin's own row, read only, with nothing stored.
+ */
+export interface NotePin {
+  number: number
+  /** The Capture the pin is on, or the image Exhibit when `onImage` is set. */
+  captureId: string
+  /** The pin is on an image Exhibit, whose editor is on the Data screen. */
+  onImage?: boolean
+  /** The Capture's title or the image Exhibit's name; null once the Capture is deleted. */
+  captureTitle: string | null
+  /** The member who wrote the pin, by name; null for this installation's own pins. */
+  authorName: string | null
+  /** The author's member hue, which colors the pin's number; `accent` for this installation's. */
+  authorHue: RosterHue
+  /** The Capture was deleted; the note is kept. */
+  captureDeleted: boolean
+  /** Another member's pin, or its own copy listed in place of a Note: read only here. */
+  readOnly: boolean
+  /**
+   * The row is the pin's own copy, with no Note behind it. A Note of another author can hold the
+   * pin's id, so beside that Note the id alone does not name this row.
+   */
+  copy?: true
+}
+
+/** Who deleted a Capture of a Shared Case, and when, as their chain records it. */
+export interface CaptureDeletion {
+  captureId: string
+  operatorName: string
+  timestamp: string
 }
 
 // --- Cross-case recent activity (#403) ---
 // One row of the dashboard's recent-activity feed. Derived read-only from the
 // captures/notes/cases tables — nothing persists it. Selector hits are absent
-// deliberately: `selector_matches` carries no timestamp, so a hit event has no
-// honest time to order by (maintainer ruling 2026-08-20, #403).
+// deliberately; activityRepo.ts says why.
 interface RecentActivityBase {
   caseId: string
   caseName: string
@@ -1231,7 +1944,26 @@ export interface NoteReferenceEdge {
   mentionCount: number
 }
 
+export type LabelSize = 'S' | 'M' | 'L'
+
 export type AnnotationShape =
+  | {
+      kind: 'draw'
+      id: string
+      points: number[]
+      stroke: string
+      strokeWidth: number
+    }
+  | {
+      kind: 'label'
+      id: string
+      x: number
+      y: number
+      text: string
+      color: string
+      size: LabelSize
+      wrapWidth?: number
+    }
   | {
       kind: 'rect'
       id: string
@@ -1258,6 +1990,7 @@ export type AnnotationShape =
   | { kind: 'pin'; id: string; x: number; y: number; number: number; pinId: string }
 
 export interface CaptureAnnotations {
+  // The Capture whose screenshot carries the layer, or the image Exhibit (#2552).
   captureId: string
   schemaVersion: number
   shapes: AnnotationShape[]
@@ -1265,20 +1998,75 @@ export interface CaptureAnnotations {
   imageHeight: number
   updatedAt: string
   updatedBy: string | null
+  // The member hue of the layer's author, which its pins are drawn in on screen and in the
+  // report (#2542). The annotations service sets it on every layer it returns; a layer without
+  // one is drawn as this installation's.
+  authorHue?: RosterHue
 }
 
 export interface AnnotationPin {
   id: string
+  // As in CaptureAnnotations: a Capture's id or an image Exhibit's.
   captureId: string
   number: number
+  // The text the pin shows, by the storage design's read rule (#2540): its Note's text when the
+  // Note is live, nothing when the Note was deleted, and the pin's own copy when no Note exists.
   body: string
   createdAt: string
   updatedAt: string
+  // The Note's document, when the text is a live Note's, so the editor opens it with its Mentions.
+  bodyDoc?: string
+  // Where the text came from: the pin's Note, its deleted Note, or the pin's own copy. 'taken' is
+  // a pin whose id a row of another author or Case holds: it shows its own copy, and no Note can
+  // be written for it, so its editor offers no Mentions.
+  noteState?: PinNoteState
+  // Another member's pin, which this installation reads and does not edit.
+  readOnly?: boolean
 }
+
+export type PinNoteState = 'note' | 'deleted' | 'pin' | 'taken'
 
 export interface AnnotationsBundle {
   annotations: CaptureAnnotations | null
   pins: AnnotationPin[]
+  // The numbers of the same author's deleted pins on the Capture, which no pin takes again
+  // (#2538). The Pins tab shows a row for each.
+  deletedPins: number[]
+  // The ids of the same deleted pins, which another author's copy of one can still name
+  // (settleCopies). Only the editor's read fills it.
+  deletedPinIds?: string[]
+  // Every other author's annotations on the Capture, which this installation shows and never
+  // writes (#2546). Only the editor's read fills it, and `annotations`, `pins` and `deletedPins`
+  // are then this installation's alone.
+  others?: MemberAnnotations[]
+  // Why the report could not draw a Capture's annotations with every switch on, which Preview
+  // report says; null when it can. Set by the same read.
+  undrawn?: UndrawnAnnotation | null
+}
+
+// One other author's annotations on a Capture (#2546).
+export interface MemberAnnotations {
+  authorInstallationId: string
+  // The name the Case roster holds for the author, or null when it holds none.
+  authorName: string | null
+  authorHue: RosterHue
+  // When the author left the Case, from the Owner's chain; null when they have not, or when no
+  // chain here says. Their annotations stay.
+  leftAt: string | null
+  // True only when every row of the author's here verifies under the key the roster holds for
+  // them: a row with no signature, or no key to check it with, does not pass. Their annotations
+  // are shown either way, and say that they are not verified when this is false.
+  verified: boolean
+  // A live layer row of theirs is held. With `layer` null, this version cannot read it.
+  hasLayer: boolean
+  layer: CaptureAnnotations | null
+  pins: AnnotationPin[]
+  deletedPins: number[]
+  // The ids of the same deleted pins, which a copy of one can still name (settleCopies).
+  deletedPinIds?: string[]
+  // This installation's own, which came back in an archive beside a colleague's with no author. The
+  // report prints them, although no signature here can verify them.
+  restored?: boolean
 }
 
 export type AutoCaptureMode = 'auto' | 'notify' | 'per-case'
@@ -1307,10 +2095,15 @@ export interface ExtractedDataSearchResult {
   sourceUrls: string[]
 }
 
-export type CaptureSource = 'auto' | 'manual' | 'selector' | 'recapture'
+// 'launched' = a clicked Capture in the browser Birdbrain launched (#1832); 'launched-passive' = a
+// page that browser's passive rule took or skipped (#600), apart from a click on every event.
+export type CaptureSource =
+  'auto' | 'manual' | 'selector' | 'recapture' | 'launched' | 'launched-passive'
 
 export interface CaptureEvent {
-  type: 'received' | 'stored' | 'failed' | 'skipped'
+  // `queued` is a background job accepted at enqueue, before its render starts. It is not a
+  // Capture, so it counts toward no capture statistic.
+  type: 'queued' | 'received' | 'stored' | 'failed' | 'skipped'
   captureId?: string
   source: CaptureSource
   url: string
@@ -1325,6 +2118,13 @@ export interface CaptureEvent {
   // exact capture being recaptured, not every capture that shares its URL —
   // recapture creates same-URL siblings, so URL alone is ambiguous.
   supersedesCaptureId?: string
+  // The source and link address of a Capture link job, on every event emitted while it runs, so
+  // the viewer's notice can tell its job from another of the same address (ADR-0040).
+  linkedFrom?: { captureId: string; linkHref: string }
+  // The background job and its Batch, on every event a background job emits. The extension and
+  // the launched browser run no job, so their events carry neither.
+  jobId?: string
+  batchId?: string
 }
 
 export interface OperatorIdentity {
@@ -1487,6 +2287,10 @@ export interface InventoryExhibitRow extends InventoryRowCommon {
   // manifestSeq !== null. Stated as its own field so a consumer never has to
   // re-derive the anchoring claim from a nullable column.
   anchored: boolean
+  // Present when the chain records no number for this row yet and the backfill
+  // cannot sign one, because no operator name is set (X47). `exhibitNumber` is
+  // then the database's number only, which no entry vouches for.
+  unnumberedReason?: 'operator_name_required'
 }
 
 export interface InventoryDerivedFileRow extends InventoryRowCommon {
@@ -1586,7 +2390,13 @@ export type StagingCommitOutcome =
   | { stagingId: string; status: 'committed'; exhibitId: string; exhibitNumber: number }
   // `changed`: the bytes on disk no longer hash to the arrival hash (X13).
   // `missing`: the pooled file is gone. `not_found`: no such row in this Case.
-  | { stagingId: string; status: 'refused'; reason: 'changed' | 'missing' | 'not_found' }
+  // `operator_name_required`: no operator name is set, so no `exhibit` entry can be
+  // signed (X47); the file stays in the pool.
+  | {
+      stagingId: string
+      status: 'refused'
+      reason: 'changed' | 'missing' | 'not_found' | 'operator_name_required'
+    }
   // The manifest append or the row insert threw; the entry was rolled back and
   // the file put back in the pool. `error` is the error's name only.
   | { stagingId: string; status: 'failed'; error: string }
@@ -1598,6 +2408,13 @@ export interface StagingCommitResult {
 export interface StagingDiscardResult {
   discarded: string[]
 }
+
+// A pooled file read as a tool report (#2419). `refused` is the pool's answer, with the
+// commit's reason names. Otherwise `report` is the package's answer; a file over the size
+// limit is its `size-limit` refusal whichever side refused it.
+export type StagingToolReportResult =
+  | { status: 'refused'; reason: 'changed' | 'missing' | 'not_found' }
+  | { status: 'report'; report: ToolReport }
 
 // --- Shared Case sync (#1512) ----------------------------------------------
 
@@ -1680,6 +2497,7 @@ export const SHARING_ERROR_CODES = [
   'already-member',
   'member-code-rejected',
   'welcome-invalid',
+  'join-interrupted',
   'case-exists',
   'owner-unreachable',
   'not-owner',

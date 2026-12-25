@@ -1,8 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { getStatus, getCases, activateCase, stopSession } from '@extension/utils/api'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import {
+  getStatus,
+  getCases,
+  activateCase,
+  stopSession,
+  checkVpnWarning,
+  answerVpnWarning,
+  type StatusOptions
+} from '@extension/utils/api'
 import { openInApp } from '@extension/utils/appLink'
 import { applyExtensionTheme } from '@extension/utils/theme'
-import type { CaptureServerCase, CaptureServerCaseRef } from '@shared/schemas'
+import type { CaptureServerCase, CaptureServerCaseRef, CaptureServerStatus } from '@shared/schemas'
+import type { VpnWarningCheck, VpnWarningChoice } from '@shared/ipc'
+import { extensionVersionOf } from '@shared/extensionVersion'
 import type { ManualCaptureResponse, PopupPageStatus } from '@extension/messages'
 import { derivePageStatus, deriveMatchSummary } from '@extension/popup/pageStatus'
 
@@ -30,6 +40,43 @@ function askBackground<T>(message: Record<string, unknown>): Promise<T | null> {
 }
 
 const POLL_WHILE_CAPTURING_MS = 800
+
+// The VPN warning before Capture now sends anything (#2060, ADR-0032): the app decides whether
+// it is due, and the popup shows it in place of the action row until the Operator chooses.
+type VpnPrompt =
+  | { step: 'checking' }
+  | { step: 'warning'; tabId: number; caseId: string; canMute: boolean; network?: string }
+
+// How far a Capture now has got. Until it is sending, picking a case ends it with nothing sent.
+interface Press {
+  step: 'checking' | 'warning' | 'answering' | 'sending'
+}
+
+const NOT_SENT = 'Not captured. Nothing was sent.'
+const CHECK_UNANSWERED = 'Not captured. Birdbrain did not answer, so nothing was sent. Try again.'
+const CLOSED_UNANSWERED = 'Not captured. The popup closed before you chose, so nothing was sent.'
+
+// How long the popup waits for the app to answer the check or record the choice, token refresh
+// included: past the app's slowest network reading, four commands that each stop at 5 s
+// (vpnDetection.ts).
+const APP_ANSWER_MS = 30_000
+
+// How long the popup waits for each of the two answers a Case switch needs. The app reads no
+// network for either, and the popup offers no Capture meanwhile.
+const SWITCH_ANSWER_MS = 10_000
+
+// Rejects when the app has not answered in time, as no answer does. An answer that comes later
+// settles nothing, so it cannot send a Capture.
+function withinAnswerTime<T>(answer: Promise<T>, ms = APP_ANSWER_MS): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('No answer in time')), ms)
+    answer.then(resolve, reject).finally(() => clearTimeout(timer))
+  })
+}
+
+// Holds the tab id while the warning shows. Closing the popup counts as Don't capture, as
+// closing the app's warning does, and its next open on that tab says so.
+const OPEN_WARNING_KEY = 'birdbrainOpenVpnWarning'
 
 // ---------- Icons ----------
 // Geometry copied from the prototype's symbol set so the popup and the app
@@ -80,6 +127,12 @@ const Clock = ({ className }: { className?: string }) => (
   <Icon size={13} strokeWidth={2.2} className={className}>
     <circle cx="12" cy="12" r="10" />
     <polyline points="12 6 12 12 16 14" />
+  </Icon>
+)
+
+const Spinner = ({ className }: { className?: string }) => (
+  <Icon size={13} className={className}>
+    <path d="M21 12a9 9 0 1 1-6.219-8.56" />
   </Icon>
 )
 
@@ -154,6 +207,14 @@ function Shell({ state, children }: { state: ConnectionState; children: React.Re
       </header>
       {children}
     </div>
+  )
+}
+
+function Notice({ children }: { children: string }) {
+  return (
+    <p role="alert" className="mt-2 break-words text-[11px] leading-[1.5] text-amber-500">
+      {children}
+    </p>
   )
 }
 
@@ -259,7 +320,79 @@ function CaseMenu({
   )
 }
 
+// ---------- VPN warning ----------
+
+// The app's warning in the app's words (VpnWarningDialog), with Don't capture for its close and
+// no proxy link. Focus starts on Continue.
+function VpnWarningPanel({
+  canMute,
+  onChoose
+}: {
+  canMute: boolean
+  onChoose: (choice: VpnWarningChoice | null) => void
+}) {
+  const titleId = useId()
+  const textId = useId()
+  const continueRef = useRef<HTMLButtonElement | null>(null)
+
+  useEffect(() => {
+    continueRef.current?.focus()
+  }, [])
+
+  return (
+    <div
+      role="alertdialog"
+      aria-labelledby={titleId}
+      aria-describedby={textId}
+      className="flex shrink-0 flex-col gap-[10px] border-t border-border bg-card px-[13px] py-3"
+    >
+      <div id={titleId} className="flex items-center gap-2 text-xs font-semibold text-text-primary">
+        <span className="h-2 w-2 shrink-0 rounded-full border-[1.5px] border-amber-500" />
+        Birdbrain did not see a VPN
+      </div>
+      <p id={textId} className="m-0 text-[11px] leading-4 text-text-secondary">
+        Sites may see this computer&rsquo;s own connection. A VPN on your router or network does not
+        show here.
+      </p>
+      {!canMute && (
+        <p className="m-0 text-[11px] leading-4 text-text-muted">
+          This network cannot be identified, so it cannot be muted.
+        </p>
+      )}
+      <div className="flex gap-[7px]">
+        <button
+          type="button"
+          onClick={() => onChoose(null)}
+          className="h-7 flex-1 cursor-pointer rounded border border-border-strong bg-transparent font-body text-xs font-medium text-text-primary hover:bg-surface"
+        >
+          Don&apos;t capture
+        </button>
+        <button
+          type="button"
+          ref={continueRef}
+          onClick={() => onChoose('continue')}
+          className="h-7 flex-1 cursor-pointer rounded border-none bg-accent font-body text-xs font-medium text-white hover:bg-accent-hover"
+        >
+          Continue
+        </button>
+      </div>
+      {canMute && (
+        <button
+          type="button"
+          onClick={() => onChoose('mute-network')}
+          className="cursor-pointer self-start border-none bg-transparent p-0 text-left font-body text-[11px] text-accent underline underline-offset-2 hover:text-accent-hover"
+        >
+          Continue, and stop warning on this network
+        </button>
+      )}
+    </div>
+  )
+}
+
 // ---------- Popup ----------
+
+const STOP_BUTTON =
+  'h-7 cursor-pointer rounded border border-red-500/35 bg-transparent font-body text-xs font-semibold text-red-400 hover:bg-red-500/10'
 
 export function Popup(): React.JSX.Element {
   const [loading, setLoading] = useState(true)
@@ -270,11 +403,25 @@ export function Popup(): React.JSX.Element {
   const [pageStatus, setPageStatus] = useState<PopupPageStatus | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [blockedNotice, setBlockedNotice] = useState<string | null>(null)
+  const [vpnPrompt, setVpnPrompt] = useState<VpnPrompt | null>(null)
+  // The Capture now in progress, from the press until its Capture is sent or nothing is. A ref
+  // set before the first await, so a second press or a second click on the warning starts
+  // nothing, and each step goes on only while its press is still this one.
+  const pressRef = useRef<Press | null>(null)
+  // True from a pick until the popup knows which Case the app holds (#2427). The ref is set before
+  // the first await, so a press or a second pick made before the popup draws again starts nothing.
+  const switchingRef = useRef(false)
+  const [switching, setSwitching] = useState(false)
+  const [switchNotice, setSwitchNotice] = useState<string | null>(null)
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null)
+  // How many times Stop session has been confirmed. An answer asked for before the latest of them
+  // may describe the session, or the launched browser, that it closed.
+  const sessionStopsRef = useRef(0)
   const [now, setNow] = useState(() => Date.now())
   const menuRef = useRef<HTMLDivElement | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
 
-  const version = chrome.runtime.getManifest().version
+  const version = extensionVersionOf(chrome.runtime.getManifest())
 
   const refreshPageStatus = useCallback(async (): Promise<void> => {
     const tab = await currentTab()
@@ -286,27 +433,50 @@ export function Popup(): React.JSX.Element {
     setPageStatus(await askBackground<PopupPageStatus>({ type: 'GET_PAGE_STATUS', tabId: tab.id }))
   }, [])
 
-  const checkStatus = useCallback(async (): Promise<void> => {
-    try {
-      const status = await getStatus()
-      setConnected(status.running)
-      if (status.theme) applyExtensionTheme(status.theme)
-      setSessionActive(status.sessionActive)
-      setActiveCase(status.activeCase)
-      if (status.running) {
-        setCases(await getCases())
-        await refreshPageStatus()
+  // A status asked for before Stop session was confirmed cannot bring the session back.
+  const readStatus = useCallback(async (options?: StatusOptions): Promise<CaptureServerStatus> => {
+    const stops = sessionStopsRef.current
+    const status = await getStatus(options)
+    return stops === sessionStopsRef.current ? status : { ...status, sessionActive: false }
+  }, [])
+
+  const checkStatus = useCallback(
+    async (tellBackground = false): Promise<void> => {
+      try {
+        const status = await readStatus()
+        setConnected(status.running)
+        if (status.theme) applyExtensionTheme(status.theme)
+        setSessionActive(status.sessionActive)
+        setActiveCase(status.activeCase)
+        if (status.running) {
+          setCases(await getCases())
+          if (tellBackground) await askBackground({ type: 'CASE_ACTIVATED' })
+          await refreshPageStatus()
+        }
+      } catch {
+        setConnected(false)
+      } finally {
+        setLoading(false)
       }
-    } catch {
-      setConnected(false)
-    } finally {
-      setLoading(false)
-    }
-  }, [refreshPageStatus])
+    },
+    [readStatus, refreshPageStatus]
+  )
 
   useEffect(() => {
     checkStatus()
   }, [checkStatus])
+
+  useEffect(() => {
+    const store = chrome.storage?.session
+    if (!store) return
+    void (async () => {
+      const { [OPEN_WARNING_KEY]: openOnTab } = await store.get(OPEN_WARNING_KEY)
+      if (openOnTab === undefined) return
+      await store.remove(OPEN_WARNING_KEY)
+      const tab = await currentTab()
+      if (tab?.id !== undefined && tab.id === openOnTab) setBlockedNotice(CLOSED_UNANSWERED)
+    })()
+  }, [])
 
   // A capture in flight is the one thing that changes without the operator
   // touching the popup, so it is also the only thing worth polling for.
@@ -346,10 +516,51 @@ export function Popup(): React.JSX.Element {
     }
   }, [menuOpen])
 
+  // The header keeps the Case it names until the app says which one it holds. That is read from
+  // the app after every switch, however it ended: a refused one leaves the app where it was, an
+  // app from before #2337 answers a refused one `ok`, and one that got no answer may have happened.
   async function handlePickCase(id: string): Promise<void> {
+    if (switchingRef.current) return
+    switchingRef.current = true
+    setSwitching(true)
+    setSwitchNotice(null)
     setMenuOpen(false)
-    const result = await activateCase(id)
-    setActiveCase(result.case)
+    // A Capture now not yet sent was pressed for the case shown then, so picking a case ends it
+    // with nothing sent, whether it is being checked, warned for or answered.
+    if (pressRef.current && pressRef.current.step !== 'sending') endPress(NOT_SENT)
+    const stops = sessionStopsRef.current
+    let refused = false
+    const request = new AbortController()
+    try {
+      const reply = await withinAnswerTime(activateCase(id, request.signal), SWITCH_ANSWER_MS)
+      refused = reply.status === 'refused'
+    } catch {
+      request.abort()
+    }
+    let status: CaptureServerStatus | null = null
+    try {
+      status = await withinAnswerTime(readStatus({ includeCases: false }), SWITCH_ANSWER_MS)
+    } catch {
+      //
+    }
+    switchingRef.current = false
+    setSwitching(false)
+    if (!status) {
+      // Nothing says which Case the app holds, so the popup names none until Retry reads it.
+      setConnected(false)
+      return
+    }
+    const held = status.activeCase
+    setActiveCase(held)
+    setSessionActive(status.sessionActive)
+    if (held?.id !== id) {
+      const picked = cases.find((entry) => entry.id === id)?.name
+      setSwitchNotice(
+        refused && held && stops === sessionStopsRef.current
+          ? `Not switched to ${picked}. Birdbrain stays in ${held.name} while a browser it launched is open.`
+          : `Birdbrain did not switch to ${picked}.`
+      )
+    }
     // Selectors and the background's cached match summary follow the active
     // case, so the background is told to re-poll before the page status is
     // re-read — otherwise the popup shows the previous case's counts until the
@@ -358,36 +569,113 @@ export function Popup(): React.JSX.Element {
     await refreshPageStatus()
   }
 
+  // Stops this tab's Capture and leaves the Capture Session, and the browser it launched, open.
+  // A click whose count is past one ends a double click begun on a control that was over this
+  // spot until the first click, a Case menu row or Retry connection, so it stops nothing (#2556).
+  // A first click counts one and a key press zero.
+  async function handleStopCapture({ detail }: React.MouseEvent): Promise<void> {
+    if (detail > 1) return
+    const tab = await currentTab()
+    const reply =
+      tab?.id === undefined
+        ? null
+        : await askBackground<{ message: string }>({ type: 'STOP_CAPTURE', tabId: tab.id })
+    setBlockedNotice(reply?.message ?? 'Could not stop the capture. Try again.')
+  }
+
   async function handleStopSession(): Promise<void> {
+    setSessionNotice(null)
     try {
-      if (capturing) {
-        const tab = await currentTab()
-        const reply = await askBackground<{ message: string }>({
-          type: 'STOP_CAPTURE',
-          tabId: tab?.id
-        })
-        if (reply) setBlockedNotice(reply.message)
-      }
       await stopSession()
-      setSessionActive(false)
-      chrome.runtime.sendMessage({ type: 'SESSION_STOPPED' })
     } catch {
-      setBlockedNotice('Could not stop the session. Try again.')
+      setSessionNotice('Could not stop the session. Try again.')
+      return
     }
+    sessionStopsRef.current += 1
+    setSessionActive(false)
+    // Stopping the session closes the launched browser a refused switch was put down to.
+    setSwitchNotice(null)
+    chrome.runtime.sendMessage({ type: 'SESSION_STOPPED' })
+  }
+
+  // Ends the press in progress: the action row comes back, with the notice when there is one.
+  function endPress(notice: string | null): void {
+    pressRef.current = null
+    void chrome.storage?.session?.remove(OPEN_WARNING_KEY)
+    setVpnPrompt(null)
+    if (notice) setBlockedNotice(notice)
   }
 
   async function handleCaptureNow(): Promise<void> {
-    if (!activeCase || capturing) return
+    if (!activeCase || capturing || pressRef.current || switchingRef.current) return
+    const press: Press = { step: 'checking' }
+    pressRef.current = press
+    const caseId = activeCase.id
     setBlockedNotice(null)
+    setSessionNotice(null)
+    setSwitchNotice(null)
     const tab = await currentTab()
-    if (tab?.id === undefined) return
+    if (pressRef.current !== press) return
+    if (tab?.id === undefined) {
+      endPress(null)
+      return
+    }
+    const tabId = tab.id
+    // Asked at every press, so a Capture Session started or stopped in the app while the popup
+    // was open is the one the app answers for.
+    setVpnPrompt({ step: 'checking' })
+    let check: VpnWarningCheck
+    try {
+      check = await withinAnswerTime(checkVpnWarning(caseId))
+    } catch {
+      if (pressRef.current === press) endPress(CHECK_UNANSWERED)
+      return
+    }
+    if (pressRef.current !== press) return
+    if (!check.warn) {
+      await sendCapture(press, tabId, caseId)
+      return
+    }
+    press.step = 'warning'
+    void chrome.storage?.session?.set({ [OPEN_WARNING_KEY]: tabId })
+    const { canMute, network } = check
+    setVpnPrompt({ step: 'warning', tabId, caseId, canMute, network })
+  }
+
+  // null is Don't capture: nothing is sent and nothing is recorded, so the Case warns again at
+  // the next Capture now, as the app's warning does when it is closed.
+  async function handleWarningChoice(choice: VpnWarningChoice | null): Promise<void> {
+    const press = pressRef.current
+    if (press?.step !== 'warning' || vpnPrompt?.step !== 'warning') return
+    if (choice === null) {
+      endPress(NOT_SENT)
+      return
+    }
+    const { tabId, caseId, network } = vpnPrompt
+    press.step = 'answering'
+    void chrome.storage?.session?.remove(OPEN_WARNING_KEY)
+    setVpnPrompt({ step: 'checking' })
+    try {
+      // The mute names the network this warning was raised on.
+      const mute = choice === 'mute-network' ? { network } : {}
+      await withinAnswerTime(answerVpnWarning({ caseId, choice, ...mute }))
+    } catch {
+      if (pressRef.current === press) endPress(CHECK_UNANSWERED)
+      return
+    }
+    if (pressRef.current !== press) return
+    await sendCapture(press, tabId, caseId)
+  }
+
+  async function sendCapture(press: Press, tabId: number, caseId: string): Promise<void> {
+    press.step = 'sending'
     // The background owns the decision: it re-reads the tab's URL and runs the
     // same ignore rules the context-menu route runs, so the popup never matches
     // patterns itself and a capture it cannot make is never sent.
     const response = await askBackground<ManualCaptureResponse>({
       type: 'MANUAL_CAPTURE',
-      tabId: tab.id,
-      caseId: activeCase.id
+      tabId,
+      caseId
     })
     if (!response) {
       setBlockedNotice('Not captured — Birdbrain did not answer. Try again.')
@@ -399,10 +687,13 @@ export function Popup(): React.JSX.Element {
           ? `Not captured — ignored by your rule: ${response.blocked.pattern}`
           : "Not captured — this page can't be captured."
       )
+    } else if (response.alreadyRunning) {
+      setBlockedNotice('Not captured — a capture of this page is already running.')
     } else if (!response.started) {
       setBlockedNotice('Not captured — this tab has no page to capture.')
     }
     await refreshPageStatus()
+    endPress(null)
   }
 
   if (loading) {
@@ -432,7 +723,8 @@ export function Popup(): React.JSX.Element {
           </p>
           <button
             type="button"
-            onClick={checkStatus}
+            // A switch whose status read failed lands here without telling the background (#2516).
+            onClick={() => void checkStatus(true)}
             className="mt-[11px] h-7 w-full cursor-pointer rounded border-none bg-accent font-body text-xs font-semibold text-white hover:bg-accent-hover"
           >
             Retry connection
@@ -461,12 +753,13 @@ export function Popup(): React.JSX.Element {
                 type="button"
                 ref={triggerRef}
                 onClick={() => setMenuOpen((open) => !open)}
+                disabled={switching}
                 aria-haspopup="listbox"
                 aria-expanded={menuOpen}
-                className="flex h-7 w-full cursor-pointer items-center gap-2 rounded border border-border-strong bg-canvas px-[10px] font-body hover:border-text-faint"
+                className="flex h-7 w-full cursor-pointer items-center gap-2 rounded border border-border-strong bg-canvas px-[10px] font-body hover:border-text-faint disabled:cursor-default disabled:opacity-45"
               >
                 <span className="min-w-0 flex-1 truncate text-left text-xs text-text-muted">
-                  Select a case…
+                  {switching ? 'Switching' : 'Select a case…'}
                 </span>
                 <ChevronDown className="shrink-0 text-text-muted" />
               </button>
@@ -482,6 +775,7 @@ export function Popup(): React.JSX.Element {
               )}
             </div>
           )}
+          {switchNotice && <Notice>{switchNotice}</Notice>}
           <div className="mt-[9px] flex items-start gap-[7px] rounded-md border border-border bg-canvas px-[10px] py-2">
             <Lock className="mt-px shrink-0 text-text-faint" />
             <span className="text-[11px] leading-[1.5] text-text-faint">
@@ -508,6 +802,8 @@ export function Popup(): React.JSX.Element {
   const justCaptured = pageStatus?.lastCapture != null && now - pageStatus.lastCapture.at < 60_000
   const StatusIcon =
     status.tone === 'captured' ? CheckCircle : status.tone === 'blocked' ? Ban : Clock
+  const checking = vpnPrompt?.step === 'checking'
+  const offersCapture = capturable && !capturing && !justCaptured
 
   return (
     <Shell state={sessionActive ? 'recording' : 'connected'}>
@@ -520,9 +816,10 @@ export function Popup(): React.JSX.Element {
             type="button"
             ref={triggerRef}
             onClick={() => setMenuOpen((open) => !open)}
+            disabled={switching}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            className="mt-0.5 flex max-w-full cursor-pointer items-center gap-[5px] border-none bg-transparent p-0 font-body"
+            className="mt-0.5 flex max-w-full cursor-pointer items-center gap-[5px] border-none bg-transparent p-0 font-body disabled:cursor-default disabled:opacity-45"
           >
             <span className="truncate text-xs font-semibold text-text-primary">
               {activeCase.name}
@@ -553,7 +850,20 @@ export function Popup(): React.JSX.Element {
       <div className="min-h-0 flex-1 px-[13px] py-[11px]">
         <div className="flex items-center gap-[7px]">
           <StatusIcon className="shrink-0 text-text-faint" />
-          <span className="text-xs font-semibold text-text-primary">{status.text}</span>
+          <span className="min-w-0 flex-1 text-xs font-semibold text-text-primary">
+            {status.text}
+          </span>
+          {/* Here and not in the action row: the Capture can end just before a second click, and
+              Stop session must not be what that click lands on. */}
+          {capturing && (
+            <button
+              type="button"
+              onClick={handleStopCapture}
+              className={`${STOP_BUTTON} shrink-0 px-3`}
+            >
+              Stop capture
+            </button>
+          )}
         </div>
         <div className="mt-[3px] break-words pl-5 text-[11px] text-text-muted">{status.sub}</div>
         {matchSummary && (
@@ -561,35 +871,49 @@ export function Popup(): React.JSX.Element {
             {matchSummary}
           </div>
         )}
-        <p className="mt-2 text-[11px] leading-[1.6] text-text-faint">
-          Right-click the page to capture — full page or scrolling — or right-click selected text to
-          create a selector.
-        </p>
-        {blockedNotice && (
-          <p role="alert" className="mt-2 break-words text-[11px] leading-[1.5] text-amber-500">
-            {blockedNotice}
+        {!vpnPrompt && (
+          <p className="mt-2 text-[11px] leading-[1.6] text-text-faint">
+            Right-click the page to capture — full page or scrolling — or right-click selected text
+            to create a selector.
           </p>
         )}
+        {switchNotice && <Notice>{switchNotice}</Notice>}
+        {blockedNotice && <Notice>{blockedNotice}</Notice>}
+        {sessionActive && sessionNotice && <Notice>{sessionNotice}</Notice>}
       </div>
 
-      <div className="flex shrink-0 gap-[7px] border-t border-border px-[13px] py-[10px]">
-        <button
-          type="button"
-          onClick={handleStopSession}
-          className="h-7 flex-1 cursor-pointer rounded border border-red-500/35 bg-transparent font-body text-xs font-semibold text-red-400 hover:bg-red-500/10"
-        >
-          {capturing ? 'Stop capture' : 'Stop session'}
-        </button>
-        {capturable && !capturing && !justCaptured && (
-          <button
-            type="button"
-            onClick={handleCaptureNow}
-            className="h-7 shrink-0 cursor-pointer rounded border border-border-strong bg-transparent px-3 font-body text-xs font-medium text-text-primary hover:bg-surface"
-          >
-            Capture now
-          </button>
-        )}
-      </div>
+      {vpnPrompt?.step === 'warning' ? (
+        <VpnWarningPanel canMute={vpnPrompt.canMute} onChoose={handleWarningChoice} />
+      ) : (
+        (sessionActive || offersCapture) && (
+          // Two fixed columns, so Stop session does not widen over Capture now when that goes.
+          <div className="grid shrink-0 grid-cols-2 gap-[7px] border-t border-border px-[13px] py-[10px]">
+            {sessionActive && (
+              <button
+                type="button"
+                onClick={handleStopSession}
+                disabled={checking}
+                className={`${STOP_BUTTON} disabled:cursor-default disabled:opacity-45`}
+              >
+                Stop session
+              </button>
+            )}
+            {offersCapture && (
+              <button
+                type="button"
+                onClick={handleCaptureNow}
+                disabled={checking || switching}
+                className="col-start-2 flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded border border-border-strong bg-transparent px-3 font-body text-xs font-medium text-text-primary hover:bg-surface disabled:cursor-default disabled:opacity-45"
+              >
+                {(checking || switching) && (
+                  <Spinner className="animate-spin motion-reduce:animate-none" />
+                )}
+                {checking ? 'Checking' : switching ? 'Switching' : 'Capture now'}
+              </button>
+            )}
+          </div>
+        )
+      )}
 
       <Footer version={version} />
     </Shell>

@@ -8,6 +8,7 @@ import type { Server } from 'http'
 import type { BrowserWindow } from 'electron'
 import { IPC_CHANNELS } from '@shared/ipc'
 import { sendEvent } from '@main/ipcWrap'
+import { withTransaction } from '@main/services/db/core'
 import * as caseRepo from '@main/services/db/caseRepo'
 import * as captureRepo from '@main/services/db/captureRepo'
 import * as noteRepo from '@main/services/db/noteRepo'
@@ -25,7 +26,7 @@ import { getInstallationId } from '@main/services/installationId'
 import { getServerToken } from '@main/services/serverToken'
 import { resolveToolVersion } from '@main/services/toolVersion'
 import type { CaptureEvent } from '@shared/types'
-import type { ExtensionAttachEvent } from '@shared/ipc'
+import type { ExtensionAttachEvent, VpnWarningCheck } from '@shared/ipc'
 import {
   CaptureUploadSchema,
   CaptureCardSchema,
@@ -35,6 +36,8 @@ import {
   ExtensionTagApplySchema,
   SelectorCreateSchema,
   UrlLookupSchema,
+  VpnWarningAnswerRequestSchema,
+  VpnWarningCheckRequestSchema,
   formatCaptureUploadError,
   formatExtensionAttachError,
   formatSelectorCreateError,
@@ -54,6 +57,7 @@ import { plainTextToNoteDoc } from '@shared/noteDoc'
 import type { CaptureLifecycle } from '@main/services/captureLifecycle'
 import type { SelectorLifecycle } from '@main/services/selectorLifecycle'
 import { createSessionService, type SessionService } from '@main/services/session'
+import { createVpnWarningService, type VpnWarningService } from '@main/services/vpnWarning'
 
 import { CAPTURE_SERVER_PORT } from '@shared/constants'
 import { effectiveIgnorePatternsForCase } from '@main/services/exclusionPolicy'
@@ -67,6 +71,9 @@ export interface CaptureServerDeps {
   // Owns the session state machine. Defaults to a module-level instance so
   // existing callers keep working; main supplies the real one.
   sessionService?: SessionService
+  // The popup's VPN warning (#2060). Main passes the instance the IPC handlers use, so a Case
+  // answered in the popup or the app is not warned again in the other. Optional for tests.
+  vpnWarning?: VpnWarningService
 }
 
 const OPERATOR_NAME_REQUIRED_MSG =
@@ -143,6 +150,7 @@ function screenshotFileOf(field: unknown): Blob | undefined {
 
 function createApp(deps: CaptureServerDeps): Hono {
   const { selectorLifecycle, captureLifecycle, token } = deps
+  const vpnWarning = deps.vpnWarning ?? createVpnWarningService()
   const app = new Hono()
   const requiredToken = token ?? getServerToken()
 
@@ -203,7 +211,10 @@ function createApp(deps: CaptureServerDeps): Hono {
     const origin = c.req.header('Origin') ?? ''
     const fromExtension = origin.startsWith('chrome-extension://')
     if (fromExtension) {
-      sessionService.touchExtension()
+      // The extension reports its version here, so a copy Chrome has not reloaded is flagged when
+      // it connects, not at its first Capture (#631). One built before that reports none, which
+      // passes on as null and so never matches the app's version.
+      sessionService.touchExtension(c.req.query('extensionVersion') || null)
     }
     const query = c.req.query()
     const includeCasesParam = query.includeCases
@@ -280,7 +291,13 @@ function createApp(deps: CaptureServerDeps): Hono {
     if (!caseData) {
       return c.json({ error: 'Case not found' }, 404)
     }
-    sessionService.activateCase(id)
+    if (!sessionService.activateCase(id)) {
+      // A launched browser pins the Active Case (#2337). The answer names that Case and stays a
+      // 200, because a popup from before this answer reads only `case` and shows what it names.
+      const { activeCaseId } = sessionService.snapshot()
+      const held = activeCaseId ? caseRepo.getCase(activeCaseId) : null
+      return c.json({ status: 'refused', case: held ? { id: held.id, name: held.name } : null })
+    }
     return c.json({ status: 'ok', case: { id: caseData.id, name: caseData.name } })
   })
 
@@ -297,6 +314,32 @@ function createApp(deps: CaptureServerDeps): Hono {
   app.post('/api/session/stop', (c) => {
     sessionService.stop()
     return c.json({ status: 'ok', sessionActive: false })
+  })
+
+  // The popup's Capture now asks here before it sends anything (#2060, ADR-0032 rule 2). The
+  // session is read at each check, so one started or stopped after the popup opened counts.
+  // Inside a Capture Session recording into the Case the popup sends as before, as the maintainer
+  // ruled on #2060; a session in another Case was not warned for this one.
+  app.post(
+    '/api/vpn-warning/check',
+    zValidator('json', VpnWarningCheckRequestSchema),
+    async (c) => {
+      const { caseId } = c.req.valid('json')
+      if (!caseRepo.getCase(caseId)) return c.json({ error: 'Case not found' }, 404)
+      const { sessionActive, activeCaseId } = sessionService.snapshot()
+      const inSession = sessionActive && activeCaseId === caseId
+      const check: VpnWarningCheck = inSession
+        ? { caseId, warn: false, canMute: false }
+        : await vpnWarning.check(caseId, 'site')
+      return c.json(check)
+    }
+  )
+
+  app.post('/api/vpn-warning/answer', zValidator('json', VpnWarningAnswerRequestSchema), (c) => {
+    const { caseId, choice, network } = c.req.valid('json')
+    if (!caseRepo.getCase(caseId)) return c.json({ error: 'Case not found' }, 404)
+    vpnWarning.answer(caseId, 'site', choice, network)
+    return c.json({ ok: true })
   })
 
   // Unified capture endpoint (multipart/form-data with MHTML file)
@@ -591,16 +634,13 @@ function createApp(deps: CaptureServerDeps): Hono {
       const target = await resolveOrIngestCapture(c, input)
       if (!target.ok) return target.response
       try {
-        // Exact name wins before the case-insensitive fallback: `tags.name` is
-        // case-sensitive, so `Evidence` and `evidence` can both exist (the IPC
-        // path permits it) and the insensitive lookup could return either,
-        // attaching a tag with a different identity and colour than the one
-        // the request named (PR #835 review).
-        const exactId = tagRepo.findTagIdByNameExact(input.tagName)
-        const foundId = exactId ?? tagRepo.findTagIdByNameInsensitive(input.tagName)
-        const found = foundId ? tagRepo.getTag(foundId) : undefined
-        const applied = found ?? tagRepo.createTag({ name: input.tagName })
-        tagRepo.addTagToCapture({ captureId: target.captureId, tagId: applied.id })
+        // One transaction, so a failed attach rolls back a tag it just created
+        // rather than leaving it in the case attached to nothing (#1045).
+        const applied = withTransaction(() => {
+          const tag = tagRepo.findOrCreateTagByName(input.tagName)
+          tagRepo.addTagToCapture({ captureId: target.captureId, tagId: tag.id })
+          return tag
+        })
         emitExtensionAttach({ kind: 'tag', caseId: input.caseId, captureId: target.captureId })
         return c.json({
           status: 'ok',
@@ -707,8 +747,8 @@ function createApp(deps: CaptureServerDeps): Hono {
       // Nothing about the diagnostic needs a real case: it acquires nothing, so
       // the only case that can hold it is one that holds nothing else. The
       // sandbox's `dispose` runs from the `finally` below on every path the
-      // process survives, including the throw, and attempts both halves
-      // whatever the other did.
+      // process survives, including the throw. What it removes and what it
+      // keeps is stated there (`createPipelineSelfTestSandbox`).
       //
       // It is also the one producer the per-case exclusion list is deliberately
       // not applied to (#400, #766). Every acquisition route is checked — the
