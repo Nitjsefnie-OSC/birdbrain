@@ -1,0 +1,41 @@
+name: OSC extension build comparison
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Commit SHA of the change; its parent is the baseline'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.target_ref }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ci-deps
+      - name: Compare extension/dist
+        shell: bash
+        run: |
+          set -uo pipefail
+          head="$(git rev-parse HEAD)"; base="$(git rev-parse HEAD^)"
+          echo "checked-out SHA: $head, baseline: $base"
+          fail=0
+          build() { pnpm build:extension > "$RUNNER_TEMP/$1.log" 2>&1; local code=$?; rm -rf "$RUNNER_TEMP/$1"; cp -r extension/dist "$RUNNER_TEMP/$1" 2>/dev/null; echo "BUILD $1 exit=$code"; return $code; }
+          same() { if diff -r "$RUNNER_TEMP/$1" "$RUNNER_TEMP/$2"; then echo "SAME $1 $2 ($(find "$RUNNER_TEMP/$2" -type f | wc -l) files)"; else echo "DIFFERENT $1 $2"; fail=1; fi; }
+          one() { echo 'export const stale = 1' > extension/src/utils/api.js; }
+          all() { git ls-files 'extension/src/*.ts' 'extension/src/*.tsx' | while read -r f; do echo 'export const stale = 1' > "${f%.*}.js"; done; }
+          clean() { find extension/src -name '*.js' -delete; }
+          git checkout -q "$base"; build base || fail=1
+          one; if build base-stale; then echo "UNEXPECTED: the baseline built with a stale file"; fail=1; fi; clean
+          git checkout -q "$head"; build head || fail=1
+          one; build head-stale || fail=1; clean
+          all; echo "stale files: $(find extension/src -name '*.js' | wc -l)"; build head-all-stale || fail=1; clean
+          same base head; same head head-stale; same head head-all-stale
+          tail -n 8 "$RUNNER_TEMP/base-stale.log"
+          exit "$fail"
